@@ -1,0 +1,29 @@
+# Getting Gyro/Motion Controls Working on Steam Deck
+
+Use this guide to configure motion input in Eden. Motion input must be provided by a supported controller or a compatible Cemuhook UDP source.
+
+**[See here](https://evilperson1337.notion.site/Getting-Gyro-Motion-Controls-Working-on-Steam-Deck-2b057c2edaf681a1aaade35db6e0fd1b) for an illustrated guide.**
+
+:::note[Prerequisites]
+
+- Eden is set up and configured.
+- A motion-capable controller is connected, or a compatible Cemuhook UDP input source is running and reachable.
+
+:::
+
+## Supported motion sources
+
+| Device or source | Backend | Notes |
+| --- | --- | --- |
+| SDL gamepad with gyro and/or accelerometer sensors | SDL | Sensor availability depends on the controller and SDL detecting its motion capabilities. |
+| Nintendo Joy-Con | Joy-Con input driver | The driver provides motion mappings for Joy-Con devices. |
+| Cemuhook-compatible motion source | CemuhookUDP | Configure its server in **Configure Motion / Touch**. The default server is `127.0.0.1:26760`. |
+
+## Configure CemuhookUDP
+
+1. Start the Cemuhook-compatible UDP input source.
+2. In Eden, open **Configure Motion / Touch** and add the source's server address and port to the CemuhookUDP server list.
+3. Apply the configuration, then assign the desired motion source to the controller's motion input.
+4. Launch a game that uses motion controls and test the input.
+
+The default UDP port is `26760`; use the port configured by your motion source if it differs.
