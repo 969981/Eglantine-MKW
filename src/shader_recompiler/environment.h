@@ -19,6 +19,7 @@
 
 #include "common/common_types.h"
 #include "shader_recompiler/frontend/ampere/instruction.h"
+#include "shader_recompiler/frontend/ampere/program_address_map.h"
 #include "shader_recompiler/program_header.h"
 #include "shader_recompiler/shader_info.h"
 #include "shader_recompiler/stage.h"
@@ -26,10 +27,6 @@
 
 namespace Shader::IR {
 class Inst;
-}
-
-namespace Shader::Ampere {
-struct NativeRegisterRemap;
 }
 
 namespace Shader {

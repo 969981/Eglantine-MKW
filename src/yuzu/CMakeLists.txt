@@ -562,10 +562,17 @@ endif()
 # Remember that the linker is incredibly stupid.
 target_link_libraries(yuzu PRIVATE OpenSSL::SSL OpenSSL::Crypto SDL3::SDL3)
 
-# NX archive conversion and editing (nx_tools.cpp) runs nxformat in the process, linked statically.
-if (TARGET nxformat::static_nozstd)
+# NX archive conversion and editing (nx_tools.cpp) runs nxformat in the process, linked statically,
+# or in MinGW builds loaded from nxformat.dll next to the executable.
+if (TARGET eglantine_nxformat)
     target_sources(yuzu PRIVATE nx_tools.h nx_tools.cpp)
-    target_link_libraries(yuzu PRIVATE nxformat::static_nozstd)
+    target_link_libraries(yuzu PRIVATE eglantine_nxformat)
     target_compile_definitions(yuzu PRIVATE EGLANTINE_NX_TOOLS)
+    if (MINGW)
+        target_sources(yuzu PRIVATE nx_tools_loader.cpp)
+        add_custom_command(TARGET yuzu POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${EGLANTINE_NXFORMAT_DLL}"
+                    "$<TARGET_FILE_DIR:yuzu>")
+    endif()
 endif()
 create_target_directory_groups(yuzu)
