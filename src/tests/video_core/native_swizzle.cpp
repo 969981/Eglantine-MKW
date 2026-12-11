@@ -56,6 +56,7 @@ TEST_CASE("Full texture swizzles match a scalar byte-address oracle",
         Shape{31, 8, 3, 0, 1, 4}, Shape{32, 15, 3, 1, 1, 0},
         Shape{63, 19, 3, 2, 1, 6}, Shape{64, 33, 1, 2, 0, 6},
         Shape{65, 31, 5, 1, 2, 0}, Shape{129, 9, 2, 3, 1, 4},
+        Shape{256, 33, 2, 4, 1, 0}, Shape{128, 7, 1, 2, 0, 5},
     };
     std::mt19937 random{0x5a1221e};
     for (const auto shape : shapes) {
@@ -112,9 +113,8 @@ TEST_CASE("Native full texture unswizzle throughput", "[.native_swizzle_bench]")
                                              shape.block_height, shape.block_depth, 0, true);
         }
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        const char* flag = std::getenv("EDEN_NX2_NATIVE_SWIZZLE_MASKS");
-        std::printf("native_swizzle_bench flag=%s width=%u height=%u depth=%u seconds=%.6f MiB_s=%.2f\n",
-                    flag ? flag : "unset", shape.width, shape.height, shape.depth, seconds,
+        std::printf("native_swizzle_bench width=%u height=%u depth=%u seconds=%.6f MiB_s=%.2f\n",
+                    shape.width, shape.height, shape.depth, seconds,
                     static_cast<double>(linear.size()) * iterations / (1024 * 1024) / seconds);
         REQUIRE(std::all_of(linear.begin(), linear.end(), [](u8 byte) { return byte == 0x7b; }));
     }

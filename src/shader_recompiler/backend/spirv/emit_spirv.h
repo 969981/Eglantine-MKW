@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "common/common_types.h"
@@ -28,12 +30,14 @@ struct RescalingLayout {
     alignas(16) std::array<u32, NUM_TEXTURE_SCALING_WORDS> rescaling_textures;
     alignas(16) std::array<u32, NUM_IMAGE_SCALING_WORDS> rescaling_images;
     u32 down_factor;
+    alignas(16) std::array<u32, NUM_TEXTURE_SCALING_WORDS> rectangle_textures;
 };
 struct RenderAreaLayout {
     std::array<f32, 4> render_area;
 };
 constexpr u32 RESCALING_LAYOUT_WORDS_OFFSET = offsetof(RescalingLayout, rescaling_textures);
 constexpr u32 RESCALING_LAYOUT_DOWN_FACTOR_OFFSET = offsetof(RescalingLayout, down_factor);
+constexpr u32 RECTANGLE_TEXTURES_OFFSET = offsetof(RescalingLayout, rectangle_textures);
 constexpr u32 RENDERAREA_LAYOUT_OFFSET = offsetof(RenderAreaLayout, render_area);
 
 [[nodiscard]] std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info, IR::Program& program, Bindings& bindings);
@@ -41,6 +45,20 @@ constexpr u32 RENDERAREA_LAYOUT_OFFSET = offsetof(RenderAreaLayout, render_area)
     Bindings binding;
     return EmitSPIRV(profile, {}, program, binding);
 }
+
+[[nodiscard]] bool MeshGlobalLoadOutputParametersEnabled();
+
+struct EmitError {
+    enum class Kind { NotImplemented, Logic, Runtime, Other };
+    Kind kind;
+    std::string message;
+};
+
+/// Returns an error when the emitter rejects a program. Code and bindings change only on success.
+[[nodiscard]] std::optional<EmitError> TryEmitSPIRV(const Profile& profile,
+                                                   const RuntimeInfo& runtime_info,
+                                                   IR::Program& program, Bindings& bindings,
+                                                   std::vector<u32>& code);
 
 /// Words per lane in the buffer of EmitCooperativeHmmaTest: the guest registers a0 a1 a2 a3 b0 b1
 /// c0 c1 as input, then d0 d1 as output.
@@ -50,21 +68,29 @@ constexpr u32 COOPERATIVE_HMMA_TEST_LANE_WORDS = 10;
 /// buffer (set 0, binding 0), to check at startup that the driver's matrix layout is the expected.
 [[nodiscard]] std::vector<u32> EmitCooperativeHmmaTest(u32 spirv_version);
 
+/// Index the emulation writes for the vertices of a point or line past the primitive count. The
+/// vertex shader moves such a vertex outside the clip volume. (Triangles get 0 0 0 instead, a
+/// degenerate triangle.)
+constexpr u32 MESH_EMULATION_UNUSED_VERTEX = ~0U;
+
 /// Mesh emulation without VK_EXT_mesh_shader. The mesh program runs as a compute shader
 /// (RuntimeInfo::mesh_as_compute) that writes one block per workgroup to a u32 storage buffer:
 /// max_vertices * vertex_lines words (vertex v, line l at v * vertex_lines + l), then
-/// max_primitives * 3 vertex indices (0 0 0 past the primitive count, a degenerate triangle).
+/// max_primitives * PrimitiveVertices() vertex indices (1 for points, 2 for lines, 3 for
+/// triangles).
 [[nodiscard]] inline u32 MeshEmulationBlockWords(const MeshInfo& mesh) {
     return mesh.max_vertices * static_cast<u32>(mesh.vertex_lines.size()) +
-           mesh.max_primitives * 3;
+           mesh.max_primitives * (mesh.PrimitiveVertices() + static_cast<u32>(mesh.primitive_lines.size()));
 }
 
-/// Vertex shader drawing the emulation's output as a triangle list of
-/// groups * max_primitives * 3 vertices, with the mesh program's vertex outputs. With a task
-/// program (args_binding != ~0) the blocks start at the arguments' MESH_EMULATION_ARGS_BASE.
+/// Vertex shader drawing the emulation's output as a point, line or triangle list of
+/// groups * max_primitives * PrimitiveVertices() vertices, with the mesh program's vertex
+/// outputs. Points get point_size unless the program writes its own. With a task program
+/// (args_binding != ~0) the blocks start at the arguments' MESH_EMULATION_ARGS_BASE.
 [[nodiscard]] std::vector<u32> EmitMeshEmulationVertex(const Profile& profile,
                                                        const MeshInfo& mesh, u32 binding,
-                                                       u32 args_binding, bool convert_depth);
+                                                       u32 args_binding, bool convert_depth,
+                                                       float point_size = 1.0f);
 
 /// Mesh emulation with a task program: push constants of the distribution pass.
 struct MeshEmulationDistributionConstants {

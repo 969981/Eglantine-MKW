@@ -12,6 +12,7 @@
 #include <memory>
 #include <vector>
 #include <QDialog>
+#include <QHash>
 #include "configuration/shared_widget.h"
 #include "qt_common/config/shared_translation.h"
 #include "qt_common/util/vk.h"
@@ -78,6 +79,10 @@ private slots:
 signals:
     void LanguageChanged(const QString& locale);
     void ExternalContentDirsChanged();
+    // Emitted before the dialog closes as if OK was pressed.
+    void OpenVersionManagerRequested();
+    // Emitted before the dialog closes as if OK was pressed.
+    void LaunchExperimentalBuildRequested(const QString& install_dir);
 
 private:
     void changeEvent(QEvent* event) override;
@@ -91,6 +96,7 @@ private:
 
     std::unique_ptr<Ui::ConfigureDialog> ui;
     HotkeyRegistry& registry;
+    QHash<QWidget*, QWidget*> page_containers;
 
     Core::System& system;
     std::unique_ptr<ConfigurationShared::Builder> builder;

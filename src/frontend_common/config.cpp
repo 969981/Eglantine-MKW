@@ -9,17 +9,15 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/settings_common.h"
 #include "common/settings_enums.h"
-#include "config.h"
-
-#ifdef _WIN32
 #include "common/string_util.h"
-#endif
+#include "config.h"
 
 #include <boost/algorithm/string/replace.hpp>
 
@@ -403,8 +401,39 @@ void Config::ReadRendererValues() {
     ReadCategory(Settings::Category::RendererExtensions);
     ReadCategory(Settings::Category::RendererMemory);
     ReadCategory(Settings::Category::RendererDebug);
+    MigrateMeshShaderSetting();
 
     EndGroup();
+}
+
+void Config::MigrateMeshShaderSetting() {
+    // use_mesh_shaders (on/off) became mesh_shader_mode: on maps to Auto, off to the compute
+    // fallback. Only while the file has no mesh_shader_mode yet; the old keys are dropped after.
+    const std::string old_key{"use_mesh_shaders"};
+    const std::string new_key{"mesh_shader_mode"};
+    const std::string section = GetSection();
+    const auto has = [&](const std::string& key) {
+        return config->GetValue(section.c_str(), GetFullKey(key, false).c_str()) != nullptr;
+    };
+    const std::array old_keys{old_key, old_key + "\\default", old_key + "\\use_global"};
+    if (std::ranges::none_of(old_keys, has)) {
+        return;
+    }
+    if (!has(new_key) && !has(new_key + "\\use_global")) {
+        const bool use_global =
+            global || ReadBooleanSetting(old_key + "\\use_global", std::make_optional(true));
+        if (!use_global) {
+            Settings::values.mesh_shader_mode.SetGlobal(false);
+        }
+        if (global || !use_global) {
+            const bool on = ReadBooleanSetting(old_key, std::make_optional(true));
+            Settings::values.mesh_shader_mode.SetValue(
+                on ? Settings::MeshShaderMode::Auto : Settings::MeshShaderMode::ComputeFallback);
+        }
+    }
+    for (const std::string& key : old_keys) {
+        config->Delete(section.c_str(), GetFullKey(key, false).c_str());
+    }
 }
 
 void Config::ReadScreenshotValues() {
@@ -764,51 +793,32 @@ bool Config::ReadBooleanSetting(const std::string& key, const std::optional<bool
 }
 
 s64 Config::ReadIntegerSetting(const std::string& key, const std::optional<s64> default_value) {
-    std::string full_key = GetFullKey(key, false);
-    if (!default_value.has_value()) {
-        try {
-            return std::stoll(std::string(config->GetValue(GetSection().c_str(), full_key.c_str(), "0")));
-        } catch (...) {
-            return 0;
-        }
+    const std::string full_key = GetFullKey(key, false);
+    if (default_value &&
+        config->GetBoolValue(GetSection().c_str(), (full_key + "\\default").c_str(), true)) {
+        return *default_value;
     }
 
-    s64 result = 0;
-    if (config->GetBoolValue(GetSection().c_str(), std::string(full_key).append("\\default").c_str(), true)) {
-        result = default_value.value();
-    } else {
-        try {
-            result = std::stoll(std::string(config->GetValue(GetSection().c_str(), full_key.c_str(), ToString(default_value.value()).c_str())));
-        } catch (...) {
-            result = default_value.value();
-        }
+    s64 result{};
+    const char* text = config->GetValue(GetSection().c_str(), full_key.c_str(), "");
+    if (Common::ParseNumberPrefix(text, result, std::strtoll, 10) != std::errc{}) {
+        return default_value.value_or(0);
     }
     return result;
 }
 
 u64 Config::ReadUnsignedIntegerSetting(const std::string& key,
                                        const std::optional<u64> default_value) {
-    std::string full_key = GetFullKey(key, false);
-    if (!default_value.has_value()) {
-        try {
-            return std::stoull(
-                std::string(config->GetValue(GetSection().c_str(), full_key.c_str(), "0")));
-        } catch (...) {
-            return 0;
-        }
+    const std::string full_key = GetFullKey(key, false);
+    if (default_value &&
+        config->GetBoolValue(GetSection().c_str(), (full_key + "\\default").c_str(), true)) {
+        return *default_value;
     }
 
-    u64 result = 0;
-    if (config->GetBoolValue(GetSection().c_str(),
-                             std::string(full_key).append("\\default").c_str(), true)) {
-        result = default_value.value();
-    } else {
-        try {
-            result = std::stoull(std::string(config->GetValue(
-                GetSection().c_str(), full_key.c_str(), ToString(default_value.value()).c_str())));
-        } catch (...) {
-            result = default_value.value();
-        }
+    u64 result{};
+    const char* text = config->GetValue(GetSection().c_str(), full_key.c_str(), "");
+    if (Common::ParseNumberPrefix(text, result, std::strtoull, 10) != std::errc{}) {
+        return default_value.value_or(0);
     }
     return result;
 }

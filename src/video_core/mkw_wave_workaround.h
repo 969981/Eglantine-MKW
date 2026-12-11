@@ -7,7 +7,7 @@
 #include <array>
 #include <span>
 
-#include "shader_recompiler/frontend/ampere/program_override.h"
+#include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
 
 namespace VideoCommon {
 

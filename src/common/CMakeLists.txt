@@ -51,6 +51,20 @@ endforeach()
 
 include(GenerateSCMRev)
 
+# Keep exception-enabled implementations at the remaining library boundaries.
+add_library(common_exception_boundary OBJECT
+    exception_boundary.cpp
+    exception_boundary.h
+    net/http_transport.cpp
+    net/update_metadata.cpp)
+target_link_libraries(common_exception_boundary PRIVATE
+    fmt::fmt httplib::httplib nlohmann_json::nlohmann_json OpenSSL::SSL)
+if (BOOST_NO_HEADERS)
+    target_link_libraries(common_exception_boundary PRIVATE Boost::algorithm)
+else()
+    target_link_libraries(common_exception_boundary PRIVATE Boost::headers)
+endif()
+
 add_library(
     common STATIC
     address_space.cpp
@@ -60,6 +74,7 @@ add_library(
     announce_multiplayer_room.h
     assert.cpp
     assert.h
+    boot_counter.h
     atomic_ops.h
     bit_field.h
     bit_util.h
@@ -144,6 +159,18 @@ add_library(
     settings_input.cpp
     settings_input.h
     settings_setting.h
+    vtx_hle_settings.cpp
+    vtx_hle_settings.h
+    frame_stats.cpp
+    frame_stats.h
+    diag_request.cpp
+    diag_request.h
+    diag_image.cpp
+    diag_image.h
+    hdr.cpp
+    hdr.h
+    frame_capture_list.cpp
+    frame_capture_list.h
     slot_vector.h
     socket_types.h
     sparse_large_vector.cpp
@@ -152,6 +179,8 @@ add_library(
     stb.h
     steady_clock.cpp
     steady_clock.h
+    terminate_handler.cpp
+    terminate_handler.h
     stream.cpp
     stream.h
     string_util.cpp
@@ -193,6 +222,13 @@ add_library(
 set_source_files_properties(zbic_compression.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${ZBIC_INCLUDE_DIR}"
     COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wno-unused-function;-Wno-missing-declarations;-Wno-shadow>;$<$<CXX_COMPILER_ID:MSVC>:/wd4505;/wd5245>")
+
+if (NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+    target_sources(common PRIVATE boost_throw_exception.cpp)
+    target_compile_options(common PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+    target_compile_options(common_exception_boundary PRIVATE -fexceptions)
+endif()
+target_link_libraries(common PRIVATE common_exception_boundary)
 
 if(WIN32)
     target_sources(common PRIVATE windows/cpu_layout.cpp windows/cpu_layout.h windows/timer_resolution.cpp

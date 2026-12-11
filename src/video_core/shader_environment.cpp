@@ -32,15 +32,16 @@
 #include <ranges>
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/exception.h"
+#include "shader_recompiler/frontend/ampere/control_flow.h"
+#include "shader_recompiler/frontend/ampere/instruction.h"
 #include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
-#include "shader_recompiler/frontend/ampere/program_override.h"
 #include "shader_recompiler/frontend/ampere/program_capture.h"
-#include "shader_recompiler/frontend/ampere/program_address_map.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/memory_manager.h"
+#include "video_core/mkw_wave_workaround.h"
+#include "video_core/pipeline_cache_backups.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/nx2_diag.h"
-#include "video_core/mkw_wave_workaround.h"
 #include "video_core/shader_environment.h"
 #include "video_core/texture_cache/format_lookup_table.h"
 #include "video_core/textures/texture.h"
@@ -67,13 +68,12 @@ std::vector<u64> LayOutLoweredNativeCode(std::span<const u64> header,
     std::vector<u64> code(header.begin(), header.end());
     for (const u64 instruction : lowered.instructions) {
         if ((code.size() * sizeof(u64)) % 32 == 0) {
-            code.push_back(0); // Maxwell scheduling word, absent from native instructions.
+            code.push_back(0);
         }
         code.push_back(instruction);
     }
-    // Keep the original padding ABI, then retain the native address map as
-    // unreachable data. Existing disk-cache serialization carries it with code.
     code.push_back(0);
+    Shader::Ampere::AppendNativeRegisterRemaps(code, lowered.register_remaps);
     Shader::Ampere::AppendNativeAddressMap(code, lowered.source_instruction_offsets);
     return code;
 }
@@ -106,6 +106,20 @@ static std::vector<std::pair<u32, u32>> NullStoragePointerSlots(
         }
     }
     return slots;
+}
+
+// Pointer-table entries that were not mapped when the program was translated. NullStoragePointerSlots
+// leaves them out; the table can fill later, which makes the translation stale too.
+static std::vector<u64> UnmappedStoragePointerTableKeys(
+    const ::Common::unordered_map<u64, u8>& storage_pointer_types) {
+    std::vector<u64> keys;
+    for (const auto& [key, type] : storage_pointer_types) {
+        if (type == 0 && (key >> 63) != 0) {
+            keys.push_back(key);
+        }
+    }
+    std::ranges::sort(keys);
+    return keys;
 }
 
 static std::vector<u64> MappedStoragePointerKeys(
@@ -176,6 +190,11 @@ static std::string_view StageToPrefix(Shader::Stage stage) {
 static void DumpImpl(u64 /*pipeline_hash*/, u64 shader_hash, std::span<const u64> code,
                      [[maybe_unused]] u32 read_highest, [[maybe_unused]] u32 read_lowest,
                      u32 initial_offset, Shader::Stage stage) {
+    if (initial_offset % sizeof(u64) != 0 || initial_offset >= code.size_bytes()) {
+        LOG_DEBUG(HW_GPU, "Skipping shader dump {:016x}: offset {:#x} outside {} bytes",
+                  shader_hash, initial_offset, code.size_bytes());
+        return;
+    }
     const auto dump_dir{Common::FS::GetEdenPath(Common::FS::EdenPath::DumpDir)};
     if (!Common::FS::CreateDir(dump_dir)) {
         LOG_ERROR(Common_Filesystem, "Failed to create dump directory");
@@ -186,7 +205,6 @@ static void DumpImpl(u64 /*pipeline_hash*/, u64 shader_hash, std::span<const u64
                     fmt::format("{:016x}_{:016x}_{}.ash",
                                 Settings::GetCurrentProgramID(), shader_hash, prefix)};
     std::fstream shader_file(name, std::ios::out | std::ios::binary);
-    ASSERT(initial_offset % sizeof(u64) == 0);
     const size_t jump_index = initial_offset / sizeof(u64);
     const size_t code_size = code.size_bytes() - initial_offset;
     shader_file.write(reinterpret_cast<const char*>(&code[jump_index]), code_size);
@@ -238,14 +256,40 @@ u64 GenericEnvironment::ReadInstruction(u32 address) {
 }
 
 u32 GenericEnvironment::TranslateProgramAddress(u32 address) const {
-    if (const auto translated = Shader::Ampere::NativeProgramAddress(code, address)) return *translated;
-    if (native_source_size || Shader::Ampere::HasNativeAddressMap(code))
+    if (const auto translated = Shader::Ampere::NativeProgramAddress(code, address)) {
+        return *translated;
+    }
+    if (native_source_size || Shader::Ampere::HasNativeAddressMap(code)) {
         throw Shader::RuntimeError("Invalid native indirect branch address {:#x}", address);
+    }
     return address;
 }
 
 bool GenericEnvironment::IsNativeProgram() const {
-    return native_source_size != 0 || Shader::Ampere::HasNativeAddressMap(code);
+    return native_source_size != 0 || Shader::Ampere::HasNativeAmpereCode(code) ||
+           Shader::Ampere::HasNativeAddressMap(code);
+}
+
+std::span<const Shader::Ampere::NativeRegisterRemap> GenericEnvironment::NativeRegisterRemaps()
+    const {
+    if (!register_remaps) {
+        register_remaps = Shader::Ampere::NativeRegisterRemaps(code);
+    }
+    return *register_remaps;
+}
+
+std::optional<Shader::Ampere::NativeAmpereView> GenericEnvironment::NativeAmpereProgram() const {
+    if (!lowered_native || lowered_native->native.empty()) {
+        return std::nullopt;
+    }
+    return Shader::Ampere::NativeAmpereView{
+        .code = lowered_native->native,
+        .options = lowered_native->options,
+        .uses_async_copy = lowered_native->uses_async_copy,
+        .branch_targets = lowered_native->branch_targets.empty()
+                              ? nullptr
+                              : &lowered_native->branch_targets,
+    };
 }
 
 bool GenericEnvironment::IsCbufStorageBufferPointer(u32 index, u32 offset) {
@@ -282,6 +326,10 @@ bool GenericEnvironment::IsCbufIndirectStorageBufferPointer(u32 index, u32 offse
 
 std::vector<std::pair<u32, u32>> GenericEnvironment::NullStoragePointerSlots() const {
     return VideoCommon::NullStoragePointerSlots(cbuf_values, storage_pointer_types);
+}
+
+std::vector<u64> GenericEnvironment::UnmappedStoragePointerTableKeys() const {
+    return VideoCommon::UnmappedStoragePointerTableKeys(storage_pointer_types);
 }
 
 std::vector<u64> GenericEnvironment::MappedStoragePointerKeys() const {
@@ -447,8 +495,9 @@ std::optional<u64> GenericEnvironment::TryFindSize() {
 Tegra::Texture::TICEntry GenericEnvironment::ReadTextureInfo(GPUVAddr tic_addr, u32 tic_limit,
                                                              bool via_header_index, u32 raw) {
     const auto handle{Tegra::Texture::TexturePair(raw, via_header_index)};
-    const u32 index{Tegra::Texture::TextureHeaderIndex(handle.first, tic_limit,
-                                                       gpu_memory->UsesNativeTiling())};
+    const u32 index{Tegra::Texture::TextureHeaderIndex(
+        handle.first, tic_limit,
+        Tegra::Texture::UsesHeaderByteOffsetHandles(gpu_memory->UsesNativeTiling()))};
     if (index > tic_limit) {
         return {};
     }
@@ -515,6 +564,9 @@ private:
 // environments built later for its pipelines receive that result instead of lowering again.
 void GenericEnvironment::InitializeNativeCode(std::shared_ptr<const LoweredNativeCode> lowered,
                                               u32 source_header_size, bool geometry) {
+    if (legacy_ampere_vertex && lowered && !lowered->native.empty()) {
+        lowered.reset();
+    }
     if (!lowered) {
         lowered = LowerNativeCode(source_header_size, geometry);
     }
@@ -553,6 +605,13 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(u32
         }
         native.push_back(instruction);
         const auto status = capture.Observe(instruction, index);
+        if (status == Shader::Ampere::ProgramCaptureState::Result::InvalidTarget &&
+            capture.FallbackEnd() != 0) {
+            // Data past the program's closing self-branch decoded as a branch: the program
+            // ended there.
+            native.resize(capture.FallbackEnd());
+            break;
+        }
         if (status == Shader::Ampere::ProgramCaptureState::Result::InvalidTarget) {
             if (const char* dir = std::getenv("EDEN_NX2_SHADER_DUMP")) {
                 const auto path = fmt::format("{}/rejected-{:x}.bin", dir, program_base + native_header_size);
@@ -568,13 +627,22 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(u32
         }
         if (status == Shader::Ampere::ProgramCaptureState::Result::Complete) break;
     }
-    auto lowered = Shader::Ampere::LowerToMaxwell(
-        native, {.geometry = geometry,
-                 .tensor = native_tensor,
-                 .compact_tensor = native_compact_tensor,
-                 .native_code_address = program_base + native_header_size});
+    using Shader::Ampere::TessellationStage;
+    const auto tessellation_stage = stage == Shader::Stage::TessellationControl
+                                        ? TessellationStage::Control
+                                    : stage == Shader::Stage::TessellationEval
+                                        ? TessellationStage::Evaluation
+                                        : TessellationStage::None;
+    const Shader::Ampere::LoweringOptions opts{
+        .geometry = geometry,
+        .tensor = native_tensor,
+        .compact_tensor = native_compact_tensor,
+        .native_code_address = program_base + native_header_size,
+        .tessellation_stage = tessellation_stage,
+    };
+    auto analysis = Shader::Ampere::AnalyzeProgram(native, opts);
     // EDEN_NX2_REJECT=<hex address>,...: treat these programs as rejected (to find which newly
-    // lowered program changes a game's behaviour without rebuilding).
+    // added program changes a game's behaviour without rebuilding).
     if (static const std::string reject_list = [] {
             const char* text = std::getenv("EDEN_NX2_REJECT");
             return text ? "," + std::string{text} + "," : std::string{};
@@ -588,7 +656,7 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(u32
             program_base, Shader::Ampere::NativeProgramKey(native));
     }
     // EDEN_NX2_SHADER_DUMP=<dir>: keep every captured native program (named by its key) so the
-    // lowering can be tested offline against all of a game's shaders.
+    // compiler can be tested offline against all of a game's shaders.
     if (static const char* const dump_directory = std::getenv("EDEN_NX2_SHADER_DUMP");
         dump_directory != nullptr) {
         const auto folder = std::filesystem::path{dump_directory};
@@ -601,65 +669,16 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(u32
                        native.size() * sizeof(Shader::Ampere::Instruction));
         }
     }
-    if (!lowered) {
-        if (const char* directory = std::getenv("EDEN_NATIVE_SHADER_OVERRIDE_DIR")) {
-            const auto key = fmt::format("{:016x}", Shader::Ampere::NativeProgramKey(native));
-            const auto folder = std::filesystem::path{directory};
-            std::filesystem::create_directories(folder);
-            const auto source_path = folder / (key + ".source.bin");
-            const auto override_path = folder / (key + ".override.bin");
-            {
-                std::ofstream dump(source_path, std::ios::binary);
-                dump.write(reinterpret_cast<const char*>(native.data()), native.size() * sizeof(Shader::Ampere::Instruction));
-            }
-            {
-                // Retain mapped bytes beyond the first EXIT for investigating
-                // native CALL targets in compiler library subroutines.
-                std::ofstream mapped(folder / (key + ".mapped.bin"), std::ios::binary);
-                std::array<u8, 0x1000> block{};
-                for (u32 offset = 0; offset < 0x10000; offset += 0x1000) {
-                    if (!gpu_memory->IsFullyMappedRange(program_base + offset, block.size())) break;
-                    gpu_memory->ReadBlock(program_base + offset, block.data(), block.size());
-                    mapped.write(reinterpret_cast<const char*>(block.data()), block.size());
-                }
-            }
-            LOG_WARNING(Shader, "Native shader paused: key={}, offset={:#x}, reason={}, source={}",
-                        key, lowered.error_offset, lowered.error, source_path.string());
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes{30};
-            while (!gpu_memory->IsShuttingDown() && std::chrono::steady_clock::now() < deadline) {
-                if (std::filesystem::exists(override_path)) {
-                    std::ifstream file(override_path, std::ios::binary | std::ios::ate);
-                    const auto length = file.tellg();
-                    if (length <= 0 || length > 16 * 1024 * 1024) {
-                        throw Shader::RuntimeError("Invalid native shader override size");
-                    }
-                    std::vector<u8> bytes(static_cast<size_t>(length));
-                    file.seekg(0);
-                    file.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
-                    if (!file) throw Shader::RuntimeError("Native shader override read failed");
-                    const u32 source_bytes = Shader::Ampere::ProgramOverrideSourceSize(bytes);
-                    if (source_bytes > native.size() * sizeof(Shader::Ampere::Instruction)) {
-                        if (!gpu_memory->IsFullyMappedRange(program_base + native_header_size, source_bytes))
-                            throw Shader::RuntimeError("Unmapped extended native shader source");
-                        native.resize(source_bytes / sizeof(Shader::Ampere::Instruction));
-                        gpu_memory->ReadBlock(program_base + native_header_size, native.data(), source_bytes);
-                    }
-                    lowered = Shader::Ampere::DecodeProgramOverride(bytes, native);
-                    if (!lowered) throw Shader::RuntimeError("Native shader override rejected: {}", lowered.error);
-                    LOG_WARNING(Shader, "Native shader resumed: key={}, instructions={}", key, lowered.instructions.size());
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds{100});
-            }
-        }
-    }
-    if (!lowered) {
-        const size_t failed = lowered.error_offset / sizeof(Shader::Ampere::Instruction);
+    if (!analysis) {
+        const size_t failed = analysis.error_offset / sizeof(Shader::Ampere::Instruction);
         const auto words = failed < native.size() ? native[failed].words : std::array<u32, 4>{};
         throw Shader::RuntimeError(
             "Native shader at {:#x}, instruction {:#x}: {} [op {:03x} {:08x} {:08x} {:08x} {:08x}]",
-            program_base, lowered.error_offset, lowered.error, words[0] & 0xfff, words[0],
+            program_base, analysis.error_offset, analysis.error, words[0] & 0xfff, words[0],
             words[1], words[2], words[3]);
+    }
+    if (analysis.instruction_count < native.size()) {
+        native.resize(analysis.instruction_count);
     }
     auto result = std::make_shared<LoweredNativeCode>();
     result->native_program_key = Shader::Ampere::NativeProgramKey(native);
@@ -670,12 +689,30 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(u32
     if (hash_for_indirect_reset) {
         result->diagnostic_key = result->native_program_key;
     }
-    result->texture_bound = lowered.required_texture_buffer;
-    result->source_size = native_header_size + lowered.source_size;
+    result->texture_bound = analysis.required_texture_buffer;
+    result->source_size = native_header_size + analysis.source_size;
+    result->options = opts;
+    result->uses_async_copy = analysis.uses_async_copy;
+    result->branch_targets = std::move(analysis.branch_targets);
     std::array<u64, sizeof(sph) / sizeof(u64)> header;
     std::memcpy(header.data(), &sph, sizeof(sph));
-    result->code = LayOutLoweredNativeCode(header, native, lowered);
-    // What Analyze returns for this program once the environment holds the lowered code.
+    if (legacy_ampere_vertex) {
+        // Large direct vertex translations can make NVIDIA emit faulting machine code. Keep the
+        // vertex stage on the established Maxwell lowering; other stages use the direct frontend.
+        auto lowered = Shader::Ampere::LowerToMaxwell(native, opts);
+        if (!lowered) {
+            throw Shader::RuntimeError("Legacy native shader lowering failed at {:#x}: {}",
+                                       program_base + lowered.error_offset, lowered.error);
+        }
+        result->texture_bound = lowered.required_texture_buffer;
+        result->source_size = native_header_size + lowered.source_size;
+        result->code = LayOutLoweredNativeCode(header, native, lowered);
+    } else {
+        result->code =
+            Shader::Ampere::PackNativeAmpereCode(header, native, opts, result->uses_async_copy);
+        result->native = std::move(native);
+    }
+    // What Analyze returns for this program once the environment holds the code.
     const u64 shader_hash = NativeShaderHash(result->code);
     if (VideoCommon::Nx2Diag::Active()) {
         VideoCommon::Nx2Diag::Diagnostics::Get().RegisterProgram(
@@ -711,8 +748,8 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(u32
             }
         }
     }
-    LOG_DEBUG(Shader, "Lowered native shader at {:#x}: {} source bytes, {} instructions",
-              program_base, result->source_size, lowered.instructions.size());
+    LOG_DEBUG(Shader, "Prepared native shader at {:#x}: {} source bytes, {} instructions",
+              program_base, result->source_size, result->native.size());
     return result;
 }
 
@@ -720,7 +757,8 @@ GraphicsEnvironment::GraphicsEnvironment(Tegra::Engines::Maxwell3D& maxwell3d_,
                                          Tegra::MemoryManager& gpu_memory_,
                                          Maxwell::ShaderType program, GPUVAddr program_base_,
                                          u32 start_address_,
-                                         std::shared_ptr<const LoweredNativeCode> lowered_native_)
+                                         std::shared_ptr<const LoweredNativeCode> lowered_native_,
+                                         bool legacy_vertex_)
     : GenericEnvironment{gpu_memory_, program_base_, start_address_}, maxwell3d{&maxwell3d_} {
     gpu_memory->ReadBlock(program_base + start_address, &sph, sizeof(sph));
     initial_offset = sizeof(sph);
@@ -737,9 +775,13 @@ GraphicsEnvironment::GraphicsEnvironment(Tegra::Engines::Maxwell3D& maxwell3d_,
     const bool mesh_slot{native && regs.IsMeshEnabled() &&
                          (program == Maxwell::ShaderType::VertexB ||
                           program == Maxwell::ShaderType::Tessellation)};
+    const bool tessellation{!regs.IsMeshEnabled() &&
+                           (program == Maxwell::ShaderType::TessellationInit ||
+                            program == Maxwell::ShaderType::Tessellation) &&
+                           sph.common0.shader_type == static_cast<u32>(program)};
     if (native) {
         if (program != Maxwell::ShaderType::VertexB && program != Maxwell::ShaderType::Pixel &&
-            !mesh_slot && !geometry) {
+            !mesh_slot && !geometry && !tessellation) {
             throw Shader::RuntimeError("Unsupported native graphics shader stage {}", static_cast<u32>(program));
         }
         if (std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS")) {
@@ -752,7 +794,6 @@ GraphicsEnvironment::GraphicsEnvironment(Tegra::Engines::Maxwell3D& maxwell3d_,
                 dump.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
             }
         }
-        InitializeNativeCode(std::move(lowered_native_), 128, geometry);
     }
     gp_passthrough_mask = maxwell3d->regs.post_vtg_shader_attrib_skip_mask;
     switch (program) {
@@ -797,6 +838,10 @@ GraphicsEnvironment::GraphicsEnvironment(Tegra::Engines::Maxwell3D& maxwell3d_,
                                    geometry_pipeline.reserved[1]};
             gpu_memory->ReadBlock(address, &mesh_primitive_header, sizeof(mesh_primitive_header));
         }
+    }
+    if (native) {
+        legacy_ampere_vertex = stage == Shader::Stage::VertexB && legacy_vertex_;
+        InitializeNativeCode(std::move(lowered_native_), 128, geometry);
     }
     const u64 local_size{sph.LocalMemorySize()};
     ASSERT(local_size <= (std::numeric_limits<u32>::max)());
@@ -890,8 +935,9 @@ Tegra::Texture::TICEntry GraphicsEnvironment::ReadTextureDescriptor(u32 handle) 
 
 Tegra::Texture::TICEntry GraphicsEnvironment::ReadSnapshotDescriptor(u32 handle) const {
     const auto pair{Tegra::Texture::TexturePair(handle, snapshot->via_header_index)};
-    const u32 index{Tegra::Texture::TextureHeaderIndex(pair.first, snapshot->texture_pool_limit,
-                                                       snapshot->native_tiling)};
+    const u32 index{Tegra::Texture::TextureHeaderIndex(
+        pair.first, snapshot->texture_pool_limit,
+        Tegra::Texture::UsesHeaderByteOffsetHandles(snapshot->native_tiling))};
     ASSERT(index <= snapshot->texture_pool_limit);
     Tegra::Texture::TICEntry entry{};
     if (index <= snapshot->texture_pool_limit) {
@@ -911,7 +957,8 @@ Tegra::Texture::TICEntry GraphicsEnvironment::ReadSnapshotDescriptor(u32 handle)
 //   rewrites meanwhile gives the newer descriptor, an accepted risk as pools hold long-lived
 //   descriptors.
 // - The viewport transform flag and the HLE replacements are copied.
-bool GraphicsEnvironment::Detach(Tegra::MaxwellDeviceMemoryManager& device_memory) {
+bool GraphicsEnvironment::Detach(Tegra::MaxwellDeviceMemoryManager& device_memory,
+                                 bool pool_checked) {
     // A handle indexes at most 2^20 descriptors; a larger limit is not a real pool and would make
     // the checks below walk gigabytes of page table.
     constexpr u32 MaxTexturePoolLimit = (1U << 20) - 1;
@@ -922,8 +969,9 @@ bool GraphicsEnvironment::Detach(Tegra::MaxwellDeviceMemoryManager& device_memor
     const GPUVAddr pool_address{regs.tex_header.Address()};
     const size_t pool_size{(size_t{regs.tex_header.limit} + 1) * sizeof(Tegra::Texture::TICEntry)};
     const std::optional<DAddr> pool_device_address{gpu_memory->GpuToCpuAddress(pool_address)};
-    if (!pool_device_address || !gpu_memory->IsContinuousRange(pool_address, pool_size) ||
-        gpu_memory->IsMemoryDirty(pool_address, pool_size)) {
+    if (!pool_device_address ||
+        (!pool_checked && (!gpu_memory->IsContinuousRange(pool_address, pool_size) ||
+                           gpu_memory->IsMemoryDirty(pool_address, pool_size)))) {
         return false;
     }
     EngineSnapshot copy;
@@ -1072,7 +1120,7 @@ u32 ComputeEnvironment::ReadViewportTransformState() {
     return viewport_transform_state;
 }
 
-void FileEnvironment::Deserialize(std::ifstream& file, bool with_mesh_state) {
+void FileEnvironment::Deserialize(std::ifstream& file, bool with_mesh_state, u64 remaining) {
     u64 code_size{};
     u64 num_texture_types{};
     u64 num_texture_pixel_formats{};
@@ -1095,8 +1143,30 @@ void FileEnvironment::Deserialize(std::ifstream& file, bool with_mesh_state) {
         .read(reinterpret_cast<char*>(&read_highest), sizeof(read_highest))
         .read(reinterpret_cast<char*>(&viewport_transform_state), sizeof(viewport_transform_state))
         .read(reinterpret_cast<char*>(&stage), sizeof(stage));
+    // Every length above comes from the file, so a damaged or a stale record from an older layout
+    // picks its own allocation size here. Walk a budget over what the file still holds and refuse
+    // the record before anything is sized; the throw is the truncation path LoadPipelines already
+    // handles by deleting the cache and rebuilding it.
+    u64 budget{remaining};
+    const auto take = [&budget](u64 count, u64 per_entry) {
+        const u64 per{(std::max)(per_entry, u64{1})};
+        if (count > budget / per) {
+            throw std::ios_base::failure{"pipeline cache record runs past the end of its file"};
+        }
+        budget -= count * per;
+    };
+    take(code_size, 1);
+    take(num_texture_types, sizeof(u32) + sizeof(Shader::TextureType));
+    take(num_texture_pixel_formats, sizeof(u32) + sizeof(Shader::TexturePixelFormat));
+    take(num_cbuf_values, sizeof(u64) + sizeof(u32));
+    take(num_storage_pointer_types, sizeof(u64) + sizeof(u8));
+    take(num_cbuf_replacement_values, sizeof(u64) + sizeof(Shader::ReplaceConstant));
     code.resize(Common::DivCeil(code_size, sizeof(u64)));
     file.read(reinterpret_cast<char*>(code.data()), code_size);
+    unpacked_native = Shader::Ampere::UnpackNativeAmpereCode(code);
+    if (unpacked_native) {
+        native_branch_targets = Shader::Ampere::CollectBranchTargets(unpacked_native->instructions);
+    }
     for (size_t i = 0; i < num_texture_types; ++i) {
         u32 key;
         Shader::TextureType type;
@@ -1135,7 +1205,7 @@ void FileEnvironment::Deserialize(std::ifstream& file, bool with_mesh_state) {
     if (stage == Shader::Stage::Compute) {
         file.read(reinterpret_cast<char*>(&workgroup_size), sizeof(workgroup_size))
             .read(reinterpret_cast<char*>(&shared_memory_size), sizeof(shared_memory_size));
-        initial_offset = Shader::Ampere::HasNativeAddressMap(code) ? sizeof(sph) : 0;
+        initial_offset = unpacked_native.has_value() ? sizeof(sph) : 0;
     } else {
         file.read(reinterpret_cast<char*>(&sph), sizeof(sph));
         initial_offset = sizeof(sph);
@@ -1149,7 +1219,8 @@ void FileEnvironment::Deserialize(std::ifstream& file, bool with_mesh_state) {
         }
     }
     // Native programs fold bank 1 reads as they did when they were built.
-    is_proprietary_driver = texture_bound == 2 || Shader::Ampere::HasNativeAddressMap(code);
+    is_proprietary_driver = texture_bound == 2 || unpacked_native.has_value() ||
+                            Shader::Ampere::HasNativeAddressMap(code);
 }
 
 void FileEnvironment::Dump(u64 pipeline_hash, u64 shader_hash) {
@@ -1157,18 +1228,44 @@ void FileEnvironment::Dump(u64 pipeline_hash, u64 shader_hash) {
 }
 
 u32 FileEnvironment::TranslateProgramAddress(u32 address) const {
-    if (const auto translated = Shader::Ampere::NativeProgramAddress(code, address)) return *translated;
-    if (Shader::Ampere::HasNativeAddressMap(code))
+    if (const auto translated = Shader::Ampere::NativeProgramAddress(code, address)) {
+        return *translated;
+    }
+    if (Shader::Ampere::HasNativeAddressMap(code)) {
         throw Shader::RuntimeError("Invalid cached native indirect branch address {:#x}", address);
+    }
     return address;
 }
 
 bool FileEnvironment::IsNativeProgram() const {
-    return Shader::Ampere::HasNativeAddressMap(code);
+    return unpacked_native.has_value() || Shader::Ampere::HasNativeAddressMap(code);
+}
+
+std::span<const Shader::Ampere::NativeRegisterRemap> FileEnvironment::NativeRegisterRemaps() const {
+    if (!register_remaps) {
+        register_remaps = Shader::Ampere::NativeRegisterRemaps(code);
+    }
+    return *register_remaps;
+}
+
+std::optional<Shader::Ampere::NativeAmpereView> FileEnvironment::NativeAmpereProgram() const {
+    if (!unpacked_native) {
+        return std::nullopt;
+    }
+    return Shader::Ampere::NativeAmpereView{
+        .code = unpacked_native->instructions,
+        .options = unpacked_native->options,
+        .uses_async_copy = unpacked_native->uses_async_copy,
+        .branch_targets = &native_branch_targets,
+    };
 }
 
 std::vector<std::pair<u32, u32>> FileEnvironment::NullStoragePointerSlots() const {
     return VideoCommon::NullStoragePointerSlots(cbuf_values, storage_pointer_types);
+}
+
+std::vector<u64> FileEnvironment::UnmappedStoragePointerTableKeys() const {
+    return VideoCommon::UnmappedStoragePointerTableKeys(storage_pointer_types);
 }
 
 std::vector<u64> FileEnvironment::MappedStoragePointerKeys() const {
@@ -1282,123 +1379,241 @@ std::optional<Shader::ReplaceConstant> FileEnvironment::GetReplaceConstBuffer(u3
 
 void SerializePipeline(std::span<const char> key, std::span<const GenericEnvironment* const> envs,
                        const std::filesystem::path& filename, u32 cache_version,
-                       bool with_mesh_state) try {
-    std::ofstream file(filename, std::ios::binary | std::ios::ate | std::ios::app);
-    file.exceptions(std::ifstream::failbit);
-    if (!file.is_open()) {
-        LOG_ERROR(Common_Filesystem, "Failed to open pipeline cache file {}",
-                  Common::FS::PathToUTF8String(filename));
-        return;
-    }
-    if (file.tellp() == 0) {
-        // Write header
-        file.write(MAGIC_NUMBER.data(), MAGIC_NUMBER.size())
-            .write(reinterpret_cast<const char*>(&cache_version), sizeof(cache_version));
-    }
-    if (!std::ranges::all_of(envs, &GenericEnvironment::CanBeSerialized)) {
-        return;
-    }
-    const u32 num_envs{static_cast<u32>(envs.size())};
-    file.write(reinterpret_cast<const char*>(&num_envs), sizeof(num_envs));
-    for (const GenericEnvironment* const env : envs) {
-        env->Serialize(file, with_mesh_state);
-    }
-    file.write(key.data(), key.size_bytes());
+                       bool with_mesh_state) {
+    // Size before this record: a failed append is cut off there, keeping the records before it.
+    std::streamoff record_begin{-1};
+    try {
+        std::ofstream file(filename, std::ios::binary | std::ios::ate | std::ios::app);
+        file.exceptions(std::ifstream::failbit);
+        if (!file.is_open()) {
+            LOG_ERROR(Common_Filesystem, "Failed to open pipeline cache file {}",
+                      Common::FS::PathToUTF8String(filename));
+            return;
+        }
+        if (file.tellp() != 0) {
+            record_begin = file.tellp();
+        } else {
+            // Write header
+            file.write(MAGIC_NUMBER.data(), MAGIC_NUMBER.size())
+                .write(reinterpret_cast<const char*>(&cache_version), sizeof(cache_version));
+        }
+        if (!std::ranges::all_of(envs, &GenericEnvironment::CanBeSerialized)) {
+            return;
+        }
+        const u32 num_envs{static_cast<u32>(envs.size())};
+        file.write(reinterpret_cast<const char*>(&num_envs), sizeof(num_envs));
+        for (const GenericEnvironment* const env : envs) {
+            env->Serialize(file, with_mesh_state);
+        }
+        file.write(key.data(), key.size_bytes());
+        file.flush();
 
-} catch (const std::ios_base::failure& e) {
-    LOG_ERROR(Common_Filesystem, "{}", e.what());
-    if (!Common::FS::RemoveFile(filename)) {
-        LOG_ERROR(Common_Filesystem, "Failed to delete pipeline cache file {}",
-                  Common::FS::PathToUTF8String(filename));
+    } catch (const std::ios_base::failure& e) {
+        LOG_ERROR(Common_Filesystem, "{}", e.what());
+        if (record_begin > 0) {
+            std::error_code ec;
+            std::filesystem::resize_file(filename, static_cast<std::uintmax_t>(record_begin), ec);
+            if (!ec) {
+                return;
+            }
+        }
+        if (!Common::FS::RemoveFile(filename)) {
+            LOG_ERROR(Common_Filesystem, "Failed to delete pipeline cache file {}",
+                      Common::FS::PathToUTF8String(filename));
+        }
     }
+}
+
+namespace {
+// A build that finds a cache of another version (switching branches or builds) sets it aside as
+// "<file>.v<version>" instead of deleting it. The build of that version takes it back.
+std::filesystem::path VersionBackupPath(const std::filesystem::path& file, u32 version) {
+    auto backup{file};
+    backup += fmt::format(".v{}", version);
+    return backup;
+}
+
+bool RestoreVersionBackup(const std::filesystem::path& file, u32 version) {
+    const auto backup{VersionBackupPath(file, version)};
+    std::error_code ec;
+    if (!std::filesystem::exists(backup, ec)) {
+        return false;
+    }
+    std::filesystem::rename(backup, file, ec);
+    if (ec) {
+        return false;
+    }
+    LOG_INFO(Common_Filesystem, "Restored pipeline cache {} from {}",
+             Common::FS::PathToUTF8String(file), Common::FS::PathToUTF8String(backup));
+    return true;
+}
+
+// Keeps the most recently written backups; each is a whole pipeline cache.
+void TrimVersionBackups(const std::filesystem::path& file, size_t keep) {
+    const std::string prefix{file.filename().string() + ".v"};
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> backups;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(file.parent_path(), ec)) {
+        const std::string name{entry.path().filename().string()};
+        if (name.size() > prefix.size() && name.starts_with(prefix) &&
+            std::all_of(name.begin() + prefix.size(), name.end(),
+                        [](unsigned char c) { return std::isdigit(c) != 0; })) {
+            backups.emplace_back(entry.last_write_time(ec), entry.path());
+        }
+    }
+    if (backups.size() <= keep) {
+        return;
+    }
+    std::ranges::sort(backups, std::greater{});
+    for (size_t i = keep; i < backups.size(); ++i) {
+        if (std::filesystem::remove(backups[i].second, ec)) {
+            LOG_INFO(Common_Filesystem, "Deleted old pipeline cache {}",
+                     Common::FS::PathToUTF8String(backups[i].second));
+        }
+    }
+}
+} // Anonymous namespace
+
+void RemovePipelineCacheVersionBackups(const std::filesystem::path& file) {
+    TrimVersionBackups(file, 0);
 }
 
 void LoadPipelines(
     std::stop_token stop_loading, const std::filesystem::path& filename, u32 expected_cache_version,
     Common::UniqueFunction<void, std::ifstream&, FileEnvironment> load_compute,
     Common::UniqueFunction<void, std::ifstream&, std::vector<FileEnvironment>> load_graphics,
-    bool with_mesh_state, u32 min_compatible_version, CacheUpgrade* upgrade) try {
-    std::ifstream file(filename, std::ios::binary | std::ios::ate);
-    if (!file.is_open()) {
-        return;
-    }
-    file.exceptions(std::ifstream::failbit);
-    const auto end{file.tellg()};
-    file.seekg(0, std::ios::beg);
+    bool with_mesh_state, u32 min_compatible_version, CacheUpgrade* upgrade) {
+    // End of the last record read whole. Its pipelines are loaded (and marked as stored), so a
+    // record that fails to read after it is cut off instead of deleting the whole file.
+    std::streamoff good_end{-1};
+    try {
+        if (std::error_code ec; !std::filesystem::exists(filename, ec)) {
+            RestoreVersionBackup(filename, expected_cache_version);
+        }
+        std::ifstream file(filename, std::ios::binary | std::ios::ate);
+        if (!file.is_open()) {
+            return;
+        }
+        file.exceptions(std::ifstream::failbit);
+        const auto end{file.tellg()};
+        file.seekg(0, std::ios::beg);
+        const std::streamoff file_end{static_cast<std::streamoff>(end)};
+        /// Bytes still to come; 0 rather than a huge number when the stream refused to tell.
+        const auto bytes_left = [&file, file_end]() -> u64 {
+            const std::streamoff here{static_cast<std::streamoff>(file.tellg())};
+            return here < 0 ? u64{0} : static_cast<u64>(file_end - here);
+        };
 
-    std::array<char, 8> magic_number;
-    u32 cache_version;
-    file.read(magic_number.data(), magic_number.size())
-        .read(reinterpret_cast<char*>(&cache_version), sizeof(cache_version));
-    const bool upgrading = upgrade != nullptr && magic_number == MAGIC_NUMBER &&
-                           cache_version >= min_compatible_version &&
-                           cache_version < expected_cache_version;
-    if (upgrading) {
-        upgrade->from_version = cache_version;
-    }
-    if (!upgrading && (magic_number != MAGIC_NUMBER || cache_version != expected_cache_version)) {
-        file.close();
-        if (cache_version != expected_cache_version && magic_number == MAGIC_NUMBER) {
-            std::filesystem::path backup = filename;
-            backup += fmt::format(".v{}", cache_version);
+        std::array<char, 8> magic_number;
+        u32 cache_version;
+        file.read(magic_number.data(), magic_number.size())
+            .read(reinterpret_cast<char*>(&cache_version), sizeof(cache_version));
+        // Switching back to a build: its own cache, set aside earlier, beats translating the other
+        // build's cache again.
+        std::error_code backup_ec;
+        const bool own_backup =
+            cache_version != expected_cache_version &&
+            std::filesystem::exists(VersionBackupPath(filename, expected_cache_version), backup_ec);
+        const bool upgrading = upgrade != nullptr && magic_number == MAGIC_NUMBER &&
+                               cache_version >= min_compatible_version &&
+                               cache_version < expected_cache_version && !own_backup;
+        if (upgrading) {
+            upgrade->from_version = cache_version;
+        }
+        if (!upgrading &&
+            (magic_number != MAGIC_NUMBER || cache_version != expected_cache_version)) {
+            file.close();
+            if (cache_version != expected_cache_version && magic_number == MAGIC_NUMBER) {
+                const auto backup{VersionBackupPath(filename, cache_version)};
+                std::error_code ec;
+                std::filesystem::rename(filename, backup, ec);
+                if (!ec) {
+                    LOG_INFO(Common_Filesystem, "Renamed old pipeline cache (v{}) to {}",
+                             cache_version, Common::FS::PathToUTF8String(backup));
+                    TrimVersionBackups(filename, 2);
+                    // This version's own cache may be waiting from an earlier switch. Its name
+                    // says it is, so this runs once: a file that isn't is set aside above.
+                    if (RestoreVersionBackup(filename, expected_cache_version)) {
+                        LoadPipelines(stop_loading, filename, expected_cache_version,
+                                      std::move(load_compute), std::move(load_graphics),
+                                      with_mesh_state, min_compatible_version, upgrade);
+                    }
+                    return;
+                }
+            }
+            if (Common::FS::RemoveFile(filename)) {
+                if (magic_number != MAGIC_NUMBER) {
+                    LOG_ERROR(Common_Filesystem, "Invalid pipeline cache file");
+                }
+                if (cache_version != expected_cache_version) {
+                    LOG_INFO(Common_Filesystem, "Deleting old pipeline cache");
+                }
+            } else {
+                LOG_ERROR(Common_Filesystem,
+                          "Invalid pipeline cache file and failed to delete it in \"{}\"",
+                          Common::FS::PathToUTF8String(filename));
+            }
+            return;
+        }
+        good_end = file.tellg();
+        while (file.tellg() != end) {
+            if (stop_loading.stop_requested()) {
+                return;
+            }
+            const auto record_begin{file.tellg()};
+            u32 num_envs{};
+            file.read(reinterpret_cast<char*>(&num_envs), sizeof(num_envs));
+            // One record is one pipeline: at least one environment, and each costs its six-word
+            // header before any of its variable parts. A count that the rest of the file cannot
+            // hold is a damaged record, and `envs.front()` below would not survive it either.
+            constexpr u64 min_env_bytes{6 * sizeof(u64)};
+            const u64 record_left{bytes_left()};
+            if (num_envs == 0 || record_left < min_env_bytes ||
+                static_cast<u64>(num_envs) > record_left / min_env_bytes) {
+                throw std::ios_base::failure{"pipeline cache record has an implausible count"};
+            }
+            std::vector<FileEnvironment> envs(num_envs);
+            for (FileEnvironment& env : envs) {
+                env.Deserialize(file, with_mesh_state, bytes_left());
+            }
+            const bool is_compute{envs.front().ShaderStage() == Shader::Stage::Compute};
+            if (is_compute) {
+                load_compute(file, std::move(envs.front()));
+            } else {
+                load_graphics(file, std::move(envs));
+            }
+            if (upgrading) {
+                const auto record_end{file.tellg()};
+                std::string& record = upgrade->records.emplace_back(
+                    static_cast<size_t>(record_end - record_begin), '\0');
+                file.seekg(record_begin);
+                file.read(record.data(), static_cast<std::streamsize>(record.size()));
+                upgrade->is_compute.push_back(is_compute);
+            }
+            good_end = file.tellg();
+        }
+
+    } catch (const std::ios_base::failure& e) {
+        LOG_ERROR(Common_Filesystem, "{}", e.what());
+        if (upgrade != nullptr && upgrade->from_version != 0) {
+            // The records read so far are written again under the current version.
+            return;
+        }
+        if (good_end > 0) {
             std::error_code ec;
-            std::filesystem::rename(filename, backup, ec);
+            std::filesystem::resize_file(filename, static_cast<std::uintmax_t>(good_end), ec);
             if (!ec) {
-                LOG_INFO(Common_Filesystem, "Renamed old pipeline cache (v{}) to {}",
-                         cache_version, Common::FS::PathToUTF8String(backup));
+                LOG_WARNING(Common_Filesystem,
+                            "Pipeline cache file {} ends in a damaged record; kept the {} bytes "
+                            "before it",
+                            Common::FS::PathToUTF8String(filename), good_end);
                 return;
             }
         }
-        if (Common::FS::RemoveFile(filename)) {
-            if (magic_number != MAGIC_NUMBER) {
-                LOG_ERROR(Common_Filesystem, "Invalid pipeline cache file");
-            }
-            if (cache_version != expected_cache_version) {
-                LOG_INFO(Common_Filesystem, "Deleting old pipeline cache");
-            }
-        } else {
-            LOG_ERROR(Common_Filesystem,
-                      "Invalid pipeline cache file and failed to delete it in \"{}\"",
+        if (!Common::FS::RemoveFile(filename)) {
+            LOG_ERROR(Common_Filesystem, "Failed to delete pipeline cache file {}",
                       Common::FS::PathToUTF8String(filename));
         }
-        return;
-    }
-    while (file.tellg() != end) {
-        if (stop_loading.stop_requested()) {
-            return;
-        }
-        const auto record_begin{file.tellg()};
-        u32 num_envs{};
-        file.read(reinterpret_cast<char*>(&num_envs), sizeof(num_envs));
-        std::vector<FileEnvironment> envs(num_envs);
-        for (FileEnvironment& env : envs) {
-            env.Deserialize(file, with_mesh_state);
-        }
-        const bool is_compute{envs.front().ShaderStage() == Shader::Stage::Compute};
-        if (is_compute) {
-            load_compute(file, std::move(envs.front()));
-        } else {
-            load_graphics(file, std::move(envs));
-        }
-        if (upgrading) {
-            const auto record_end{file.tellg()};
-            std::string& record =
-                upgrade->records.emplace_back(static_cast<size_t>(record_end - record_begin), '\0');
-            file.seekg(record_begin);
-            file.read(record.data(), static_cast<std::streamsize>(record.size()));
-            upgrade->is_compute.push_back(is_compute);
-        }
-    }
-
-} catch (const std::ios_base::failure& e) {
-    LOG_ERROR(Common_Filesystem, "{}", e.what());
-    if (upgrade != nullptr && upgrade->from_version != 0) {
-        // The records read so far are written again under the current version.
-        return;
-    }
-    if (!Common::FS::RemoveFile(filename)) {
-        LOG_ERROR(Common_Filesystem, "Failed to delete pipeline cache file {}",
-                  Common::FS::PathToUTF8String(filename));
     }
 }
 

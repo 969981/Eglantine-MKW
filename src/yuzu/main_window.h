@@ -14,6 +14,7 @@
 #include <set>
 
 #include <filesystem>
+#include <QColor>
 #include <QElapsedTimer>
 #include <QFutureWatcher>
 #include <QMainWindow>
@@ -46,6 +47,7 @@
 #include <QFuture>
 #include <QFutureWatcher>
 #include "frontend_common/update_checker.h"
+#include "updater/tester_build_monitor.h"
 #endif
 
 class QtConfig;
@@ -62,10 +64,12 @@ class QPushButton;
 class QProgressDialog;
 class NupProgressDialog;
 class ShaderWarmDialog;
+class NxTools;
 class QSlider;
 class QHBoxLayout;
 class WaitTreeWidget;
 class PerformanceOverlay;
+class ShaderStatusOverlay;
 #ifdef HAS_RESHADE
 class ConfigurePostProcessing;
 #endif
@@ -184,7 +188,6 @@ class MainWindow : public QMainWindow {
     static const int max_recent_files_item = 10;
 
 public:
-    void filterBarSetChecked(bool state);
     void UpdateUITheme();
     explicit MainWindow(bool has_broken_vulkan);
     ~MainWindow() override;
@@ -281,6 +284,7 @@ private:
 
     void ConnectWidgetEvents();
     void ConnectMenuEvents();
+    void InitializeMenuIcons();
     void UpdateMenuState();
 
     void SetupPrepareForSleep();
@@ -331,7 +335,7 @@ private:
     bool ConfirmChangeGame();
     bool ConfirmForceLockedExit();
     void RequestGameExit();
-    void changeEvent(QEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void moveEvent(QMoveEvent* event) override;
@@ -376,6 +380,7 @@ private slots:
     void OnGameListPrepareShaderWarm(u64 program_id, const std::string& game_path);
     void OnGameListDeleteShaderWarm(u64 program_id);
     void OnGameListExtractNup(const std::string& game_path);
+    void OnGameListExtractMusic(const std::string& game_path);
     void OnGameListEditNupMetadata(const std::string& game_path);
     void OnGameListCopyTID(u64 program_id);
     void OnGameListCreateShortcut(u64 program_id, const std::string& game_path,
@@ -384,7 +389,6 @@ private slots:
     void OnGameListAddDirectory();
     void OnGameListShowList(bool show);
     void OnGameListOpenPerGameProperties(const std::string& file);
-    void OnLinkToRyujinx(const u64& program_id);
     void OnMenuLoadFile();
     void OnMenuLoadFolder();
     void IncrementInstallProgress();
@@ -402,6 +406,7 @@ private slots:
     void OnToggleGraphicsAPI();
     void OnToggleDockedMode();
     void OnToggleGpuAccuracy();
+    void OnToggleGraphicsPath();
     void OnToggleAdaptingFilter();
     void OnConfigurePerGame();
     void OnLoadAmiibo();
@@ -420,6 +425,7 @@ private slots:
     void OnToggleFilterBar();
     void OnToggleStatusBar();
     void OnTogglePerfOverlay();
+    void UpdateShaderStatusOverlay();
 #ifdef HAS_RESHADE
     void OnPostProcessingShaders();
 #endif
@@ -440,7 +446,8 @@ private slots:
     void SetTreeView();
     void SetCarouselView();
 
-    void CheckIconSize();
+    void SetGameIconSize(u32 size);
+    void SyncIconSizeActions();
     void ToggleShowGameName();
 
     void LaunchFirmwareApplet(u64 program_id, std::optional<Service::NFP::CabinetMode> mode);
@@ -463,10 +470,12 @@ private slots:
 #ifdef ENABLE_UPDATE_CHECKER
     void OnEmulatorUpdateAvailable();
     void OnCheckForUpdates();
+    void OnVersionManager();
 #endif
 
 private:
     void OpenConfigureDialog(bool select_profiles);
+    bool PrepareNxWrite();
     void RemovePlayTimeData(u64 program_id);
     bool SelectRomFSDumpTarget(const FileSys::ContentProvider&, u64 program_id,
                                u64* selected_title_id, u8* selected_content_record_type);
@@ -481,7 +490,9 @@ private:
     void UpdatePostShaderText();
     void UpdateVolumeUI();
     void UpdateStatusBar();
+    void UpdateSessionTimer();
     void UpdateGPUAccuracyButton();
+    void UpdateGraphicsPathButton();
     void UpdateStatusButtons();
     void UpdateUISettings();
     void UpdateInputDrivers();
@@ -528,6 +539,8 @@ private:
     bool update_check_running{};
     // Set when the user asked for the check, so the result is always reported
     bool update_check_manual{};
+    // Only inside a tester build, which follows a branch or pull request instead of releases
+    std::unique_ptr<TesterBuildMonitor> tester_monitor;
 #endif
 
     MultiplayerState* multiplayer_state = nullptr;
@@ -540,6 +553,7 @@ private:
     QTimer emu_terminate_timer;
     OverlayDialog* shutdown_dialog{};
     PerformanceOverlay* perf_overlay = nullptr;
+    ShaderStatusOverlay* shader_status_overlay = nullptr;
 #ifdef HAS_RESHADE
     ConfigurePostProcessing* post_processing_dialog = nullptr;
 #endif
@@ -554,10 +568,12 @@ private:
     QLabel* res_scale_label = nullptr;
     QLabel* emu_speed_label = nullptr;
     QLabel* game_fps_label = nullptr;
+    QLabel* session_timer_label = nullptr;
     QLabel* emu_frametime_label = nullptr;
     QLabel* tas_label = nullptr;
     QLabel* firmware_label = nullptr;
     QPushButton* gpu_accuracy_button = nullptr;
+    QPushButton* graphics_path_button = nullptr;
     QPushButton* renderer_status_button = nullptr;
     QPushButton* refresh_button = nullptr;
     QPushButton* dock_status_button = nullptr;
@@ -568,6 +584,9 @@ private:
     QWidget* volume_popup = nullptr;
     QSlider* volume_slider = nullptr;
     QTimer status_bar_update_timer;
+    QElapsedTimer session_timer;
+    QColor theme_window_color;
+    bool updating_theme = false;
 
     // Stores what suffix to add to the FPS counter, e.g. Unlocked.
     QString m_fpsSuffix{};
@@ -579,6 +598,7 @@ private:
     bool emulation_running = false;
     bool boot_in_progress = false;
     bool close_pending = false;
+    bool close_confirming = false;
 
     /// Starts the built-in MCP server if enabled by setting or command line (no-op without it).
     void MaybeStartMcpServer(bool cli_enable, std::optional<u16> cli_port, bool cli_allow_writes);
@@ -621,6 +641,7 @@ private:
     QAction* mcp_status_action = nullptr;
     QAction* mcp_enable_action = nullptr;
     QAction* mcp_writes_action = nullptr;
+    QAction* mcp_debug_server_action = nullptr;
 #endif
     // The path to the game currently running
     QString current_game_path;
@@ -635,17 +656,12 @@ private:
     QTimer mouse_hide_timer;
     QTimer update_input_timer;
 
-    QString startup_icon_theme;
-
     QActionGroup* game_size_actions;
 
     // Debugger panes
     ControllerDialog* controller_dialog = nullptr;
 
     QAction* actions_recent_files[max_recent_files_item];
-
-    // stores default icon theme search paths for the platform
-    QStringList default_theme_paths;
 
     HotkeyRegistry hotkey_registry;
 
@@ -658,6 +674,8 @@ private:
     std::shared_ptr<std::atomic_bool> nup_cancel;
     bool nup_running{};
     QPointer<ShaderWarmDialog> shader_warm_dialog;
+    NxTools* nx_tools = nullptr;
+    bool nx_write_in_progress = false;
     std::string nup_source_path;
 
     // Last game booted, used for multi-process apps

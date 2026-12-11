@@ -133,6 +133,10 @@ public:
     /// Mark region as modified from the CPU
     /// but don't mark it as modified until FlusHCachedWrites is called.
     void CachedCpuWrite(VAddr dirty_cpu_addr, u64 query_size) {
+        static constexpr bool reuse_clean = true;
+        if (reuse_clean) {
+            ++cpu_epoch;
+        }
         IteratePages<true>(dirty_cpu_addr, query_size, [this](Manager* manager, u64 offset, size_t size) {
             const VAddr cpu_address = manager->cpu_addr + offset;
             manager->ChangeRegionState(Type::CachedCPU, true, cpu_address, size);
@@ -206,6 +210,17 @@ public:
                                           static_cast<s64>(end - begin), func);
         });
     }
+    /// Requires the range to be protected and CPU-clean, including at partially covered words.
+    [[nodiscard]] bool IsRegionUploadClean(VAddr query_cpu_addr, u64 query_size) {
+        return !IteratePages<true>(query_cpu_addr, query_size,
+                                  [](Manager* manager, u64 offset, size_t size) {
+            return manager->DirtyWords(offset / BYTES_PER_WORD,
+                                       (offset + size - 1) / BYTES_PER_WORD) != 0 &&
+                   (manager->IsRegionModified(Type::CPU, offset, size) ||
+                    manager->IsRegionModified(Type::Untracked, offset, size));
+        });
+    }
+
     /// Verify mode: true when the clean words of the managers over a range match a recount.
     [[nodiscard]] bool CleanWordsHold(VAddr query_cpu_addr, u64 query_size) const noexcept {
         const size_t first = query_cpu_addr >> HIGHER_PAGE_BITS;

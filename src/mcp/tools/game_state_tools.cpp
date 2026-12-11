@@ -68,11 +68,8 @@ json LoadStore(std::string_view kind, u64 program_id) {
     if (text.empty()) {
         return json::object();
     }
-    try {
-        return json::parse(text);
-    } catch (...) {
-        return json::object();
-    }
+    auto value = json::parse(text, nullptr, false);
+    return value.is_discarded() ? json::object() : std::move(value);
 }
 
 /// Writes a store file, creating its directory. A failed write is only logged.
@@ -991,7 +988,7 @@ BackgroundRoute& Background() {
 /// when no such route exists.
 std::optional<json> LoadRouteSteps(ToolContext& ctx, const json& args, std::string& error) {
     if (args.contains("steps")) {
-        return args["steps"];
+        return std::optional<json>{std::in_place, args["steps"]};
     }
     std::scoped_lock lock{g_store_mutex};
     const json store = LoadStore("routes", ProgramId(ctx));
@@ -1000,7 +997,7 @@ std::optional<json> LoadRouteSteps(ToolContext& ctx, const json& args, std::stri
         error = "no route '" + name + "' for this game (route_list)";
         return std::nullopt;
     }
-    return store["routes"][name]["steps"];
+    return std::optional<json>{std::in_place, store["routes"][name]["steps"]};
 }
 
 /// route_run tool: validates the steps, then either runs them on the calling thread (blocking

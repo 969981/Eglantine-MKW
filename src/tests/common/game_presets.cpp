@@ -45,7 +45,9 @@ void CheckPreset(const Settings::Values& settings, u64 program_id) {
     CHECK(settings.vram_usage_mode.GetValue() == Settings::VramUsageMode::Conservative);
     CHECK(settings.use_reactive_flushing.GetValue() ==
           (program_id == Settings::OcarinaOfTimeProgramId));
-    CHECK(settings.vsync_mode.GetValue() == Settings::VSyncMode::FifoRelaxed);
+    CHECK(settings.vsync_mode.GetValue() ==
+          (program_id == Settings::MarioKartWorldProgramId ? Settings::VSyncMode::Mailbox
+                                                          : Settings::VSyncMode::FifoRelaxed));
     CHECK(settings.use_docked_mode.GetValue() == Settings::ConsoleMode::Docked);
     CHECK(settings.scaling_filter.GetValue() == Settings::ScalingFilter::ScaleForce);
     CHECK(settings.anti_aliasing.GetValue() == Settings::AntiAliasing::Fxaa);
@@ -141,6 +143,23 @@ TEST_CASE("Game preset overrides saved settings for the session", "[game_presets
     CHECK(settings->resolution_setup.UsingGlobal());
     REQUIRE(Settings::ApplyGamePreset(*settings, program_id, true));
     CheckPreset(*settings, program_id);
+}
+
+TEST_CASE("Donkey Kong Bananza preset uses real GPU time and no memory operation sync",
+          "[game_presets]") {
+    auto settings = std::make_unique<Settings::Values>();
+    settings->gpu_clock.SetGlobal(true);
+    settings->gpu_clock.SetValue(Settings::GpuClock::Boost);
+    settings->sync_memory_operations.SetGlobal(true);
+    settings->sync_memory_operations.SetValue(true);
+    REQUIRE(Settings::ApplyGamePreset(*settings, Settings::DonkeyKongBananzaProgramId, true));
+    CHECK(settings->gpu_clock.GetValue() == Settings::GpuClock::Normal);
+    CHECK_FALSE(settings->sync_memory_operations.GetValue());
+    CHECK(settings->vsync_mode.GetValue() == Settings::VSyncMode::Mailbox);
+    CHECK(settings->use_reactive_flushing.GetValue());
+    // The global preferences stay as they were.
+    CHECK(settings->gpu_clock.GetValue(true) == Settings::GpuClock::Boost);
+    CHECK(settings->sync_memory_operations.GetValue(true));
 }
 
 TEST_CASE("Game preset does not change unrelated games", "[game_presets]") {

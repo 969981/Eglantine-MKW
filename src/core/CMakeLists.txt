@@ -49,6 +49,7 @@ add_library(core STATIC
     debugger/gdbstub.h
     debugger/gdbstub_arch.cpp
     debugger/gdbstub_arch.h
+    debugger/mapped_range_hook.h
     debugger/nx2_debug_server.cpp
     debugger/nx2_debug_server.h
     debugger/nx2_debug_tools.cpp
@@ -67,6 +68,8 @@ add_library(core STATIC
     file_sys/content_archive.h
     file_sys/control_metadata.cpp
     file_sys/control_metadata.h
+    file_sys/decrypted_nca.cpp
+    file_sys/decrypted_nca.h
     file_sys/errors.h
     file_sys/fs_directory.h
     file_sys/fs_file.h
@@ -142,8 +145,13 @@ add_library(core STATIC
     file_sys/registered_cache.h
     file_sys/nup_container.cpp
     file_sys/nup_container.h
+    file_sys/music_extract.cpp
+    file_sys/music_extract.h
     file_sys/nup_writer.cpp
     file_sys/nup_writer.h
+    file_sys/nup_extract.cpp
+    file_sys/extraction_boundary.cpp
+    file_sys/extraction_boundary.h
     file_sys/romfs.cpp
     file_sys/romfs.h
     file_sys/romfs_factory.cpp
@@ -402,6 +410,43 @@ add_library(core STATIC
     hle/kernel/svc_results.h
     hle/kernel/svc_types.h
     hle/result.h
+    hle/nvn/aapcs64.h
+    hle/nvn/bridge.cpp
+    hle/nvn/bridge.h
+    hle/nvn/config.h
+    hle/nvn/dynsym.cpp
+    hle/nvn/dynsym.h
+    hle/nvn/function_table.cpp
+    hle/nvn/function_table.h
+    hle/nvn/functions_buffer.cpp
+    hle/nvn/functions_cmdbuf.cpp
+    hle/nvn/functions_cmdbuf_bind.cpp
+    hle/nvn/functions_device.cpp
+    hle/nvn/functions_dlss.cpp
+    hle/nvn/functions_event.cpp
+    hle/nvn/functions_native_image.cpp
+    hle/nvn/functions_nv.cpp
+    hle/nvn/functions_pool.cpp
+    hle/nvn/functions_program.cpp
+    hle/nvn/functions_queue.cpp
+    hle/nvn/functions_sampler.cpp
+    hle/nvn/functions_state.cpp
+    hle/nvn/functions_sync.cpp
+    hle/nvn/functions_texture.cpp
+    hle/nvn/functions_window.cpp
+    hle/nvn/hle_call.h
+    hle/nvn/hle_running.h
+    hle/nvn/hle_runtime.cpp
+    hle/nvn/hle_runtime.h
+    hle/nvn/present_pacing.h
+    hle/nvn/sdk_device_info.cpp
+    hle/nvn/sdk_device_info.h
+    hle/nvn/sdk_dlss_layout.cpp
+    hle/nvn/sdk_dlss_layout.h
+    hle/nvn/sdk_impl_table.cpp
+    hle/nvn/sdk_impl_table.h
+    hle/nvn/thunk_encoding.cpp
+    hle/nvn/thunk_encoding.h
     hle/service/acc/acc.cpp
     hle/service/acc/acc.h
     hle/service/acc/async_context.cpp
@@ -581,6 +626,8 @@ add_library(core STATIC
     hle/service/bcat/news/news_data_service.h
     hle/service/bcat/news/builtin_news.cpp
     hle/service/bcat/news/builtin_news.h
+    hle/service/bcat/news/builtin_news_boundary.cpp
+    hle/service/bcat/news/builtin_news_boundary.h
     hle/service/bcat/news/news_storage.cpp
     hle/service/bcat/news/news_storage.h
     hle/service/bcat/news/news_database_service.cpp
@@ -1055,6 +1102,8 @@ add_library(core STATIC
     hle/service/nx2_streamplay.h
     hle/service/nx2_stub_interface.h
     hle/service/nx2_gsv.h
+    hle/service/nx2_native_image_directory.h
+    hle/service/nx2_native_pool.h
     hle/service/nx2_frame_interval.h
     hle/service/nx2_oot_time.h
     hle/service/services.cpp
@@ -1157,6 +1206,8 @@ add_library(core STATIC
     internal_network/wifi_scanner.h
     launch_timestamp_cache.cpp
     launch_timestamp_cache.h
+    launch_timestamp_cache_json.cpp
+    launch_timestamp_cache_json.h
     loader/deconstructed_rom_directory.cpp
     loader/deconstructed_rom_directory.h
     loader/kip.cpp
@@ -1175,6 +1226,8 @@ add_library(core STATIC
     loader/nsp.h
     loader/nup.cpp
     loader/nup.h
+    loader/nx.cpp
+    loader/nx.h
     loader/xci.cpp
     loader/xci.h
     memory.cpp
@@ -1184,10 +1237,15 @@ add_library(core STATIC
     memory/dmnt_cheat_types.h
     memory/dmnt_cheat_vm.cpp
     memory/dmnt_cheat_vm.h
+    memory/page_tracker.h
+    memory/page_tracker_state.cpp
+    memory/page_tracker_state.h
+    memory/read_traps.h
     perf_stats.cpp
     perf_stats.h
     reporter.cpp
     reporter.h
+    reporter_json.cpp
     tools/freezer.cpp
     tools/freezer.h
     tools/renderdoc.cpp
@@ -1229,6 +1287,25 @@ else()
     if (CXX_CLANG AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 20)
         target_compile_options(core PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-cast-function-type-mismatch>)
     endif()
+
+    if (CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+        target_compile_options(core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+        # Core gameplay and service sources use statuses. Keep exceptions at the adapters
+        # for host libraries, the debugger RPC handlers and the resumable NUP writer.
+        # Only the precompiled NX integration is deferred.
+        set_property(SOURCE
+            debugger/debugger.cpp
+            debugger/nx2_debug_server.cpp
+            debugger/nx2_debug_tools.cpp
+            file_sys/extraction_boundary.cpp
+            file_sys/nup_writer.cpp
+            hle/service/bcat/news/builtin_news_boundary.cpp
+            launch_timestamp_cache_json.cpp
+            loader/nx.cpp
+            reporter_json.cpp
+            APPEND PROPERTY COMPILE_OPTIONS -fexceptions
+        )
+    endif()
 endif()
 
 target_include_directories(core PRIVATE ${OPUS_INCLUDE_DIRS})
@@ -1250,7 +1327,7 @@ target_link_libraries(core PRIVATE
     RenderDoc::API
     ZLIB::ZLIB)
 
-target_link_libraries(core PUBLIC httplib::httplib zstd::zstd)
+target_link_libraries(core PUBLIC httplib::httplib zstd::zstd nxformat_reader)
 
 if (ENABLE_WEB_SERVICE)
     target_compile_definitions(core PUBLIC ENABLE_WEB_SERVICE)
@@ -1274,6 +1351,20 @@ if (HAS_NCE)
         arm/nce/patcher.h
         arm/nce/visitor_base.h)
     target_link_libraries(core PRIVATE merry::oaknut)
+
+    if (CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+        # Oaknut allocates executable memory and throws std::bad_alloc when the allocation
+        # fails. The patcher header is included by these TUs, so keep exceptions on for them
+        # rather than for the whole target.
+        set_property(SOURCE
+            arm/nce/arm_nce.cpp
+            arm/nce/patcher.cpp
+            hle/service/ro/ro.cpp
+            loader/deconstructed_rom_directory.cpp
+            loader/nro.cpp
+            loader/nso.cpp
+            APPEND PROPERTY COMPILE_OPTIONS -fexceptions)
+    endif()
 endif()
 
 if (ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64 OR ARCHITECTURE_riscv64 OR ARCHITECTURE_loongarch64)

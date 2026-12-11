@@ -8,6 +8,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <memory>
+#include <QScreen>
+#include <QScrollArea>
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
@@ -68,7 +70,8 @@ ConfigureDialog::ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_,
       performance_state{std::make_unique<Performance::State>()},
       performance_gpu_tab{
           std::make_unique<ConfigureGpu>(*performance_state, vk_device_records, this)},
-      performance_shaders_tab{std::make_unique<ConfigureShaders>(system_, *builder, this)},
+      performance_shaders_tab{
+          std::make_unique<ConfigureShaders>(system_, *builder, vk_device_records, this)},
       performance_ram_tab{std::make_unique<ConfigureRam>(system_, *builder, this)},
       profile_tab{std::make_unique<ConfigureProfileManager>(system_, this)},
       system_tab{std::make_unique<ConfigureSystem>(system_, nullptr, *builder, this)},
@@ -76,24 +79,10 @@ ConfigureDialog::ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_,
     Settings::SetConfiguringGlobal(true);
 
     ui->setupUi(this);
+    ui->buttonBox->button(QDialogButtonBox::Ok)
+        ->setObjectName(QStringLiteral("configureAcceptButton"));
 
-    ui->tabWidget->addTab(applets_tab.get(), tr("Applets"));
-    ui->tabWidget->addTab(audio_tab.get(), tr("Audio"));
-    ui->tabWidget->addTab(cpu_tab.get(), tr("CPU"));
-    ui->tabWidget->addTab(debug_tab_tab.get(), tr("Debug"));
-    ui->tabWidget->addTab(filesystem_tab.get(), tr("Filesystem"));
-    ui->tabWidget->addTab(general_tab.get(), tr("General"));
-    ui->tabWidget->addTab(graphics_tab.get(), tr("Graphics"));
-    ui->tabWidget->addTab(graphics_advanced_tab.get(), tr("GraphicsAdvanced"));
-    ui->tabWidget->addTab(graphics_extensions_tab.get(), tr("GraphicsExtra"));
-    ui->tabWidget->addTab(frame_gen_tab.get(), tr("Frame Generation"));
-    ui->tabWidget->addTab(hotkeys_tab.get(), tr("Hotkeys"));
-    ui->tabWidget->addTab(input_tab.get(), tr("Controls"));
-    ui->tabWidget->addTab(profile_tab.get(), tr("Profiles"));
-    ui->tabWidget->addTab(network_tab.get(), tr("Network"));
-    ui->tabWidget->addTab(system_tab.get(), tr("System"));
-    ui->tabWidget->addTab(ui_tab.get(), tr("Game List"));
-    ui->tabWidget->addTab(web_tab.get(), tr("Web"));
+    input_tab->hide();
 
     web_tab->SetWebServiceConfigEnabled(enable_web_config);
     hotkeys_tab->Populate(registry);
@@ -113,6 +102,15 @@ ConfigureDialog::ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_,
     connect(ui_tab.get(), &ConfigureUi::LanguageChanged, this, &ConfigureDialog::OnLanguageChanged);
     connect(general_tab.get(), &ConfigureGeneral::ExternalContentDirsChanged, this,
             &ConfigureDialog::ExternalContentDirsChanged);
+    connect(general_tab.get(), &ConfigureGeneral::OpenVersionManagerRequested, this, [this] {
+        emit OpenVersionManagerRequested();
+        accept();
+    });
+    connect(general_tab.get(), &ConfigureGeneral::LaunchExperimentalBuildRequested, this,
+            [this](const QString& install_dir) {
+                emit LaunchExperimentalBuildRequested(install_dir);
+                accept();
+            });
     connect(ui->selectorList, &QListWidget::itemSelectionChanged, this,
             &ConfigureDialog::UpdateVisibleTabs);
 
@@ -122,8 +120,13 @@ ConfigureDialog::ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_,
                 &ConfigureDialog::HandleApplyButtonClicked);
     }
 
-    adjustSize();
+    for (auto* button : ui->buttonBox->buttons()) {
+        button->setIcon({});
+    }
+
     ui->selectorList->setCurrentRow(0);
+    const QSize available = screen()->availableGeometry().size() - QSize{48, 64};
+    resize(sizeHint().expandedTo(QSize{1150, 780}).boundedTo(available));
 
     // Selects the leftmost button on the bottom bar (Cancel as of writing)
     ui->buttonBox->setFocus();
@@ -183,6 +186,7 @@ void ConfigureDialog::RetranslateUI() {
     ui->tabWidget->setCurrentIndex(old_index);
 }
 
+
 void ConfigureDialog::HandleApplyButtonClicked() {
     UISettings::values.configuration_applied = true;
     ApplyConfiguration();
@@ -191,9 +195,14 @@ void ConfigureDialog::HandleApplyButtonClicked() {
 Q_DECLARE_METATYPE(QList<QWidget*>);
 
 void ConfigureDialog::PopulateSelectionList() {
+    QList<QWidget*> general_tabs{general_tab.get()};
+    if (QWidget* const updates_page = general_tab->UpdatesPage()) {
+        general_tabs.push_back(updates_page);
+    }
+    general_tabs.append({hotkeys_tab.get(), ui_tab.get(), web_tab.get(), debug_tab_tab.get()});
+
     const std::array<std::pair<QString, QList<QWidget*>>, 7> items{
-        {{tr("General"),
-          {general_tab.get(), hotkeys_tab.get(), ui_tab.get(), web_tab.get(), debug_tab_tab.get()}},
+        {{tr("General"), general_tabs},
          {tr("System"),
           {system_tab.get(), profile_tab.get(), network_tab.get(), filesystem_tab.get(),
            applets_tab.get()}},
@@ -212,6 +221,26 @@ void ConfigureDialog::PopulateSelectionList() {
     ui->selectorList->clear();
     for (const auto& entry : items) {
         auto* const item = new QListWidgetItem(entry.first);
+        item->setSizeHint(QSize{0, 32});
+        for (auto* page : entry.second) {
+            if (!page_containers.contains(page)) {
+                QWidget* container = page;
+                if (!qobject_cast<QScrollArea*>(page)) {
+                    auto* scroll = new QScrollArea(ui->tabWidget);
+                    scroll->setFrameShape(QFrame::NoFrame);
+                    scroll->setWidgetResizable(true);
+                    scroll->viewport()->setBackgroundRole(QPalette::Window);
+                    if (auto* layout = page->layout();
+                        layout && layout->sizeConstraint() == QLayout::SetDefaultConstraint) {
+                        layout->setSizeConstraint(QLayout::SetMinimumSize);
+                    }
+                    scroll->setWidget(page);
+                    container = scroll;
+                }
+                container->hide();
+                page_containers.insert(page, container);
+            }
+        }
         item->setData(Qt::UserRole, QVariant::fromValue(entry.second));
 
         ui->selectorList->addItem(item);
@@ -228,7 +257,7 @@ void ConfigureDialog::SelectProfilesTab() {
         }
     }
 
-    ui->tabWidget->setCurrentWidget(profile_tab.get());
+    ui->tabWidget->setCurrentWidget(page_containers.value(profile_tab.get()));
 }
 
 void ConfigureDialog::OnLanguageChanged(const QString& locale) {
@@ -255,6 +284,6 @@ void ConfigureDialog::UpdateVisibleTabs() {
 
     for (auto* const tab : tabs) {
         LOG_DEBUG(Frontend, "{}", tab->accessibleName().toStdString());
-        ui->tabWidget->addTab(tab, tab->accessibleName());
+        ui->tabWidget->addTab(page_containers.value(tab), tab->accessibleName());
     }
 }

@@ -7,6 +7,8 @@
 // SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/cityhash.h"
+#include "video_core/nx2_resource_trace.h"
 #include <algorithm>
 #include <map>
 #include <array>
@@ -35,11 +37,14 @@
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 
 #include "common/assert.h"
+#include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/exception.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "core/hle/nvn/hle_running.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/gpu.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/native_query_trace.h"
@@ -82,8 +87,15 @@ using Maxwell = Tegra::Engines::Maxwell3D::Regs;
 using VideoCommon::ImageViewId;
 using VideoCommon::ImageViewType;
 
-
 namespace {
+bool TrimDrawCommands() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_NX2_TRIM_DRAW_COMMANDS");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
 /// read_gpu_memory: the first address space (the bound channel's first) that maps the whole range,
 /// read as the GPU reads it, without flushing GPU caches.
 VideoCore::Nx2Debug::GpuReadResult ReadGpuMemory(std::span<Tegra::MemoryManager* const> spaces,
@@ -125,6 +137,155 @@ struct DrawParams {
     u32 first_index;
     bool is_indexed;
 };
+
+constexpr u64 MaxVerticesPerDraw = 1ULL << 24;
+
+template <typename F>
+void VisitDrawIndices(const DrawParams& draw,
+                      const Tegra::Engines::Maxwell3D::DrawManager::State& state,
+                      Tegra::MemoryManager& memory, F&& visit) {
+    if (draw.num_vertices < 2 || draw.num_instances == 0 ||
+        u64{draw.is_indexed ? draw.first_index : draw.base_vertex} + draw.num_vertices >
+            MaxVerticesPerDraw) {
+        return;
+    }
+    if (!draw.is_indexed) {
+        for (u32 i = 0; i < draw.num_vertices; ++i) {
+            visit(i);
+        }
+        return;
+    }
+
+    const auto& ib = state.index_buffer;
+    const size_t width = ib.FormatSizeInBytes();
+    const size_t offset = size_t{draw.first_index} * width;
+    const size_t bytes = size_t{draw.num_vertices} * width;
+    std::vector<u8> readback;
+    std::span<const u8> source;
+    if (!state.inline_index_draw_indexes.empty()) {
+        source = state.inline_index_draw_indexes;
+        if (offset + bytes > source.size()) {
+            return;
+        }
+        source = source.subspan(offset, bytes);
+    } else {
+        if (offset + bytes > ib.SizeInBytes()) {
+            return;
+        }
+        readback.resize(bytes);
+        memory.ReadBlock(ib.StartAddress() + offset, readback.data(), bytes);
+        source = readback;
+    }
+
+    for (size_t i = 0; i < source.size(); i += width) {
+        u32 value{};
+        std::memcpy(&value, source.data() + i, width);
+        visit(value);
+    }
+}
+
+void AppendLineLoopIndices(std::vector<u32>& output, const DrawParams& draw,
+                           const Tegra::Engines::Maxwell3D::DrawManager::State& state,
+                           const Maxwell::PrimitiveRestart& restart, Tegra::MemoryManager& memory) {
+    const bool use_restart = draw.is_indexed && restart.enabled;
+    size_t start = output.size();
+    const auto close_loop = [&] {
+        if (output.size() - start >= 2) {
+            output.push_back(output[start]);
+            if (use_restart) {
+                output.push_back(std::numeric_limits<u32>::max());
+            }
+        } else {
+            output.resize(start);
+        }
+        start = output.size();
+    };
+    VisitDrawIndices(draw, state, memory, [&](u32 value) {
+        if (use_restart && value == restart.index) {
+            close_loop();
+        } else {
+            output.push_back(value);
+        }
+    });
+    close_loop();
+}
+
+void AppendRestartedQuadIndices(std::vector<u32>& output, const DrawParams& draw,
+                                const Tegra::Engines::Maxwell3D::DrawManager::State& state,
+                                const Maxwell& regs, Tegra::MemoryManager& memory) {
+    static constexpr std::array<std::array<u32, 6>, 4> order{{
+        {{0, 1, 2, 0, 2, 3}}, {{3, 0, 1, 3, 1, 2}},
+        {{0, 3, 1, 0, 2, 3}}, {{3, 1, 0, 3, 0, 2}},
+    }};
+    const bool strip = state.topology == Maxwell::PrimitiveTopology::QuadStrip;
+    const bool last = regs.provoking_vertex == Maxwell::ProvokingVertex::Last;
+    std::array<u32, 4> corners{};
+    size_t count = 0;
+    VisitDrawIndices(draw, state, memory, [&](u32 index) {
+        if (index == regs.primitive_restart.index) {
+            count = 0;
+            return;
+        }
+        corners[count++] = index;
+        if (count != corners.size()) {
+            return;
+        }
+        for (const auto corner : order[2 * strip + last]) {
+            output.push_back(corners[corner]);
+        }
+        if (strip) {
+            corners[0] = corners[2];
+            corners[1] = corners[3];
+        }
+        count = strip ? 2 : 0;
+    });
+}
+
+void AppendPolygonOutlineIndices(std::vector<u32>& output, const DrawParams& draw,
+                                 const Tegra::Engines::Maxwell3D::DrawManager::State& state,
+                                 const Maxwell::PrimitiveRestart& restart,
+                                 Tegra::MemoryManager& memory) {
+    using Topology = Maxwell::PrimitiveTopology;
+    const bool polygon = state.topology == Topology::Polygon;
+    const bool strip = state.topology == Topology::QuadStrip;
+    std::vector<u32> corners;
+    const auto append_edges = [&](std::span<const u32> ring) {
+        if (ring.size() < 3) {
+            return;
+        }
+        u32 previous = ring.back();
+        for (const u32 index : ring) {
+            output.push_back(previous);
+            output.push_back(index);
+            previous = index;
+        }
+    };
+    VisitDrawIndices(draw, state, memory, [&](u32 index) {
+        if (draw.is_indexed && restart.enabled && index == restart.index) {
+            if (polygon) {
+                append_edges(corners);
+            }
+            corners.clear();
+            return;
+        }
+        corners.push_back(index);
+        if (!polygon && corners.size() == 4) {
+            if (strip) {
+                const std::array ring{corners[0], corners[1], corners[3], corners[2]};
+                append_edges(ring);
+                corners[0] = corners[2];
+                corners[1] = corners[3];
+                corners.resize(2);
+            } else {
+                append_edges(corners);
+                corners.clear();
+            }
+        }
+    });
+    if (polygon) {
+        append_edges(corners);
+    }
+}
 
 VkViewport GetViewportState(const Device& device, const Maxwell& regs, size_t index, float scale) {
     const auto& src = regs.viewport_transform[index];
@@ -229,11 +390,13 @@ DrawParams MakeDrawParams(const Tegra::Engines::Maxwell3D::DrawManager::State& d
     // See BindQuadIndexBuffer for more details
     if (draw_state.topology == Maxwell::PrimitiveTopology::Quads) {
         params.num_vertices = (params.num_vertices / 4) * 6;
-        params.base_vertex = 0;
+        params.first_index = 0;
+        params.base_vertex = is_indexed ? params.base_vertex : 0;
         params.is_indexed = true;
     } else if (draw_state.topology == Maxwell::PrimitiveTopology::QuadStrip) {
-        params.num_vertices = (params.num_vertices - 2) / 2 * 6;
-        params.base_vertex = 0;
+        params.num_vertices = params.num_vertices < 4 ? 0 : (params.num_vertices - 2) / 2 * 6;
+        params.first_index = 0;
+        params.base_vertex = is_indexed ? params.base_vertex : 0;
         params.is_indexed = true;
     }
     return params;
@@ -291,14 +454,22 @@ void RasterizerVulkan::ReadMeshEmulationProbe() {
     };
     u64 triangles{}, degenerate{}, outside{}, bad_index{};
     std::string sample;
+    const u32 corners{probe.primitive_vertices};
     for (u32 group = 0; group < probe.groups; ++group) {
         const u64 base{u64{group} * probe.block_words};
         const u64 index_base{base + u64{probe.max_vertices} * probe.vertex_lines};
         for (u32 primitive = 0; primitive < probe.max_primitives; ++primitive) {
-            const std::array<u32, 3> indices{word(index_base + primitive * 3),
-                                             word(index_base + primitive * 3 + 1),
-                                             word(index_base + primitive * 3 + 2)};
-            if (indices[0] == indices[1] && indices[1] == indices[2]) {
+            std::array<u32, 3> storage{};
+            for (u32 corner = 0; corner < corners; ++corner) {
+                storage[corner] = word(index_base + u64{primitive} * corners + corner);
+            }
+            const std::span<const u32> indices{storage.data(), corners};
+            // Slots past the primitive count: 0 0 0 for triangles, the unused marker otherwise.
+            const bool unused{
+                corners == 3
+                    ? indices[0] == indices[1] && indices[1] == indices[2]
+                    : indices[0] == Shader::Backend::SPIRV::MESH_EMULATION_UNUSED_VERTEX};
+            if (unused) {
                 ++degenerate;
                 continue;
             }
@@ -326,9 +497,9 @@ void RasterizerVulkan::ReadMeshEmulationProbe() {
         }
     }
     LOG_INFO(Render_Vulkan,
-             "Mesh emulation probe frame {}: {} groups, {} triangles ({} degenerate slots), {} "
-             "with every vertex off screen, {} with a bad index; first triangles:{}",
-             probe.frame, probe.groups, triangles, degenerate, outside, bad_index, sample);
+             "Mesh emulation probe frame {}: {} groups, {} primitives of {} vertices ({} unused "
+             "slots), {} with every vertex off screen, {} with a bad index; first primitives:{}",
+             probe.frame, probe.groups, triangles, corners, degenerate, outside, bad_index, sample);
 }
 
 const RasterizerVulkan::MeshArena& RasterizerVulkan::AcquireMeshArena() {
@@ -418,7 +589,7 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
       query_cache(gpu, *this, device_memory, query_cache_runtime),
       pipeline_cache(device_memory, device, scheduler, descriptor_pool, guest_descriptor_queue,
                      descriptor_buffer_ring, render_pass_cache, buffer_cache, texture_cache,
-                     gpu.ShaderNotify()),
+                     gpu.ShaderNotify(), memory_allocator),
       accelerate_dma(buffer_cache, texture_cache, scheduler),
       fence_manager(*this, gpu, texture_cache, buffer_cache, query_cache, device, scheduler),
       frame_dump(device, memory_allocator, scheduler),
@@ -453,6 +624,7 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
 }
 
 RasterizerVulkan::~RasterizerVulkan() {
+    VideoCommon::ResourceTrace::Stop();
     VideoCommon::GpuSplit::Get().SetIdleHook(nullptr, nullptr);
     // The channels are gone by now, and submitting invalidates the state tracker's flags.
     state_tracker.ClearChannel();
@@ -472,8 +644,20 @@ void RasterizerVulkan::Nx2ProveNonWriterDraw(const GraphicsPipeline& pipeline) {
     Tegra::Nx2DrawPrograms programs;
     if (!Tegra::Engines::Maxwell3D::Nx2DrawProgramsOf(
             maxwell3d->regs, maxwell3d->GetNativeMacroEngine().native_turing, gpu_memory->GetID(),
-            map, programs) ||
-        Tegra::Nx2IsNonWriterDraw(programs, epoch)) {
+            map, programs)) {
+        return;
+    }
+    static constexpr bool reuse_proof = true;
+    if (reuse_proof && last_non_writer_epoch == epoch &&
+        last_non_writer_programs == programs &&
+        Tegra::g_nx2_code_epoch.load(std::memory_order_acquire) == epoch) {
+        return;
+    }
+    if (Tegra::Nx2IsNonWriterDraw(programs, epoch)) {
+        if (reuse_proof) {
+            last_non_writer_programs = programs;
+            last_non_writer_epoch = epoch;
+        }
         return;
     }
     // The indirect reset program is drawn by writing guest memory on the host.
@@ -497,6 +681,10 @@ void RasterizerVulkan::Nx2ProveNonWriterDraw(const GraphicsPipeline& pipeline) {
         return;
     }
     Tegra::Nx2InsertNonWriterDraw(programs, epoch);
+    if (reuse_proof) {
+        last_non_writer_programs = programs;
+        last_non_writer_epoch = epoch;
+    }
 }
 
 // Experimental adaptation of PokeDinner commit 76df4591a747: execute the reset shader's
@@ -640,7 +828,7 @@ bool RasterizerVulkan::TryNx2IndirectReset() {
             std::scoped_lock lock{texture_cache.mutex};
             for (const auto& run : runs) {
                 if (run.uploaded || !defer) {
-                    texture_cache.WriteMemory(run.cpu_addr, run.count * sizeof(record));
+                    texture_cache.WriteMemory(run.cpu_addr, run.count * sizeof(record), "TryNx2IndirectReset");
                 }
             }
         }
@@ -825,7 +1013,7 @@ void DiagRecordDraw(Tegra::Engines::Maxwell3D& maxwell3d, Tegra::MemoryManager& 
 } // namespace
 
 template <typename Func>
-void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
+void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool use_generated_indices) {
 
     SCOPE_EXIT {
         gpu.TickWork();
@@ -850,6 +1038,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
 
     const char* diag_outcome = "drawn";
     const auto report_failure = [&](std::string_view reason) {
+        TraceNormalTarget(reason == "no pipeline" ? pipeline_cache.GraphicsMissReason() : reason);
         diag_outcome = reason == "no pipeline" ? pipeline_cache.GraphicsMissReason()
                        : reason == "configure failed" ? "configure-failed" : "mesh-disabled";
         static std::set<std::tuple<u64, u64, std::string_view>> seen;
@@ -859,6 +1048,22 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
         const u64 ps = (u64{regs.pipelines[5].reserved[0] & 0xff} << 32) | regs.pipelines[5].reserved[1];
         // Say why, and keep the expected asynchronous-shader skips from using up the line budget.
         const std::string_view miss = reason == "no pipeline" ? diag_outcome : reason;
+        {
+            // Every skipped draw by reason, every 10 s: the lines below are capped.
+            static std::map<std::string_view, u64> skipped;
+            static auto window = std::chrono::steady_clock::now();
+            ++skipped[miss];
+            if (const auto now = std::chrono::steady_clock::now();
+                now - window >= std::chrono::seconds{10}) {
+                std::string counts;
+                for (const auto& [name, count] : skipped) {
+                    counts += fmt::format(" {}={}", name, count);
+                }
+                LOG_INFO(HW_GPU, "Skipped draws in the last 10 s:{}", counts);
+                skipped.clear();
+                window = now;
+            }
+        }
         const bool async_miss = miss == "async-build";
         if ((async_miss ? async_logged < 8 : seen.size() < 64) && seen.emplace(vs, ps, miss).second) {
             async_logged += async_miss ? 1 : 0;
@@ -1021,6 +1226,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
                 .vertex_lines = setup.vertex_lines,
                 .max_vertices = setup.max_vertices,
                 .max_primitives = setup.max_primitives,
+                .primitive_vertices = setup.primitive_vertices,
                 .position_lines = setup.position_lines,
                 .pending = true,
             };
@@ -1062,15 +1268,24 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
         buffer_cache.Nx2CollectListCopies(false);
     };
 
-    if (Profile::Scope scope{Profile::Zone::Configure}; !pipeline->Configure(is_indexed)) {
+    const bool skip_guest_index_binding =
+        use_generated_indices && TrimDrawCommands() && !frame_dump.CapturingBuffers();
+    if (Profile::Scope scope{Profile::Zone::Configure};
+        !pipeline->Configure(is_indexed, skip_guest_index_binding)) {
         report_failure("configure failed");
         return;
     }
+    if (VideoCommon::ResourceTrace::Sampling() &&
+        VideoCommon::ResourceTrace::BeginDraw(
+            pipeline_cache.GraphicsNativeKeys(pipeline->ShaderHashes()))) {
+        TraceTerrainDraw(*pipeline);
+    }
     if (frame_dump.Capturing()) {
-        frame_dump.NoteKeys(pipeline->ShaderHashes(),
-                            pipeline_cache.GraphicsNativeKeys(pipeline->ShaderHashes()));
+        const auto& shader_hashes = pipeline->ShaderHashes();
+        frame_dump.NoteKeys(shader_hashes, pipeline_cache.GraphicsNativeKeys(shader_hashes));
         FrameDumpPass(texture_cache.GetFramebuffer());
-        frame_dump.NoteDraw(pipeline->ShaderHashes());
+        frame_dump.NoteDraw(shader_hashes, pipeline->Handle(), pipeline->LinkedFromParts(),
+                            [pipeline] { return pipeline->StageDebugJson(); });
         bool recorded = false;
         if (frame_dump.CapturingSampled()) {
             boost::container::small_vector<FrameDump::Sampled, 16> sampled;
@@ -1081,7 +1296,18 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
             recorded = frame_dump.NoteSampled(sampled);
         }
         if (frame_dump.CapturingBuffers()) {
-            recorded |= FrameDumpBuffers(false, pipeline->ShaderHashes());
+            recorded |= FrameDumpBuffers(false, shader_hashes);
+            recorded |= FrameDumpDrawInputs(is_indexed, shader_hashes);
+            if (VideoCommon::ResourceTrace::Enabled()) {
+                const auto keys = pipeline_cache.GraphicsNativeKeys(shader_hashes);
+                if (VideoCommon::ResourceTrace::HasTerrainProgram(keys)) {
+                    for (const auto& descriptor : guest_descriptor_queue.TraceBuffers()) {
+                        recorded |= frame_dump.NoteHostBuffer(
+                            static_cast<u32>(descriptor.descriptor), descriptor.binding.buffer,
+                            descriptor.binding.offset, descriptor.binding.range);
+                    }
+                }
+            }
         }
         if (recorded) {
             scheduler.RequestRenderpass(texture_cache.GetFramebuffer());
@@ -1111,6 +1337,25 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
     }
     {
         Profile::Scope scope{Profile::Zone::DrawRecord};
+#ifdef VK_EXT_primitive_restart_index
+        const auto& restart = maxwell3d->regs.primitive_restart;
+        const auto& state = maxwell3d->draw_manager.draw_state;
+        if (is_indexed && !mesh_draw && restart.enabled &&
+            state.topology != Maxwell::PrimitiveTopology::LineLoop &&
+            state.topology != Maxwell::PrimitiveTopology::Quads &&
+            state.topology != Maxwell::PrimitiveTopology::QuadStrip &&
+            device.IsPrimitiveRestartIndexSupported()) {
+            u32 index = restart.index;
+            if (state.index_buffer.format == Maxwell::IndexFormat::UnsignedByte &&
+                !device.IsExtIndexTypeUint8Supported() && index == 0xff) {
+                index = 0xffff;
+            }
+            // Vulkan resets the restart index when the index buffer is bound.
+            scheduler.Record([index](vk::CommandBuffer cmdbuf) {
+                cmdbuf.SetPrimitiveRestartIndexEXT(index);
+            });
+        }
+#endif
         draw_func();
     }
     if (diag_query >= 0) {
@@ -1120,6 +1365,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
         g_diag_query = diag_query;
     }
     submitted = true;
+    TraceNormalTarget("submitted", pipeline);
     static u32 native_capture_count{};
     if (maxwell3d->GetNativeMacroEngine().native_turing &&
         native_capture_count < 16 && [] {
@@ -1162,7 +1408,6 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
         }
     }
 }
-
 
 namespace {
 // EDEN_NX2_WINDOW_TRACE: describe clears and draws into screen-sized colour targets (debug aid).
@@ -1258,12 +1503,11 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
         const auto& state = maxwell3d->draw_manager.draw_state;
         const u64 first = is_indexed ? state.index_buffer.first : state.vertex_buffer.first;
         const u64 count = is_indexed ? state.index_buffer.count : state.vertex_buffer.count;
-        constexpr u64 MaxVertices = u64{1} << 24;
-        if (first + count > MaxVertices) {
+        if (first + count > MaxVerticesPerDraw) {
             static std::atomic<u32> skipped{};
             if (skipped.fetch_add(1, std::memory_order_relaxed) < 16) {
                 LOG_WARNING(HW_GPU, "Draw skipped: {} {} from {} (vertex/index count past {})",
-                            count, is_indexed ? "indices" : "vertices", first, MaxVertices);
+                            count, is_indexed ? "indices" : "vertices", first, MaxVerticesPerDraw);
             }
             return;
         }
@@ -1397,10 +1641,44 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
                      regs.blend.enable[0], seen.size());
         }
     }
-    PrepareDraw(is_indexed, [this, is_indexed, instance_count] {
-        const auto& draw_state = maxwell3d->draw_manager.draw_state;
-        const u32 num_instances{instance_count};
-        const DrawParams draw_params{MakeDrawParams(draw_state, num_instances, is_indexed)};
+    dump_instance_count = instance_count;
+    dump_indirect = nullptr;
+    const auto& draw_state = maxwell3d->draw_manager.draw_state;
+    DrawParams draw_params = MakeDrawParams(draw_state, instance_count, is_indexed);
+    const auto& regs = maxwell3d->regs;
+    const bool line_loop = draw_state.topology == Maxwell::PrimitiveTopology::LineLoop;
+    const bool polygon_outline = DrawsPolygonOutline(regs, draw_state.topology);
+    const bool restarted_quads = is_indexed && regs.primitive_restart.enabled &&
+        (draw_state.topology == Maxwell::PrimitiveTopology::Quads ||
+         draw_state.topology == Maxwell::PrimitiveTopology::QuadStrip);
+    std::vector<u32> generated_indices;
+    if ((line_loop || restarted_quads || polygon_outline) && !regs.IsMeshEnabled()) {
+        if (line_loop) {
+            AppendLineLoopIndices(generated_indices, draw_params, draw_state, regs.primitive_restart,
+                                  *gpu_memory);
+        } else {
+            draw_params.first_index = draw_state.index_buffer.first;
+            draw_params.num_vertices = is_indexed ? draw_state.index_buffer.count
+                                                  : draw_state.vertex_buffer.count;
+            draw_params.base_vertex = is_indexed ? draw_state.base_index
+                                                  : draw_state.vertex_buffer.first;
+            draw_params.is_indexed = is_indexed;
+            if (polygon_outline) {
+                AppendPolygonOutlineIndices(generated_indices, draw_params, draw_state,
+                                            regs.primitive_restart, *gpu_memory);
+            } else {
+                AppendRestartedQuadIndices(generated_indices, draw_params, draw_state, regs,
+                                           *gpu_memory);
+            }
+        }
+        if (generated_indices.empty()) {
+            return;
+        }
+        draw_params.is_indexed = true;
+        draw_params.first_index = 0;
+        draw_params.num_vertices = static_cast<u32>(generated_indices.size());
+    }
+    const auto draw = [this, is_indexed, draw_params, &generated_indices] {
 
         if (mesh_draw && mesh_emulation_vertices_per_group != 0) {
             const u32 vertices{mesh_emulation_groups * mesh_emulation_vertices_per_group};
@@ -1437,6 +1715,12 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
             });
             return;
         }
+        if (!generated_indices.empty()) {
+            const size_t size = generated_indices.size() * sizeof(u32);
+            const auto staging = staging_pool.Request(size, MemoryUsage::Upload);
+            std::memcpy(staging.mapped_span.data(), generated_indices.data(), size);
+            buffer_cache_runtime.BindGeneratedIndexBuffer(staging);
+        }
         scheduler.Record([this, draw_params](vk::CommandBuffer cmdbuf) {
             if (scheduler.GraphicsPipelineMissing()) {
                 return;
@@ -1464,7 +1748,108 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
             GPU::Logging::GPULogger::GetInstance().LogVulkanCall(
                 is_indexed ? "vkCmdDrawIndexed" : "vkCmdDraw", params, VK_SUCCESS);
         }
-    });
+    };
+    PrepareDraw(is_indexed, draw, !generated_indices.empty());
+}
+
+void RasterizerVulkan::DrawIndirectWithGeneratedIndices() {
+    const auto& manager = maxwell3d->draw_manager;
+    const auto& params = manager.indirect_state;
+    const auto& regs = maxwell3d->regs;
+    std::vector<u32> indices;
+    std::vector<VkDrawIndexedIndirectCommand> commands;
+    const auto append = [&](const DrawParams& draw) {
+        const auto first = indices.size();
+        if (DrawsPolygonOutline(regs, manager.draw_state.topology)) {
+            AppendPolygonOutlineIndices(indices, draw, manager.draw_state, regs.primitive_restart,
+                                        *gpu_memory);
+        } else if (manager.draw_state.topology == Maxwell::PrimitiveTopology::LineLoop) {
+            AppendLineLoopIndices(indices, draw, manager.draw_state, regs.primitive_restart,
+                                  *gpu_memory);
+        } else {
+            AppendRestartedQuadIndices(indices, draw, manager.draw_state, regs, *gpu_memory);
+        }
+        commands.push_back({
+            .indexCount = static_cast<u32>(indices.size() - first),
+            .instanceCount = draw.num_instances,
+            .firstIndex = static_cast<u32>(first),
+            .vertexOffset = static_cast<s32>(draw.base_vertex),
+            .firstInstance = draw.base_instance,
+        });
+    };
+    if (params.is_byte_count) {
+        if (params.stride == 0) {
+            return;
+        }
+        u32 bytes{};
+        gpu_memory->ReadBlock(params.indirect_start_address, &bytes, sizeof(bytes));
+        append({.num_instances = 1, .num_vertices = static_cast<u32>(bytes / params.stride)});
+    } else {
+        const size_t record_size = params.is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
+                                                    : sizeof(VkDrawIndirectCommand);
+        const size_t stride = params.stride ? params.stride : record_size;
+        if (params.buffer_size < record_size || stride < record_size) {
+            return;
+        }
+        size_t count = (std::min)(params.max_draw_counts,
+                                  1 + (params.buffer_size - record_size) / stride);
+        if (params.include_count) {
+            u32 guest_count{};
+            gpu_memory->ReadBlock(params.count_start_address, &guest_count, sizeof(guest_count));
+            count = (std::min)(count, static_cast<size_t>(guest_count));
+        }
+        if (count == 0) {
+            return;
+        }
+        std::vector<u8> records((count - 1) * stride + record_size);
+        gpu_memory->ReadBlock(params.indirect_start_address, records.data(), records.size());
+        for (size_t i = 0; i < count; ++i) {
+            const auto* record = records.data() + i * stride;
+            if (params.is_indexed) {
+                VkDrawIndexedIndirectCommand args;
+                std::memcpy(&args, record, sizeof(args));
+                append({.base_instance = args.firstInstance,
+                        .num_instances = args.instanceCount,
+                        .base_vertex = static_cast<u32>(args.vertexOffset),
+                        .num_vertices = args.indexCount,
+                        .first_index = args.firstIndex,
+                        .is_indexed = true});
+            } else {
+                VkDrawIndirectCommand args;
+                std::memcpy(&args, record, sizeof(args));
+                append({.base_instance = args.firstInstance,
+                        .num_instances = args.instanceCount,
+                        .base_vertex = args.firstVertex,
+                        .num_vertices = args.vertexCount});
+            }
+        }
+    }
+    if (indices.empty()) {
+        return;
+    }
+    dump_instance_count = 0;
+    dump_indirect = &params;
+    SCOPE_EXIT {
+        dump_indirect = nullptr;
+    };
+    const auto draw = [&] {
+        const auto upload = [this]<typename T>(const std::vector<T>& data) {
+            const size_t size = data.size() * sizeof(T);
+            const auto staging = staging_pool.Request(size, MemoryUsage::Upload);
+            std::memcpy(staging.mapped_span.data(), data.data(), size);
+            return staging;
+        };
+        buffer_cache_runtime.BindGeneratedIndexBuffer(upload(indices));
+        const auto args = upload(commands);
+        scheduler.Record([this, buffer = args.buffer, offset = args.offset,
+                          count = static_cast<u32>(commands.size())](vk::CommandBuffer cmdbuf) {
+            if (!scheduler.GraphicsPipelineMissing()) {
+                cmdbuf.DrawIndexedIndirect(buffer, offset, count,
+                                           sizeof(VkDrawIndexedIndirectCommand));
+            }
+        });
+    };
+    PrepareDraw(params.is_indexed, draw, true);
 }
 
 void RasterizerVulkan::DrawIndirect() {
@@ -1477,7 +1862,53 @@ void RasterizerVulkan::DrawIndirect() {
             return;
         }
     }
+    if (params.from_record && scheduler.StorageWritesUnordered()) {
+        // The record may come from the stores of earlier draws (DK Bananza's terrain culling
+        // geometry shader, its reset vertex shader): nothing orders the host's argument fetch
+        // after them unless the guest's own wait for idle recorded a barrier since.
+        // EDEN_NX2_INDIRECT_BARRIER=0: draw without it.
+        static const bool barrier = [] {
+            const char* value = std::getenv("EDEN_NX2_INDIRECT_BARRIER");
+            return value == nullptr || value[0] != '0';
+        }();
+        VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::IndirectRecordsUnordered,
+                                     1);
+        if (barrier) {
+            scheduler.RequestOutsideRenderPassOperationContext();
+            scheduler.Record([](vk::CommandBuffer cmdbuf) {
+                static constexpr VkMemoryBarrier STORES_TO_ARGUMENTS{
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .pNext = nullptr,
+                    .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+                                     VK_ACCESS_INDEX_READ_BIT |
+                                     VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                                     VK_ACCESS_SHADER_READ_BIT,
+                };
+                cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                                       VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0,
+                                       STORES_TO_ARGUMENTS);
+            });
+            scheduler.NoteStorageWritesOrdered();
+        }
+    }
+    const auto topology = maxwell3d->draw_manager.draw_state.topology;
+    const auto& regs = maxwell3d->regs;
+    const bool restarted_quads = params.is_indexed && regs.primitive_restart.enabled &&
+        (topology == Maxwell::PrimitiveTopology::Quads ||
+         topology == Maxwell::PrimitiveTopology::QuadStrip);
+    if (!regs.IsMeshEnabled() &&
+        (topology == Maxwell::PrimitiveTopology::LineLoop || restarted_quads ||
+         DrawsPolygonOutline(regs, topology))) {
+        DrawIndirectWithGeneratedIndices();
+        return;
+    }
     buffer_cache.SetDrawIndirect(&params);
+    dump_instance_count = 0;
+    dump_indirect = &params;
+    SCOPE_EXIT {
+        dump_indirect = nullptr;
+    };
     PrepareDraw(params.is_indexed, [this, &params] {
         if (mesh_draw) {
             // Indirect task/mesh draws would need vkCmdDrawMeshTasksIndirectEXT's layout.
@@ -1596,8 +2027,54 @@ void RasterizerVulkan::DrawTexture() {
                                     .y = ScaleSrc(draw_texture_state.src_y1)}};
     Extent3D src_size = {static_cast<u32>(ScaleSrc(texture.size.width)),
                          static_cast<u32>(ScaleSrc(texture.size.height)), texture.size.depth};
-    blit_image.BlitColor(framebuffer, texture.RenderTarget(), texture.ImageHandle(),
-                         sampler->Handle(), dst_region, src_region, src_size);
+    const auto& regs = maxwell3d->regs;
+    FixedPipelineState::BlendingAttachment blend;
+    blend.Refresh(regs, regs.rt_control.Map(0));
+    const VkCompareOp alpha_compare = regs.alpha_test_enabled
+                                          ? MaxwellToVK::ComparisonOp(regs.alpha_test_func)
+                                          : VK_COMPARE_OP_ALWAYS;
+    const f32 alpha_reference = alpha_compare == VK_COMPARE_OP_ALWAYS ||
+                                        alpha_compare == VK_COMPARE_OP_NEVER
+                                    ? 0.0f
+                                    : regs.alpha_test_ref;
+    const auto& constants = regs.blend_color;
+    blit_image.DrawTexture(framebuffer, texture, sampler->Handle(), dst_region, src_region,
+                           src_size, blend.raw, alpha_compare, alpha_reference,
+                           {constants.r, constants.g, constants.b, constants.a});
+}
+
+static u8 ColorClearMask(VideoCore::Surface::PixelFormat format) {
+    using VideoCore::Surface::PixelFormat;
+    switch (format) {
+    case PixelFormat::R8_UNORM:
+    case PixelFormat::R8_SNORM:
+    case PixelFormat::R8_UINT:
+    case PixelFormat::R8_SINT:
+    case PixelFormat::R16_FLOAT:
+    case PixelFormat::R16_UNORM:
+    case PixelFormat::R16_SNORM:
+    case PixelFormat::R16_UINT:
+    case PixelFormat::R16_SINT:
+    case PixelFormat::R32_FLOAT:
+    case PixelFormat::R32_UINT:
+    case PixelFormat::R32_SINT:
+        return 0x1;
+    case PixelFormat::R8G8_UNORM:
+    case PixelFormat::R8G8_SNORM:
+    case PixelFormat::R8G8_UINT:
+    case PixelFormat::R8G8_SINT:
+    case PixelFormat::R16G16_FLOAT:
+    case PixelFormat::R16G16_UNORM:
+    case PixelFormat::R16G16_SNORM:
+    case PixelFormat::R16G16_UINT:
+    case PixelFormat::R16G16_SINT:
+    case PixelFormat::R32G32_FLOAT:
+    case PixelFormat::R32G32_UINT:
+    case PixelFormat::R32G32_SINT:
+        return 0x3;
+    default:
+        return 0xf;
+    }
 }
 
 void RasterizerVulkan::Clear(u32 layer_count) {
@@ -1633,9 +2110,18 @@ void RasterizerVulkan::Clear(u32 layer_count) {
     }
     const VkExtent2D render_area = framebuffer->RenderArea();
 
+    const u32 color_attachment = regs.clear_surface.RT;
+    const bool has_color = use_color && color_attachment < Maxwell::NumRenderTargets &&
+                           framebuffer->HasAspectColorBit(color_attachment);
+    const auto format = has_color
+                            ? VideoCore::Surface::PixelFormatFromRenderTargetFormat(
+                                  regs.rt[color_attachment].format)
+                            : VideoCore::Surface::PixelFormat::Invalid;
+    const u8 color_mask = u8(regs.clear_surface.R | regs.clear_surface.G << 1 |
+                             regs.clear_surface.B << 2 | regs.clear_surface.A << 3);
+    const u8 format_mask = ColorClearMask(format);
     constexpr bool ENABLE_DEFERRED_CLEAR = true;
-    const bool color_full_channels = regs.clear_surface.R && regs.clear_surface.G &&
-                                     regs.clear_surface.B && regs.clear_surface.A;
+    const bool color_full_channels = (color_mask & format_mask) == format_mask;
     const bool stencil_partial = use_stencil && framebuffer->HasAspectStencilBit() &&
                                  regs.stencil_front_mask != 0xFF && regs.stencil_front_mask != 0;
     const bool ds_used = use_depth || use_stencil;
@@ -1711,29 +2197,26 @@ void RasterizerVulkan::Clear(u32 layer_count) {
                                  regs.clear_surface.layer == 0 &&
                                  !scheduler.IsRenderPassActive() &&
                                  (!use_color || color_full_channels) && ds_deferrable;
+    // A clear contributes no rasterized samples, including clears implemented with a blit draw.
+    query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, false);
     if (!can_defer_clear) {
         scheduler.RequestRenderpass(framebuffer);
     }
 
     query_cache.NotifySegment(true);
-    query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, maxwell3d->regs.zpass_pixel_count_enable);
     UpdateViewportsState(regs);
 
-    const u32 color_attachment = regs.clear_surface.RT;
-    if (use_color && framebuffer->HasAspectColorBit(color_attachment)) {
-        const auto format = VideoCore::Surface::PixelFormatFromRenderTargetFormat(regs.rt[color_attachment].format);
-        bool is_integer = IsPixelFormatInteger(format);
-        bool is_signed = IsPixelFormatSignedInteger(format);
-        size_t int_size = PixelComponentSizeBitsInteger(format);
+    if (has_color && (color_mask & format_mask) != 0) {
         VkClearValue clear_value{};
-        if (!is_integer) {
-            std::memcpy(clear_value.color.float32, regs.clear_color.data(), regs.clear_color.size() * sizeof(f32));
-        } else if (!is_signed) {
-            for (size_t i = 0; i < 4; i++)
-                clear_value.color.uint32[i] = u32(f32(u64(int_size) << 1U) * regs.clear_color[i]);
+        if (!IsPixelFormatInteger(format)) {
+            std::memcpy(clear_value.color.float32, regs.clear_color.data(),
+                        sizeof(clear_value.color.float32));
+        } else if (IsPixelFormatSignedInteger(format)) {
+            std::memcpy(clear_value.color.int32, regs.clear_color.data(),
+                        sizeof(clear_value.color.int32));
         } else {
-            for (size_t i = 0; i < 4; i++)
-                clear_value.color.int32[i] = s32(f32(s64(int_size - 1) << 1) * (regs.clear_color[i] - 0.5f));
+            std::memcpy(clear_value.color.uint32, regs.clear_color.data(),
+                        sizeof(clear_value.color.uint32));
         }
 
         if (color_full_channels) {
@@ -1750,7 +2233,6 @@ void RasterizerVulkan::Clear(u32 layer_count) {
                 });
             }
         } else {
-            u8 color_mask = u8(regs.clear_surface.R | regs.clear_surface.G << 1 | regs.clear_surface.B << 2 | regs.clear_surface.A << 3);
             Region2D dst_region = {
                 Offset2D{.x = clear_rect.rect.offset.x, .y = clear_rect.rect.offset.y},
                 Offset2D{.x = clear_rect.rect.offset.x + s32(clear_rect.rect.extent.width),
@@ -1771,6 +2253,16 @@ void RasterizerVulkan::Clear(u32 layer_count) {
     }
     if (aspect_flags == 0) {
         return;
+    }
+    if (device.IsNvFramebufferMixedSamplesSupported() && clear_covers_render_area &&
+        ds_deferrable && clear_rect.baseArrayLayer == 0 && !regs.clear_control.use_clear_rect &&
+        !regs.clear_control.use_viewport_clip0) {
+        auto* const image = texture_cache.GetDepthImage();
+        if (image && clear_rect.layerCount == u32(image->info.resources.layers) &&
+            aspect_flags == image->AspectMask()) {
+            image->RecordDepthClear(render_area,
+                                    {regs.clear_depth, static_cast<u32>(regs.clear_stencil)});
+        }
     }
 
     if (use_stencil && framebuffer->HasAspectStencilBit() && regs.stencil_front_mask != 0xFF &&
@@ -1798,6 +2290,8 @@ void RasterizerVulkan::Clear(u32 layer_count) {
             cmdbuf.ClearAttachments(attachment, clear_rect);
         });
     }
+    // The depth/stencil attachment was written (BarrierFeedbackLoop).
+    scheduler.NoteDepthStencilWrite();
 }
 
 namespace {
@@ -1814,6 +2308,16 @@ bool SyncFixEnabled() {
 
 void RasterizerVulkan::DispatchCompute() {
     VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::Compute};
+    static constexpr bool writer_preflush = true;
+    if (writer_preflush && submit_while_waited &&
+        Tegra::g_nx2_ampere.load(std::memory_order_relaxed) &&
+        VideoCommon::GpuSplit::OnBackThread() &&
+        VideoCommon::GpuSplit::Get().FrontWaitsForBack() && scheduler.IsRenderPassActive() &&
+        scheduler.DrawsSinceSubmit() != 0) {
+        // Start the graphics tail while this dispatch's resources are prepared.
+        VideoCommon::Nx2Profile::FlushOriginTag tag{VideoCommon::Nx2Profile::FlushOrigin::Waited};
+        scheduler.Flush();
+    }
     FlushWork();
     gpu_memory->FlushCaching();
     if (frame_dump.Capturing()) {
@@ -1833,6 +2337,7 @@ void RasterizerVulkan::DispatchCompute() {
         return;
     }
     std::scoped_lock lock{texture_cache.mutex, buffer_cache.mutex};
+    texture_cache.EndDepthFeedback();
     // Command list pages the dispatch writes are copied for the split's front right after it.
     buffer_cache.Nx2BeginWriterTrace(pipeline->ShaderHash());
     buffer_cache.Nx2CollectListCopies(true);
@@ -1893,6 +2398,20 @@ void RasterizerVulkan::DispatchCompute() {
                                   indirect_address, indirect_grid);
         }
     }
+    if (VideoCommon::ResourceTrace::Enabled()) {
+        for (const auto id : pipeline->WrittenImages()) {
+            const auto& view = texture_cache.GetImageView(id);
+            if (view.format == VideoCore::Surface::PixelFormat::R8G8_UNORM &&
+                view.size.width <= 1024 && view.size.height <= 1024) {
+                const auto* image = view.BackingImage();
+                if (image && !image->trace_identity) image->trace_identity = VideoCommon::ResourceTrace::NewIdentity();
+                VideoCommon::ResourceTrace::NoteProducer("normal-compute-producer", fmt::format(
+                    R"("gpu":"{:#x}","key":"{:016x}","width":{},"height":{})",
+                    view.gpu_addr, native_key, view.size.width, view.size.height),
+                    image ? image->trace_identity : id.Value(), native_key);
+            }
+        }
+    }
     SCOPE_EXIT {
         if (!frame_dump.Capturing()) {
             return;
@@ -1906,25 +2425,13 @@ void RasterizerVulkan::DispatchCompute() {
 
     // Earlier writes must be visible to the dispatch, its indirect arguments included, and what it
     // writes to the next render pass.
-    const auto record_read_barrier = [this] {
-        static constexpr VkMemoryBarrier READ_BARRIER{
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
-        };
-        const bool fix = SyncFixEnabled();
-        scheduler.Record([fix](vk::CommandBuffer cmdbuf) {
-            cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
-                                   fix ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
-                                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-                                       : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                   0, READ_BARRIER);
-        });
-        if (fix) {
-            scheduler.NoteComputeWrites();
-        }
+    static constexpr VkMemoryBarrier READ_BARRIER{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .pNext = nullptr,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
     };
+    const bool fix = SyncFixEnabled();
     if (indirect_address) {
         // DispatchIndirect
         static constexpr auto sync_info = VideoCommon::ObtainBufferSynchronize::FullSynchronize;
@@ -1932,16 +2439,22 @@ void RasterizerVulkan::DispatchCompute() {
         const auto [buffer, offset] =
             buffer_cache.ObtainBuffer(*indirect_address, 12, sync_info, post_op);
         scheduler.RequestOutsideRenderPassOperationContext();
-        if (SyncFixEnabled()) {
-            record_read_barrier();
-        }
-        scheduler.Record([pipeline, indirect_buffer = buffer->Handle(),
+        scheduler.Record([pipeline, fix, indirect_buffer = buffer->Handle(),
                           indirect_offset = offset](vk::CommandBuffer cmdbuf) {
             if (!pipeline->IsBound()) {
                 return;
             }
+            if (fix) {
+                cmdbuf.PipelineBarrier(
+                    vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                    VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                    READ_BARRIER);
+            }
             cmdbuf.DispatchIndirect(indirect_buffer, indirect_offset);
         });
+        if (fix) {
+            scheduler.NoteComputeWrites();
+        }
         NoteWriterDeps(*pipeline);
         SubmitNx2ListCopies();
         publish_collision_map();
@@ -1953,13 +2466,17 @@ void RasterizerVulkan::DispatchCompute() {
         return;
     }
     scheduler.RequestOutsideRenderPassOperationContext();
-    record_read_barrier();
     scheduler.Record([pipeline, dim](vk::CommandBuffer cmdbuf) {
         if (!pipeline->IsBound()) {
             return;
         }
+        cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, READ_BARRIER);
         cmdbuf.Dispatch(dim[0], dim[1], dim[2]);
     });
+    if (fix) {
+        scheduler.NoteComputeWrites();
+    }
     NoteWriterDeps(*pipeline);
     SubmitNx2ListCopies();
     publish_collision_map();
@@ -2050,10 +2567,8 @@ void RasterizerVulkan::NoteWriterDeps(const ComputePipeline& pipeline) {
 }
 
 void RasterizerVulkan::SubmitNx2ListCopies() {
-    // Submitted at once: ReadGpuWrittenCommands waits on these copies, so they can't sit out
-    // the longer DeferFlush interval (#161).
-    if (buffer_cache.Nx2CopyListPages(scheduler.CurrentTick()) &&
-        (VideoCommon::Nx2Perf::On(VideoCommon::Nx2Perf::Opt::FenceFlush) || !scheduler.DeferFlush())) {
+    // Only short bursts coalesce; a reader requests the deferred submission from its owner.
+    if (buffer_cache.Nx2CopyListPages(scheduler.CurrentTick()) && !scheduler.DeferFlush()) {
         VideoCommon::Nx2Profile::FlushOriginTag tag{VideoCommon::Nx2Profile::FlushOrigin::ListCopy};
         scheduler.Flush();
     }
@@ -2092,6 +2607,9 @@ void RasterizerVulkan::NoteGpuWrittenCommandListSynced(DAddr page) {
 }
 
 void RasterizerVulkan::FlushQueryResults(DAddr addr, u64 size) {
+    if (addr != 0 && query_cache.TryFlushHostQueryRegion(addr, size)) {
+        return;
+    }
     if (addr == 0 || size == 0 || !query_cache.SemiFlushRegion(addr, size)) {
         return;
     }
@@ -2107,17 +2625,30 @@ bool RasterizerVulkan::WaitQueryResultsFence(DAddr addr) {
         std::mutex mutex;
         std::condition_variable cv;
         bool written{};
+        std::atomic<bool> observed{};
     };
     const auto state = std::make_shared<WaitState>();
     fence_manager.SyncOperation([state] {
         std::scoped_lock lock{state->mutex};
         state->written = true;
+        if (Nx2Sync::MergeWaits()) {
+            state->observed.store(true, std::memory_order_release);
+        }
         state->cv.notify_all();
     });
     fence_manager.SignalFence([] {});
     scheduler.FlushDeferred();
     // Never hang the GPU thread on it: wait in slices, submitting deferred work again, and give up
     // after 2 s (the read may then see older report values).
+    if (Nx2Sync::MergeWaits()) {
+        const auto spin_end = std::chrono::steady_clock::now() + std::chrono::microseconds{20};
+        do {
+            if (state->observed.load(std::memory_order_acquire)) {
+                return true;
+            }
+            Common::CpuRelax();
+        } while (std::chrono::steady_clock::now() < spin_end);
+    }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     std::unique_lock lock{state->mutex};
     while (!state->cv.wait_for(lock, std::chrono::milliseconds(5),
@@ -2235,7 +2766,7 @@ void RasterizerVulkan::InvalidateRegion(DAddr addr, u64 size, VideoCommon::Cache
     }
     if (True(which & VideoCommon::CacheType::TextureCache)) {
         std::scoped_lock lock{texture_cache.mutex};
-        texture_cache.WriteMemory(addr, size);
+        texture_cache.WriteMemory(addr, size, "InvalidateRegion");
     }
     if ((True(which & VideoCommon::CacheType::BufferCache))) {
         std::scoped_lock lock{buffer_cache.mutex};
@@ -2263,11 +2794,26 @@ void RasterizerVulkan::InnerInvalidation(std::span<const std::pair<DAddr, std::s
     if (any(texture_cache.page_filter)) {
         std::scoped_lock lock{texture_cache.mutex};
         for (const auto& [addr, size] : sequences) {
-            texture_cache.WriteMemory(addr, size);
+            texture_cache.WriteMemory(addr, size, "InnerInvalidation");
         }
     }
-    // Cached textures must observe GPU-side copies even when the remaining invalidations are skipped.
+    if (any(pipeline_cache.page_filter)) {
+        pipeline_cache.InvalidateRegions(sequences);
+    }
+    // Textures and shaders must observe GPU-side copies in both invalidation modes.
     if (Settings::values.skip_cpu_inner_invalidation.GetValue()) {
+        // Memory the GPU wrote still follows these writes: a game that resets GPU-written
+        // records or counters with them (Welcome Tour's map instance counts) otherwise draws
+        // from a host copy that only ever grows.
+        const auto& gpu_written = buffer_cache.GpuWriteFilter();
+        if (any(gpu_written)) {
+            std::scoped_lock lock{buffer_cache.mutex};
+            for (const auto& [addr, size] : sequences) {
+                if (gpu_written.Any(addr, size)) {
+                    buffer_cache.WriteMemory(addr, size);
+                }
+            }
+        }
         return;
     }
     {
@@ -2282,9 +2828,6 @@ void RasterizerVulkan::InnerInvalidation(std::span<const std::pair<DAddr, std::s
         for (const auto& [addr, size] : sequences) {
             query_cache.InvalidateRegion(addr, size);
         }
-    }
-    if (any(pipeline_cache.page_filter)) {
-        pipeline_cache.InvalidateRegions(sequences);
     }
 }
 
@@ -2325,7 +2868,7 @@ bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {
         if (spikes) {
             lock_wait += SpikeClock::now() - lock_start;
         }
-        texture_cache.WriteMemory(addr, size);
+        texture_cache.WriteMemory(addr, size, "OnCPUWrite");
     }
     pipeline_cache.InvalidateRegion(addr, size);
     finish();
@@ -2339,7 +2882,7 @@ void RasterizerVulkan::OnCacheInvalidation(DAddr addr, u64 size) {
 
     {
         std::scoped_lock lock{texture_cache.mutex};
-        texture_cache.WriteMemory(addr, size);
+        texture_cache.WriteMemory(addr, size, "OnCacheInvalidation");
     }
     {
         std::scoped_lock lock{buffer_cache.mutex};
@@ -2365,7 +2908,7 @@ void RasterizerVulkan::OnCacheInvalidations(std::span<const std::pair<DAddr, u64
         std::scoped_lock lock{texture_cache.mutex};
         for (const auto& [addr, size] : ranges) {
             if (addr != 0 && size != 0) {
-                texture_cache.WriteMemory(addr, size);
+                texture_cache.WriteMemory(addr, size, "OnCacheInvalidations");
             }
         }
     }
@@ -2385,7 +2928,7 @@ bool RasterizerVulkan::TryCacheInvalidation(DAddr addr, u64 size) {
         const DAddr page_begin = Common::AlignDown(addr, Core::DEVICE_PAGESIZE);
         const DAddr page_end = Common::AlignUp(addr + size, Core::DEVICE_PAGESIZE);
         if (buffer_cache.IsRegionGpuModified(page_begin, page_end - page_begin)) return false;
-        texture_cache.WriteMemory(addr, size);
+        texture_cache.WriteMemory(addr, size, "TryCacheInvalidation");
         buffer_cache.WriteMemory(addr, size);
     }
     pipeline_cache.InvalidateRegion(addr, size);
@@ -2459,8 +3002,28 @@ void RasterizerVulkan::WaitForIdle() {
 
     query_cache.NotifyWFI();
 
+    // Inside a render pass whose draws wrote no storage buffers or transform feedback, the
+    // draws after the wait need nothing from the draws before it that rasterization order does
+    // not already give: the barrier waits until the pass ends (Scheduler::DeferWaitForIdle).
+    // Ocarina of Time ended 820-1,200 render passes a second here. EDEN_NX2_WFI_DEFER=0 ends
+    // the pass every time, as before; so does EGLANTINE_SYNC_FIX=0.
+    static const bool defer_wfi = [] {
+        const char* env = std::getenv("EDEN_NX2_WFI_DEFER");
+        return env == nullptr || std::string_view{env} != "0";
+    }();
+    if (defer_wfi && SyncFixEnabled() && scheduler.IsRenderPassActive() &&
+        !scheduler.RenderPassHasStores() &&
+        maxwell3d != nullptr && maxwell3d->regs.transform_feedback_enabled == 0) {
+        scheduler.DeferWaitForIdle(flags);
+        VideoCommon::Nx2Profile::Scope profile_scope{
+            VideoCommon::Nx2Profile::Zone::SignalOrdering};
+        fence_manager.SignalOrdering();
+        return;
+    }
+
     scheduler.RequestOutsideRenderPassOperationContext();
     if (SyncFixEnabled()) {
+        scheduler.NoteStorageWritesOrdered();
         scheduler.Record([flags](vk::CommandBuffer cmdbuf) {
             // Later work waits for the earlier work and sees its writes.
             static constexpr VkMemoryBarrier WFI_BARRIER{
@@ -2501,6 +3064,9 @@ void RasterizerVulkan::FlushCommands() {
         return;
     }
     draw_counter = 0;
+    if (!scheduler.HasPendingCommands()) {
+        return;
+    }
     // Fences with downloads or queries come here right after queueing: ~9,400 a second in
     // Hyrule Warriors: Age of Imprisonment fights. Batched like the fences themselves.
     if (!scheduler.DeferFlush()) {
@@ -2510,15 +3076,36 @@ void RasterizerVulkan::FlushCommands() {
 }
 
 void RasterizerVulkan::TickFrame() {
+    VideoCommon::ResourceTrace::TickFrame();
     draw_counter = 0;
     // Debug server requests (docs/nx2/debug-mcp.md), taken between frames on the owning thread.
     if (VideoCore::Nx2Debug::HasRequests()) {
+        if (auto request = VideoCore::Nx2Debug::TakeAstcFusion()) {
+            const bool supported = texture_cache_runtime.SupportsAstcFusion();
+            size_t marked = 0;
+            try {
+                if (supported && request->enable &&
+                    *request->enable != texture_cache_runtime.AstcFusionEnabled()) {
+                    std::scoped_lock lock{texture_cache.mutex};
+                    texture_cache_runtime.SetAstcFusion(*request->enable);
+                    marked = texture_cache.InvalidateAstcTranscodes();
+                    LOG_INFO(Render_Vulkan, "ASTC fusion {}: {} cached images marked for refresh",
+                             *request->enable ? "enabled" : "disabled", marked);
+                }
+                request->result.set_value({supported,
+                                           supported && texture_cache_runtime.AstcFusionEnabled(),
+                                           marked});
+            } catch (...) {
+                request->result.set_exception(std::current_exception());
+            }
+        }
         if (auto capture = VideoCore::Nx2Debug::TakeCapture()) {
             frame_dump.Arm(std::move(capture->directory), capture->sampled, capture->buffers,
-                           capture->id, capture->sampled_max_bytes);
+                           capture->id, capture->sampled_max_bytes, std::move(capture->sampled_tics));
         }
         if (const auto change = VideoCore::Nx2Debug::TakeRejectChange()) {
-            pipeline_cache.RefreshDebugRejections(change->unrejected);
+            pipeline_cache.EvictPipelinesUsing(
+                pipeline_cache.RefreshDebugRejections(change->unrejected));
             if (change->unrejected) {
                 VideoCore::Nx2Debug::NoteUnrejectApplied();
             }
@@ -2945,8 +3532,8 @@ void RasterizerVulkan::AccelerateInlineToMemory(GPUVAddr address, size_t copy_si
     const bool defer = VideoCommon::Nx2Knob::Live(defer_start, VideoCommon::Nx2Knob::InlineDefer);
     // One cache at a time: holding both while waiting for either (std::lock) waited longer, the
     // fencing thread and CPU write traps holding one of them most of the time.
-    bool uploaded;
-    {
+    bool uploaded = false;
+    if (!defer || !buffer_cache.CanSkipInlineMemory(*cpu_addr, copy_size)) {
         VideoCommon::Nx2DrawStats::LockTimer lock_probe{VideoCommon::Nx2DrawStats::Site::LockInlineMemory};
         std::scoped_lock lock{buffer_cache.mutex};
         lock_probe.Acquired();
@@ -2970,7 +3557,7 @@ void RasterizerVulkan::AccelerateInlineToMemory(GPUVAddr address, size_t copy_si
     }
     {
         std::scoped_lock lock{texture_cache.mutex};
-        texture_cache.WriteMemory(*cpu_addr, copy_size);
+        texture_cache.WriteMemory(*cpu_addr, copy_size, "AccelerateInlineToMemory");
     }
     pipeline_cache.InvalidateRegion(*cpu_addr, copy_size);
 }
@@ -3014,11 +3601,158 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
 
 void RasterizerVulkan::LoadDiskResources(u64 title_id, std::stop_token stop_loading,
                                          const VideoCore::DiskResourceLoadCallback& callback) {
+    // VTX-HLE opens its own cache once the guest supplies the title ID.
+    if (gpu.Renderer().NvnSink() && Core::NvnHle::HleRunning()) {
+        return;
+    }
     pipeline_cache.LoadDiskResources(title_id, stop_loading, callback);
 }
 
+namespace {
+// Cap on guest bytes recorded per buffer, so one oversized binding cannot blow up the dump.
+constexpr u32 BUFFER_CAP = 4U << 20;
+} // namespace
+
+void RasterizerVulkan::TraceNormalTarget(std::string_view outcome,
+                                        const GraphicsPipeline* pipeline) {
+    namespace Trace = VideoCommon::ResourceTrace;
+    if (!Trace::Enabled()) return;
+    const auto& regs = maxwell3d->regs;
+    for (u32 index = 0; index < (std::min<u32>)(regs.rt_control.count, 8); ++index) {
+        const u32 slot = regs.rt_control.Map(index);
+        const auto& target = regs.rt[slot];
+        if (target.format != Tegra::RenderTargetFormat::R8G8_UNORM ||
+            target.width > 1024 || target.height > 1024) continue;
+        std::array<u64, 6> keys{};
+        if (pipeline) keys = pipeline_cache.GraphicsNativeKeys(pipeline->ShaderHashes());
+        Trace::Note("normal-producer", fmt::format(
+            R"("outcome":"{}","gpu":"{:#x}","slot":{},"width":{},"height":{},"depth_bound":{},"depth_test":{},"vertices":{},"vs":"{:016x}","fs":"{:016x}","vs_address":"{:#x}","fs_address":"{:#x}")",
+            outcome, target.Address(), slot, target.width, target.height, regs.zeta_enable != 0,
+            regs.depth_test_enable != 0, maxwell3d->draw_manager.draw_state.draw_element_count,
+            keys[1], keys[5],
+            (u64{regs.pipelines[1].reserved[0] & 0xff} << 32) | regs.pipelines[1].reserved[1],
+            (u64{regs.pipelines[5].reserved[0] & 0xff} << 32) | regs.pipelines[5].reserved[1]), true);
+    }
+}
+
+void RasterizerVulkan::TraceTerrainDraw(const GraphicsPipeline& pipeline) {
+    namespace Trace = VideoCommon::ResourceTrace;
+    const auto& state = maxwell3d->draw_manager.draw_state;
+    Trace::Note(
+        "draw",
+        fmt::format(
+            R"("draw":{},"address_space":{},"map_serial":{},"base_instance":{},"base_vertex":{},"index_count":{},"pipeline":"{}"{})",
+            draw_counter, gpu_memory->GetID(), gpu_memory->GetMapSerial(), state.base_instance,
+            state.base_index, state.index_buffer.count, fmt::ptr(pipeline.Handle()),
+            pipeline.StageDebugJson()));
+    for (const auto& sampled : pipeline.SampledImages()) {
+        const auto& view = texture_cache.GetImageView(sampled.id);
+        const auto* image = view.BackingImage();
+        if (!image)
+            continue;
+        if (!image->trace_identity)
+            image->trace_identity = Trace::NewIdentity();
+        Trace::Image("sample", *image, view.image_id.Value());
+        const auto& swizzle = view.Swizzle();
+        Tegra::Texture::TICEntry tic{};
+        const auto tic_address =
+            maxwell3d->regs.tex_header.Address() + u64{sampled.tic} * sizeof(tic);
+        const bool tic_mapped = gpu_memory->IsFullyMappedRange(tic_address, sizeof(tic));
+        if (tic_mapped)
+            gpu_memory->ReadBlockUnsafe(tic_address, &tic, sizeof(tic));
+        std::array<u8, 4096> prefix{};
+        const u32 prefix_size =
+            static_cast<u32>((std::min<u64>)(image->guest_size_bytes, prefix.size()));
+        const bool source_mapped = gpu_memory->IsFullyMappedRange(image->gpu_addr, prefix_size);
+        if (source_mapped && prefix_size) {
+            gpu_memory->ReadBlockUnsafe(image->gpu_addr, prefix.data(), prefix_size);
+            Trace::Note(
+                "texture-guest-prefix",
+                fmt::format(
+                    R"("draw":{},"image_id":{},"size":{},"hash":"{:016x}","gpu_modified":{})",
+                    draw_counter, image->trace_identity, prefix_size,
+                    Common::CityHash64(reinterpret_cast<const char*>(prefix.data()), prefix_size),
+                    True(image->flags & VideoCommon::ImageFlagBits::GpuModified)));
+        }
+        const auto& tsc = texture_cache.GetSampler(sampled.sampler).Descriptor();
+        const auto words = [](const auto& descriptor) {
+            std::array<u32, 8> data{};
+            static_assert(sizeof(data) == sizeof(descriptor));
+            std::memcpy(data.data(), &descriptor, sizeof(data));
+            std::string result;
+            for (auto word : data)
+                result += fmt::format("{}\"{:08x}\"", result.empty() ? "" : ",", word);
+            return result;
+        };
+        Trace::Note(
+            "texture-binding",
+            fmt::format(
+                R"("draw":{},"stage":{},"tic":{},"view_slot":{},"image_id":{},"image_slot":{},"gpu":"{:#x}","host_image":"{}","view_image":"{}","host_format":{},"view_format":{},"view_type":{},"base_level":{},"levels":{},"base_layer":{},"layers":{},"swizzle":[{},{},{},{}],"tic_mapped":{},"tic_words":[{}],"tsc_words":[{}])",
+                draw_counter, sampled.stage, sampled.tic, sampled.id.Value(), image->trace_identity,
+                view.image_id.Value(), image->gpu_addr, fmt::ptr(image->Handle()),
+                fmt::ptr(view.ImageHandle()), static_cast<u32>(image->HostFormat()),
+                static_cast<u32>(view.format), static_cast<u32>(view.type), view.range.base.level,
+                view.range.extent.levels, view.range.base.layer, view.range.extent.layers,
+                static_cast<u32>(swizzle.r), static_cast<u32>(swizzle.g),
+                static_cast<u32>(swizzle.b), static_cast<u32>(swizzle.a), tic_mapped, words(tic),
+                words(tsc)));
+    }
+    // The shader's current constant banks, including texture handles, not compile-time reads.
+    for (u32 stage : {0U, 4U}) {
+        const auto& bank = maxwell3d->state.shader_stages[stage].const_buffers[2];
+        if (!bank.enabled)
+            continue;
+        std::array<u32, 48> handles{};
+        const auto size = (std::min<size_t>)(bank.size, sizeof(handles));
+        if (!gpu_memory->IsFullyMappedRange(bank.address, size))
+            continue;
+        gpu_memory->ReadBlockUnsafe(bank.address, handles.data(), size);
+        std::string values;
+        for (size_t i = 0; i < size / sizeof(u32); ++i) {
+            values += fmt::format("{}\"{:08x}\"", values.empty() ? "" : ",", handles[i]);
+        }
+        Trace::Note("texture-handles",
+                    fmt::format(R"("draw":{},"stage":{},"gpu":"{:#x}","size":{},"words":[{}])",
+                                draw_counter, stage, bank.address, size, values));
+    }
+    buffer_cache.ForEachBoundBuffer(false, [&](u32 stage, bool storage, u32 index, bool written,
+                                               const auto& binding, u32 size, const auto* host,
+                                               u32 host_offset) {
+        Trace::WatchBuffer(binding.device_addr, size);
+        if (host && !host->trace_identity)
+            host->trace_identity = Trace::NewIdentity();
+        const bool gpu_modified = buffer_cache.IsRegionGpuModified(binding.device_addr, size);
+        std::array<u8, 65536> bytes{};
+        const u32 count = (std::min)(size, storage ? 4096U : static_cast<u32>(bytes.size()));
+        device_memory.ReadBlockUnsafe(binding.device_addr, bytes.data(), count);
+        const u64 hash = Common::CityHash64(reinterpret_cast<const char*>(bytes.data()), count);
+        Trace::Note(
+            "buffer-binding",
+            fmt::format(
+                R"("draw":{},"stage":{},"storage":{},"index":{},"written":{},"gpu":"{:#x}","device":"{:#x}","map_serial":{},"size":{},"gpu_modified":{},"cache_id":{},"cache_slot":{},"cache_host":"{}","cache_offset":{},"guest_prefix_size":{},"guest_prefix_hash":"{:016x}")",
+                draw_counter, stage, storage, index, written, binding.gpu_addr, binding.device_addr,
+                binding.map_serial, size, gpu_modified, host ? host->trace_identity : 0,
+                binding.buffer_id.Value(),
+                host ? fmt::ptr(host->Handle()) : fmt::ptr(static_cast<const void*>(nullptr)),
+                host_offset, count, hash));
+    });
+    for (const auto& descriptor : guest_descriptor_queue.TraceBuffers()) {
+        const auto& binding = descriptor.binding;
+        const u32 count = static_cast<u32>((std::min<size_t>)(descriptor.mapped.size(), 65536));
+        const u64 hash =
+            count
+                ? Common::CityHash64(reinterpret_cast<const char*>(descriptor.mapped.data()), count)
+                : 0;
+        Trace::Note(
+            "host-buffer-binding",
+            fmt::format(
+                R"("draw":{},"descriptor":{},"host":"{}","offset":{},"size":{},"mapped_prefix_size":{},"mapped_prefix_hash":"{:016x}")",
+                draw_counter, descriptor.descriptor, fmt::ptr(binding.buffer), binding.offset,
+                binding.range, count, hash));
+    }
+}
+
 bool RasterizerVulkan::FrameDumpBuffers(bool compute, std::span<const u64> shader_hashes) {
-    static constexpr u32 BUFFER_CAP = 4U << 20;
     std::vector<FrameDump::BoundBuffer> buffers;
     buffer_cache.ForEachBoundBuffer(compute, [&](u32 stage, bool storage, u32 index, bool written,
                                                  const auto& binding, u32 bound_size,
@@ -3047,6 +3781,112 @@ bool RasterizerVulkan::FrameDumpBuffers(bool compute, std::span<const u64> shade
     return frame_dump.NoteBuffers(compute, shader_hashes, buffers);
 }
 
+bool RasterizerVulkan::FrameDumpDrawInputs(bool is_indexed, std::span<const u64> shader_hashes) {
+    static constexpr u32 INDIRECT_WORDS = 64;
+    const auto& regs = maxwell3d->regs;
+    const auto& state = maxwell3d->draw_manager.draw_state;
+    FrameDump::DrawArgs args{
+        .topology = static_cast<u32>(state.topology),
+        .indexed = is_indexed,
+        .vertex_first = state.vertex_buffer.first,
+        .vertex_count = state.vertex_buffer.count,
+        .index_first = state.index_buffer.first,
+        .index_count = state.index_buffer.count,
+        .index_format = static_cast<u32>(state.index_buffer.format),
+        .base_vertex = state.base_index,
+        .base_instance = state.base_instance,
+        .instance_count = dump_instance_count,
+        .indirect = dump_indirect != nullptr,
+        .include_count = false,
+        .from_record = false,
+        .indirect_gpu_modified = false,
+        .indirect_addr = 0,
+        .count_addr = 0,
+        .max_draws = 0,
+        .stride = 0,
+        .indirect_words = {},
+        .attributes = {},
+        .streams = {},
+    };
+    if (const auto* indirect = dump_indirect) {
+        args.include_count = indirect->include_count;
+        args.from_record = indirect->from_record;
+        args.indirect_addr = indirect->indirect_start_address;
+        args.count_addr = indirect->count_start_address;
+        args.max_draws = static_cast<u32>(indirect->max_draw_counts);
+        args.stride = static_cast<u32>(indirect->stride);
+        // Stride 0: one record of buffer_size bytes (an indirect-record draw).
+        const size_t record_bytes =
+            indirect->stride != 0
+                ? (std::min<size_t>)(indirect->max_draw_counts, 4) * indirect->stride
+                : indirect->buffer_size;
+        const u32 bytes = static_cast<u32>((std::min<size_t>)(record_bytes, INDIRECT_WORDS * 4U));
+        if (bytes != 0 && indirect->indirect_start_address != 0) {
+            args.indirect_words.resize(bytes / 4);
+            gpu_memory->ReadBlockUnsafe(indirect->indirect_start_address,
+                                        args.indirect_words.data(), bytes);
+            if (const auto device_addr =
+                    gpu_memory->GpuToCpuAddress(indirect->indirect_start_address)) {
+                args.indirect_gpu_modified = buffer_cache.IsRegionGpuModified(*device_addr, bytes);
+            }
+        }
+    }
+    for (u32 index = 0; index < regs.vertex_attrib_format.size(); ++index) {
+        const auto& attribute = regs.vertex_attrib_format[index];
+        if (attribute.hex != 0 && attribute.constant == 0) {
+            args.attributes.emplace_back(index, attribute.hex);
+        }
+    }
+    for (u32 index = 0; index < regs.vertex_streams.size(); ++index) {
+        const auto& stream = regs.vertex_streams[index];
+        if (stream.IsEnabled()) {
+            args.streams.emplace_back(index, stream.stride.Value() | (stream.enable.Value() << 12));
+        }
+    }
+
+    std::vector<FrameDump::VertexInput> inputs;
+    buffer_cache.ForEachBoundVertexInput(
+        [&](s32 slot, const auto& binding, const auto* host, u32 host_offset) {
+            if (slot < 0 && !is_indexed) {
+                return;
+            }
+            const u32 size = (std::min)(binding.size, BUFFER_CAP);
+            FrameDump::VertexInput& input = inputs.emplace_back(FrameDump::VertexInput{
+                .slot = slot,
+                .gpu_addr = binding.gpu_addr,
+                .device_addr = binding.device_addr,
+                .bound_size = binding.size,
+                .size = size,
+                .gpu_modified = buffer_cache.IsRegionGpuModified(binding.device_addr, size),
+                .host = host ? host->Handle() : VK_NULL_HANDLE,
+                .host_offset = host_offset,
+                .guest = std::vector<u8>(size),
+            });
+            device_memory.ReadBlockUnsafe(binding.device_addr, input.guest.data(), size);
+        });
+    // The arguments as the host GPU reads them (slot -2), next to their guest bytes.
+    if (dump_indirect != nullptr && !args.indirect_words.empty()) {
+        const auto [host, host_offset] = buffer_cache.GetDrawIndirectBuffer();
+        const u32 size = static_cast<u32>(args.indirect_words.size() * sizeof(u32));
+        if (const auto device_addr = gpu_memory->GpuToCpuAddress(args.indirect_addr)) {
+            std::vector<u8> guest(size);
+            std::memcpy(guest.data(), args.indirect_words.data(), size);
+            inputs.push_back(FrameDump::VertexInput{
+                .slot = -2,
+                .gpu_addr = args.indirect_addr,
+                .device_addr = *device_addr,
+                .bound_size = size,
+                .size = size,
+                .gpu_modified = args.indirect_gpu_modified,
+                .host = host ? host->Handle() : VK_NULL_HANDLE,
+                .host_offset = host_offset,
+                .guest = std::move(guest),
+            });
+        }
+    }
+    return frame_dump.NoteDrawInputs(shader_hashes, args, inputs);
+}
+
 void RasterizerVulkan::FrameDumpPass(const Framebuffer* framebuffer) {
     std::array<ImageView*, VideoCommon::NUM_RT> colors{};
     const auto& ids = texture_cache.GetRenderTargets().color_buffer_ids;
@@ -3055,7 +3895,9 @@ void RasterizerVulkan::FrameDumpPass(const Framebuffer* framebuffer) {
             colors[slot] = &texture_cache.GetImageView(ids[slot]);
         }
     }
-    if (frame_dump.BeginPass(framebuffer, colors)) {
+    const auto depth_id = texture_cache.GetRenderTargets().depth_buffer_id;
+    ImageView* const depth_stencil = depth_id ? &texture_cache.GetImageView(depth_id) : nullptr;
+    if (frame_dump.BeginPass(framebuffer, colors, depth_stencil)) {
         scheduler.RequestRenderpass(framebuffer);
     }
 }
@@ -3106,7 +3948,11 @@ void RasterizerVulkan::FlushWork() {
                                      ? native_draws
                                      : DRAWS_TO_DISPATCH;
     if (draw_counter < draws_to_dispatch) {
-        scheduler.DispatchWork();
+        static constexpr bool batch_dispatch = true;
+        if (!batch_dispatch || !maxwell3d->GetNativeMacroEngine().native_turing ||
+            (draw_counter & 127) == 0) {
+            scheduler.DispatchWork();
+        }
         return;
     }
     {
@@ -3163,10 +4009,16 @@ bool AccelerateDMA::BufferClear(GPUVAddr src_address, u64 amount, u32 value) {
 }
 
 bool AccelerateDMA::BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount) {
+    {
+        std::scoped_lock lock{texture_cache.mutex};
+        if (texture_cache.PrepareBufferCopyToImage(dest_address, amount)) {
+            return false;
+        }
+    }
     std::scoped_lock lock{buffer_cache.mutex};
     buffer_cache.Nx2CollectListCopies(true);
     const bool copied = buffer_cache.DMACopy(src_address, dest_address, amount);
-    if (buffer_cache.Nx2CopyListPages(scheduler.CurrentTick())) {
+    if (buffer_cache.Nx2CopyListPages(scheduler.CurrentTick()) && !scheduler.DeferFlush()) {
         VideoCommon::Nx2Profile::FlushOriginTag tag{VideoCommon::Nx2Profile::FlushOrigin::ListCopy};
         scheduler.Flush();
     }
@@ -3222,13 +4074,33 @@ bool AccelerateDMA::BufferToImage(const Tegra::DMA::ImageCopy& copy_info,
 void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
     auto& regs = maxwell3d->regs;
     auto& flags = maxwell3d->dirty.flags;
+    if (device.IsExtDepthClampControlSupported() && pipeline) {
+        const auto& viewport = regs.viewports[0];
+        const auto [min_depth, max_depth] =
+            std::minmax(viewport.depth_range_near, viewport.depth_range_far);
+        const VkDepthClampRangeEXT range{min_depth, max_depth};
+        const bool use_range = regs.viewport_scale_offset_enabled && !pipeline->SelectsViewport() &&
+                               std::isfinite(min_depth) && std::isfinite(max_depth) &&
+                               min_depth < max_depth &&
+                               (device.IsExtDepthRangeUnrestrictedSupported() ||
+                                (min_depth >= 0.0f && max_depth <= 1.0f));
+        if (!TrimDrawCommands() ||
+            state_tracker.ChangeDepthClampRange(use_range, min_depth, max_depth)) {
+            scheduler.RecordState([use_range, range](vk::CommandBuffer cmdbuf) {
+                cmdbuf.SetDepthClampRangeEXT(use_range ? &range : nullptr);
+            });
+        }
+    }
     // A mesh emulation pipeline has static input assembly and vertex input. Binding it replaces
     // that dynamic state, so leave it to the next regular draw to set again.
     const bool emulated_mesh{pipeline != nullptr && pipeline->IsEmulatedMesh()};
     if (emulated_mesh) {
         state_tracker.InvalidateInputState();
     }
-    const auto topology = maxwell3d->draw_manager.draw_state.topology;
+    const auto guest_topology = maxwell3d->draw_manager.draw_state.topology;
+    const auto topology = DrawsPolygonOutline(regs, guest_topology)
+                              ? Maxwell::PrimitiveTopology::Lines
+                              : guest_topology;
     const bool topology_changed = !emulated_mesh && state_tracker.ChangePrimitiveTopology(topology);
     if (topology_changed) {
         flags[Dirty::DepthBiasEnable] = true;
@@ -3360,6 +4232,7 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
                         return attrib.type == Maxwell3D::Regs::VertexAttribute::Type::Float;
                     });
                 regs.logic_op.enable = static_cast<u32>(!has_float);
+                maxwell3d->dirty.pipeline_state_dirty = true;
             }
             UpdateLogicOpEnable(regs);
             UpdateDepthClampEnable(regs);
@@ -3405,6 +4278,9 @@ void RasterizerVulkan::HandleTransformFeedback() {
     query_cache.CounterEnable(VideoCommon::QueryType::StreamingByteCount,
                               regs.transform_feedback_enabled);
     if (regs.transform_feedback_enabled != 0) {
+        // Transform feedback writes buffers from inside the pass (WaitForIdle may not defer).
+        scheduler.NoteRenderPassStores();
+        scheduler.NoteTransformFeedback();
         // Log extension usage for transform feedback
         if (GPU::Logging::IsActive()) {
             GPU::Logging::GPULogger::GetInstance().LogExtensionUsage(
@@ -4144,9 +5020,12 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
         return;
     }
     dirty[Dirty::VertexInput] = false;
-
-    boost::container::static_vector<VkVertexInputBindingDescription2EXT, 32> bindings;
-    boost::container::static_vector<VkVertexInputAttributeDescription2EXT, 32> attributes;
+    for (size_t index = 0; index < Maxwell::NumVertexAttributes; ++index) {
+        dirty[Dirty::VertexAttribute0 + index] = false;
+    }
+    for (size_t index = 0; index < Maxwell::NumVertexArrays; ++index) {
+        dirty[Dirty::VertexBinding0 + index] = false;
+    }
 
     const u32 max_attributes =
         static_cast<u32>(std::min<size_t>(Maxwell::NumVertexAttributes,
@@ -4155,19 +5034,51 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
         static_cast<u32>(std::min<size_t>(Maxwell::NumVertexArrays,
                                           device.GetMaxVertexInputBindings()));
 
+    VideoCommon::VertexInputKey key{
+        .num_attributes = max_attributes,
+        .num_bindings = max_bindings,
+    };
+    for (u32 index = 0; index < max_attributes; ++index) {
+        key.attributes[index] = regs.vertex_attrib_format[index].hex;
+    }
+    for (u32 binding = 0; binding < max_bindings; ++binding) {
+        const auto& stream{regs.vertex_streams[binding]};
+        key.strides[binding] = stream.stride.Value();
+        key.divisors[binding] = stream.frequency;
+        key.instanced |= (regs.vertex_stream_instances.IsInstancingEnabled(binding) ? 1U : 0U)
+                         << binding;
+        key.repacked |= (buffer_cache_runtime.IsVertexRepacked(binding) ? 1U : 0U) << binding;
+    }
+    const u64 hash = key.Hash();
+    std::shared_ptr<const VertexInputState> state = vertex_input_cache.Find(key, hash);
+    if (!state) {
+        auto built = std::make_shared<VertexInputState>();
+        BuildVertexInput(regs, max_attributes, max_bindings, *built);
+        state = std::move(built);
+        vertex_input_cache.Insert(key, hash, state);
+    }
 
+    scheduler.Record([input = std::move(state)](vk::CommandBuffer cmdbuf) {
+        cmdbuf.SetVertexInputEXT(input->bindings, input->attributes);
+    });
+}
+
+void RasterizerVulkan::BuildVertexInput(const Tegra::Engines::Maxwell3D::Regs& regs,
+                                        u32 max_attributes, u32 max_bindings,
+                                        VertexInputState& state) {
     for (u32 index = 0; index < max_attributes; ++index) {
         const Maxwell::VertexAttribute attribute{regs.vertex_attrib_format[index]};
         const u32 binding{attribute.buffer};
         if (attribute.constant || binding >= max_bindings) {
             continue;
         }
-        attributes.push_back({
+        state.attributes.push_back({
             .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
             .pNext = nullptr,
             .location = index,
             .binding = binding,
-            .format = MaxwellToVK::VertexFormat(device, attribute.type, attribute.size),
+            .format = MaxwellToVK::VertexFormat(device, attribute.type, attribute.size,
+                                               attribute.bgra != 0),
             .offset = attribute.offset +
                       (buffer_cache_runtime.IsVertexRepacked(binding) && attribute.offset >= 65 ? 3 : 0),
         });
@@ -4176,7 +5087,7 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
     for (u32 binding = 0; binding < max_bindings; ++binding) {
         const auto& input_binding{regs.vertex_streams[binding]};
         const bool is_instanced{regs.vertex_stream_instances.IsInstancingEnabled(binding)};
-        bindings.push_back({
+        state.bindings.push_back({
             .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
             .pNext = nullptr,
             .binding = binding,
@@ -4185,17 +5096,6 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
             .divisor = is_instanced ? input_binding.frequency : 1,
         });
     }
-
-    for (size_t index = 0; index < Maxwell::NumVertexAttributes; ++index) {
-        dirty[Dirty::VertexAttribute0 + index] = false;
-    }
-    for (size_t index = 0; index < Maxwell::NumVertexArrays; ++index) {
-        dirty[Dirty::VertexBinding0 + index] = false;
-    }
-
-    scheduler.Record([bindings, attributes](vk::CommandBuffer cmdbuf) {
-        cmdbuf.SetVertexInputEXT(bindings, attributes);
-    });
 }
 
 void RasterizerVulkan::InitializeChannel(Tegra::Control::ChannelState& channel) {
@@ -4215,6 +5115,7 @@ void RasterizerVulkan::BindChannel(Tegra::Control::ChannelState& channel) {
     BindToChannel(channel_id);
     {
         std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+        texture_cache.EndDepthFeedback();
         texture_cache.BindToChannel(channel_id);
         buffer_cache.BindToChannel(channel_id);
     }

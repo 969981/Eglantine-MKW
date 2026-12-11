@@ -99,27 +99,12 @@ void AddNVNStorageBuffers(IR::Program& program, const HostTranslateInfo& host_in
     }
     const u32 driver_cbuf{0};
     const u32 descriptor_size{0x10};
-    const u32 num_buffers{16};
-    const u32 base{[&] {
-        switch (program.stage) {
-        case Stage::VertexA:
-        case Stage::VertexB:
-        case Stage::Task: // bound in the vertex slot
-            return 0x110u;
-        case Stage::TessellationControl:
-            return 0x210u;
-        case Stage::TessellationEval:
-        case Stage::Mesh: // bound in the tessellation slot
-            return 0x310u;
-        case Stage::Geometry:
-            return 0x410u;
-        case Stage::Fragment:
-            return 0x510u;
-        case Stage::Compute:
-            return 0x310u;
-        }
-        throw InvalidArgument("Invalid stage {}", program.stage);
-    }()};
+    // VTX-HLE's NVN2 compute programs describe their own driver bank table (CollectShaderInfoPass
+    // already validated the window); every other program uses the fixed per-stage table of 16
+    // entries whose base CollectShaderInfoPass set.
+    const bool window{program.info.nvn_buffer_window};
+    const u32 num_buffers{window ? program.info.nvn_buffer_count : Info::LEGACY_NVN_BUFFERS};
+    const u32 base{program.info.nvn_buffer_base};
     auto& descs{program.info.storage_buffers_descriptors};
     for (u32 index = 0; index < num_buffers; ++index) {
         if (!program.info.nvn_buffer_used[index]) {
@@ -364,13 +349,13 @@ void TightenOutputVertices(IR::Program& program) {
 }
 } // Anonymous namespace
 
-IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Block>& block_pool,
-                             Environment& env, Flow::CFG& cfg, const HostTranslateInfo& host_info) {
+IR::Program FinalizeProgram(IR::AbstractSyntaxList&& syntax_list, Environment& env,
+                            const HostTranslateInfo& host_info) {
     HostTranslateInfo normalized_host_info{host_info};
     normalized_host_info.ApplyDescriptorLimitPolicy();
 
     IR::Program program;
-    program.syntax_list = BuildASL(inst_pool, block_pool, env, cfg, normalized_host_info);
+    program.syntax_list = std::move(syntax_list);
     program.blocks = GenerateBlocks(program.syntax_list);
     program.post_order_blocks = PostOrder(program.syntax_list.front());
     program.stage = env.ShaderStage();
@@ -393,7 +378,20 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
                 program.info.passthrough.mask[i] = ((mask[i / 32] >> (i % 32)) & 1) == 0;
             }
 
+            // Vertex draw parameters and fragment built-ins cannot be geometry inputs.
+            for (const IR::Attribute attr : {IR::Attribute::InstanceId, IR::Attribute::VertexId,
+                                             IR::Attribute::BaseInstance, IR::Attribute::BaseVertex,
+                                             IR::Attribute::DrawID, IR::Attribute::FrontFace}) {
+                program.info.passthrough.mask[static_cast<size_t>(attr)] = false;
+            }
             if (!normalized_host_info.support_geometry_shader_passthrough) {
+                // LowerGeometryPassthrough copies only Position and generic varyings.
+                for (size_t i = 0; i < program.info.passthrough.mask.size(); ++i) {
+                    if (i < static_cast<size_t>(IR::Attribute::PositionX) ||
+                        i > static_cast<size_t>(IR::Attribute::Generic31W)) {
+                        program.info.passthrough.mask[i] = false;
+                    }
+                }
                 program.output_vertices = GetOutputTopologyVertices(program.output_topology);
                 LowerGeometryPassthrough(program, normalized_host_info);
             }
@@ -450,15 +448,18 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     Optimization::SsaRewritePass(program);
 
     Optimization::ConstantPropagationPass(env, program);
+    Optimization::ValueNumberingPass(program);
 
     Optimization::PositionPass(env, program);
     Optimization::BlitConstantsPass(env, program);
 
+    Optimization::ApplyNvnBufferWindow(env, program);
     Optimization::GlobalMemoryToStorageBufferPass(env, program, normalized_host_info);
     Optimization::GeometryCompactionPass(program, normalized_host_info);
     Optimization::TexturePass(env, program, normalized_host_info);
+    Optimization::ValueNumberingPass(program);
 
-    if (Settings::values.resolution_info.active) {
+    if (Settings::values.resolution_info.active && !host_info.skip_rescaling_pass) {
         Optimization::RescalingPass(program);
     }
     Optimization::DeadCodeEliminationPass(program);
@@ -484,7 +485,16 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
 
     CollectInterpolationInfo(env, program);
     AddNVNStorageBuffers(program, normalized_host_info);
+    Optimization::AddRawGlobalTableDescriptor(program.info);
     return program;
+}
+
+IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Block>& block_pool,
+                             Environment& env, Flow::CFG& cfg, const HostTranslateInfo& host_info) {
+    HostTranslateInfo normalized_host_info{host_info};
+    normalized_host_info.ApplyDescriptorLimitPolicy();
+    return FinalizeProgram(BuildASL(inst_pool, block_pool, env, cfg, normalized_host_info), env,
+                           normalized_host_info);
 }
 
 IR::Program MergeDualVertexPrograms(IR::Program& vertex_a, IR::Program& vertex_b,
@@ -620,6 +630,61 @@ IR::Program GenerateGeometryPassthrough(ObjectPool<IR::Inst>& inst_pool,
     program.post_order_blocks = PostOrder(program.syntax_list.front());
     Optimization::SsaRewritePass(program);
 
+    return program;
+}
+
+IR::Program GenerateTessellationPassthrough(ObjectPool<IR::Inst>& inst_pool,
+                                           ObjectPool<IR::Block>& block_pool,
+                                           const IR::Program& vertex, u32 patch_size,
+                                           const std::array<u32, 6>& levels,
+                                           bool copy_clip_distances) {
+    using Type = IR::AbstractSyntaxNode::Type;
+    IR::Program program;
+    program.stage = Stage::TessellationControl;
+    program.invocations = patch_size;
+    program.info.uses_invocation_id = true;
+    program.info.stores_tess_level_outer = true;
+    program.info.stores_tess_level_inner = true;
+    program.info.legacy_stores_mapping = vertex.info.legacy_stores_mapping;
+
+    IR::Block* const entry = block_pool.Create(inst_pool);
+    IR::Block* const patch = block_pool.Create(inst_pool);
+    IR::Block* const exit = block_pool.Create(inst_pool);
+    IR::IREmitter ir{*entry};
+    const auto invocation = ir.InvocationId();
+    for (size_t i = 0; i < vertex.info.stores.mask.size(); ++i) {
+        const auto attr = static_cast<IR::Attribute>(i);
+        const bool per_vertex = IR::IsGeneric(attr) ||
+                                (attr >= IR::Attribute::PositionX && attr <= IR::Attribute::PositionW);
+        const bool clip_distance = attr >= IR::Attribute::ClipDistance0 &&
+                                   attr <= IR::Attribute::ClipDistance7;
+        if ((per_vertex && vertex.info.stores[attr]) ||
+            (clip_distance && copy_clip_distances)) {
+            program.info.loads.Set(attr, true);
+            program.info.stores.Set(attr, true);
+            ir.SetAttribute(attr, ir.GetAttribute(attr, invocation), invocation);
+        }
+    }
+    const auto first_invocation = ir.IEqual(invocation, ir.Imm32(0));
+    entry->AddBranch(patch);
+    entry->AddBranch(exit);
+    patch->AddBranch(exit);
+    IR::IREmitter patch_ir{*patch};
+    for (size_t i = 0; i < levels.size(); ++i) {
+        const auto attr = static_cast<IR::Patch>(static_cast<u64>(IR::Patch::TessellationLodLeft) + i);
+        patch_ir.SetPatch(attr, patch_ir.Imm32(std::bit_cast<float>(levels[i])));
+    }
+    IR::IREmitter{*exit}.Epilogue();
+    program.syntax_list = {
+        {.data = {.block = entry}, .type = Type::Block},
+        {.data = {.if_node = {first_invocation, patch, exit}}, .type = Type::If},
+        {.data = {.block = patch}, .type = Type::Block},
+        {.data = {.end_if = {exit}}, .type = Type::EndIf},
+        {.data = {.block = exit}, .type = Type::Block},
+        {.type = Type::Return},
+    };
+    program.blocks = GenerateBlocks(program.syntax_list);
+    program.post_order_blocks = PostOrder(program.syntax_list.front());
     return program;
 }
 

@@ -33,6 +33,7 @@
 #include "video_core/memory_manager.h"
 #include "video_core/surface.h"
 #include "video_core/texture_cache/decode_bc.h"
+#include "video_core/texture_cache/decode_etc.h"
 #include "video_core/texture_cache/format_lookup_table.h"
 #include "video_core/texture_cache/formatter.h"
 #include "video_core/texture_cache/samples_helper.h"
@@ -428,7 +429,8 @@ template <u32 GOB_EXTENT>
         return std::nullopt;
     }
     const ImageInfo& info = overlap.info;
-    if (!IsBlockLinearSizeCompatible(new_info, info, base->level, 0, strict_size)) {
+    // The new image starts at the overlap's mip base->level: compare that mip with its level 0.
+    if (!IsBlockLinearSizeCompatible(info, new_info, base->level, 0, strict_size)) {
         return std::nullopt;
     }
     if (new_info.block != MipBlockSize(info, base->level)) {
@@ -570,7 +572,7 @@ void SwizzleBlockLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr
                 dst(gpu_memory, gpu_addr + guest_offset, subresource_size, &tmp_buffer);
 
             SwizzleTexture(dst, src, bytes_per_block, num_tiles.width, num_tiles.height,
-                           num_tiles.depth, block.height, block.depth, 1, gpu_memory.UsesNativeTiling());
+                           num_tiles.depth, block.height, block.depth, 1, info.native_tiling);
         }
 
         host_offset += host_bytes_per_layer;
@@ -789,8 +791,9 @@ boost::container::small_vector<ImageCopy, 16> MakeShrinkImageCopies(const ImageI
         copy.extent = AdjustSamplesSize(mip_size, dst.num_samples);
         if (both_2d && CanShareAttachmentStorage(dst, src)) {
             // Logical attachment growth can preserve tiled backing without enlarging the source.
-            copy.extent.width = (std::min)(copy.extent.width, src.size.width);
-            copy.extent.height = (std::min)(copy.extent.height, src.size.height);
+            const Extent3D src_extent = AdjustSamplesSize(src.size, src.num_samples);
+            copy.extent.width = (std::min)(copy.extent.width, src_extent.width);
+            copy.extent.height = (std::min)(copy.extent.height, src_extent.height);
         }
         if (is_dst_3d) {
             copy.extent.depth = src.size.depth;
@@ -928,7 +931,7 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImage(Tegra::Memory
             const std::span<u8> dst = output.subspan(host_offset);
             const std::span<const u8> src = input.subspan(guest_offset + guest_layer_offset);
             UnswizzleTexture(dst, src, 1U << bpp_log2, num_tiles.width, num_tiles.height,
-                             num_tiles.depth, block.height, block.depth, stride_alignment, gpu_memory.UsesNativeTiling());
+                             num_tiles.depth, block.height, block.depth, stride_alignment, info.native_tiling);
             guest_layer_offset += layer_stride;
             host_offset += host_bytes_per_layer;
         }
@@ -1162,7 +1165,7 @@ std::vector<BufferImageCopy> UnswizzleImageRects(Tegra::MemoryManager& gpu_memor
                 (u64{row} * level.blocks_per_row + blocks.first_block) * level.block_bytes;
             gpu_memory.ReadBlockUnsafe(row_addr, swizzled.data(), swizzled_row_bytes);
             UnswizzleTexture(output.subspan(output_offset, bytes), swizzled, 1U << bpp_log2, width,
-                             rows, 1, level.block_height, 0, 0, gpu_memory.UsesNativeTiling());
+                             rows, 1, level.block_height, 0, 0, info.native_tiling);
             output_offset += bytes;
         }
     }
@@ -1180,6 +1183,7 @@ UnswizzlePlan PlanUnswizzleImageRows(
     }
     const u32 bpp_log2 = BytesPerBlockLog2(info.format);
     plan.bpp_log2 = bpp_log2;
+    plan.native_tiling = info.native_tiling;
     const Extent2D tile_size = DefaultBlockSize(info.format);
     const LevelInfo level_info = MakeLevelInfo(info);
     const s32 num_levels = info.resources.levels;
@@ -1301,7 +1305,7 @@ void ExecuteUnswizzlePlan(Tegra::MemoryManager& gpu_memory, const UnswizzlePlan&
         Tegra::Texture::UnswizzleTexture(output.subspan(r.host_offset, r.host_bytes),
                                          run, 1U << plan.bpp_log2, r.run_tiles, r.tile_rows, 1,
                                          r.block.height, r.block.depth, r.run_alignment,
-                                         gpu_memory.UsesNativeTiling());
+                                         plan.native_tiling);
     }
 }
 
@@ -1346,8 +1350,11 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
         ASSERT(copy.image_offset == Offset3D{});
         ASSERT(copy.image_subresource.base_layer == 0);
         ASSERT(copy.image_extent == mip_size);
-        ASSERT(copy.buffer_row_length == Common::AlignUp(mip_size.width, tile_size.width));
-        ASSERT(copy.buffer_image_height == Common::AlignUp(mip_size.height, tile_size.height));
+        const bool etc = VideoCore::Surface::IsPixelFormatETC2(info.format);
+        if (!etc || info.type != ImageType::Linear) {
+            ASSERT(copy.buffer_row_length == Common::AlignUp(mip_size.width, tile_size.width));
+            ASSERT(copy.buffer_image_height == Common::AlignUp(mip_size.height, tile_size.height));
+        }
 
         const auto input_offset = input.subspan(copy.buffer_offset);
         copy.buffer_offset = output_offset;
@@ -1359,7 +1366,7 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
             Tegra::Texture::ASTC::Decompress(
                 input_offset, copy.image_extent.width, copy.image_extent.height,
                 copy.image_subresource.num_layers * copy.image_extent.depth, tile_size.width,
-                tile_size.height, output.subspan(output_offset));
+                tile_size.height, output.subspan(output_offset), IsPixelFormatSRGB(info.format));
 
             output_offset += copy.image_extent.width * copy.image_extent.height *
                              copy.image_subresource.num_layers *
@@ -1382,7 +1389,7 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
             Tegra::Texture::ASTC::Decompress(
                 input_offset, copy.image_extent.width, copy.image_extent.height,
                 copy.image_subresource.num_layers * copy.image_extent.depth, tile_size.width,
-                tile_size.height, decode_scratch);
+                tile_size.height, decode_scratch, IsPixelFormatSRGB(info.format));
 
             compress(decode_scratch, copy.image_extent.width, copy.image_extent.height,
                      copy.image_subresource.num_layers * copy.image_extent.depth,
@@ -1394,6 +1401,9 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
             copy.buffer_size =
                 (aligned_plane_dim * copy.image_extent.depth * copy.image_subresource.num_layers) /
                 bpp_div;
+            output_offset += static_cast<u32>(copy.buffer_size);
+        } else if (etc) {
+            DecompressEtc2(input_offset, output.subspan(output_offset), copy, info.format);
             output_offset += static_cast<u32>(copy.buffer_size);
         } else {
             DecompressBCn(input_offset, output.subspan(output_offset), copy, info.format);
@@ -1591,9 +1601,10 @@ bool CanShareAttachmentStorage(const ImageInfo& lhs, const ImageInfo& rhs) {
     if (lhs.type != ImageType::e2D || rhs.type != ImageType::e2D ||
         lhs.resources.layers != 1 || rhs.resources.layers != 1 ||
         lhs.resources.levels != 1 || rhs.resources.levels != 1 ||
-        lhs.num_samples != 1 || rhs.num_samples != 1 || lhs.block.depth != 0 ||
+        lhs.num_samples != rhs.num_samples || lhs.block.depth != 0 ||
         rhs.block.depth != 0 || lhs.format != rhs.format || lhs.format == PixelFormat::Invalid ||
         lhs.block != rhs.block || lhs.tile_width_spacing != rhs.tile_width_spacing ||
+        lhs.maxwell_gob_layout != rhs.maxwell_gob_layout ||
         lhs.is_sparse || rhs.is_sparse || lhs.size.width == 0 || lhs.size.height == 0 ||
         rhs.size.width == 0 || rhs.size.height == 0) {
         return false;
@@ -1637,6 +1648,23 @@ bool IsLayerStrideCompatible(const ImageInfo& lhs, const ImageInfo& rhs,
         lhs.tile_width_spacing == rhs.tile_width_spacing && lhs.num_samples == rhs.num_samples) {
         return true;
     }
+    // A single-mip 2D image against a single-layer mip chain of the same layout: the layer stride
+    // of the chain counts its smaller levels, but with one layer no array offset is addressed and
+    // level 0 starts at the base either way, so the single-mip image is the chain's level 0.
+    // Mario Kart World renders its bloom input into a 640x360 target and samples the same memory
+    // as a 5-level texture; refusing this split them into two images, and the bloom chain never
+    // saw the target's writes (a self-feeding loop that turned the screen white).
+    // Two chains of the same base extent can also share their common mip levels.
+    if (lhs.type == ImageType::e2D && rhs.type == ImageType::e2D &&
+        lhs.resources.layers == 1 && rhs.resources.layers == 1 &&
+        lhs.resources.levels != rhs.resources.levels &&
+        (lhs.resources.levels == 1 || rhs.resources.levels == 1 || lhs.size == rhs.size) &&
+        lhs.format == rhs.format &&
+        lhs.block == rhs.block && lhs.block.depth == 0 &&
+        lhs.tile_width_spacing == rhs.tile_width_spacing && lhs.num_samples == rhs.num_samples &&
+        lhs.maxwell_gob_layout == rhs.maxwell_gob_layout) {
+        return true;
+    }
     // If either of the layer strides is zero, we can assume they are compatible
     // These images generally come from rendertargets
     if (lhs.layer_stride == 0) {
@@ -1668,6 +1696,12 @@ std::optional<SubresourceBase> FindSubresource(const ImageInfo& candidate, const
     if (True(options & RelaxedOptions::RenderTarget) && candidate_addr == image.gpu_addr &&
         IsAttachmentBackingUsable(image) && CanShareAttachmentStorage(existing, candidate) &&
         existing.size.width >= candidate.size.width && existing.size.height >= candidate.size.height) {
+        return base;
+    }
+    // Render targets can pad the width to a GOB while the multisample descriptor contains the
+    // logical extent. Join them as aliases, leaving each host image with its declared dimensions.
+    if (True(options & RelaxedOptions::Size) && candidate_addr == image.gpu_addr &&
+        candidate.num_samples > 1 && CanShareAttachmentStorage(existing, candidate)) {
         return base;
     }
     if (True(options & RelaxedOptions::Format)) {

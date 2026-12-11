@@ -278,9 +278,8 @@ void QtConfig::ReadShortcutValues() {
 void QtConfig::ReadUIValues() {
     BeginGroup(Settings::TranslateCategory(Settings::Category::Ui));
 
-    UISettings::values.theme = ReadStringSetting(
-        std::string("theme"),
-        std::string(UISettings::themes[static_cast<size_t>(UISettings::default_theme)].second));
+    UISettings::values.theme =
+        UISettings::GetTheme(ReadStringSetting("theme", UISettings::default_theme)).id;
 
     ReadUIGamelistValues();
     ReadUILayoutValues();
@@ -334,6 +333,15 @@ void QtConfig::ReadUIGamelistValues() {
         u64 program_id = ReadUnsignedIntegerSetting("program_id");
 
         UISettings::values.ryujinx_link_paths.insert(program_id, ryu_dir);
+    }
+    EndArray();
+
+    UISettings::values.recent_home_backgrounds.clear();
+    const int backgrounds_size = BeginArray("recent_home_backgrounds");
+    for (int i = 0; i < backgrounds_size; ++i) {
+        SetArrayIndex(i);
+        UISettings::values.recent_home_backgrounds.append(
+            QString::fromStdString(ReadStringSetting("path")));
     }
     EndArray();
 
@@ -530,10 +538,7 @@ void QtConfig::SaveUIValues() {
     }
     EndArray();
 
-    WriteStringSetting(
-        std::string("theme"), UISettings::values.theme,
-        std::make_optional(std::string(
-            UISettings::themes[static_cast<size_t>(UISettings::default_theme)].second)));
+    WriteStringSetting("theme", UISettings::values.theme, std::string(UISettings::default_theme));
 
     SaveUIGamelistValues();
     SaveUILayoutValues();
@@ -571,6 +576,13 @@ void QtConfig::SaveUIGamelistValues() {
     }
 
     EndArray(); // ryujinx
+
+    BeginArray(std::string("recent_home_backgrounds"));
+    for (int j = 0; j < UISettings::values.recent_home_backgrounds.size(); ++j) {
+        SetArrayIndex(j);
+        WriteStringSetting("path", UISettings::values.recent_home_backgrounds[j].toStdString());
+    }
+    EndArray();
 
     EndGroup();
 }
