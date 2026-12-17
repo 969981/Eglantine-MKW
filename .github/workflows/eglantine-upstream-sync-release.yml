@@ -4,6 +4,7 @@ name: Eglantine | Schedule isolated nx2 branch
 # This tiny scheduler delegates all sync/build/release logic to the dedicated branch.
 # It makes no modifications to any MKW source files or historical branches.
 # 2026-11-26: validate the dedicated nx2 non-template graphics frame-dump fix.
+# 2026-12-17: validate dedicated nx2 Windows socket constant compatibility fix.
 on:
   push:
     branches:
