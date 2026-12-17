@@ -119,6 +119,24 @@ jobs:
             git add "$file" "$header"
             git diff --cached --check -- "$file" "$header"
           fi
+          # MSVC: Winsock defines INVALID_SOCKET as a macro; SocketBase only
+          # declares its scoped sentinel on non-Windows. Preserve both semantics.
+          if [ "$source_sha" = "5b65b0f8a7737d7a4bdc5cc586de3c40443bedef" ]; then
+            file=src/core/hle/service/sockets/bsd.cpp
+            test "$(git hash-object "$file")" = "a1ade81a1e2b8570f23daa4917cbc191f69f9cfb"
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path("src/core/hle/service/sockets/bsd.cpp")
+          src = p.read_bytes()
+          old = b"        descriptor->socket->GetFD() != Network::SocketBase::INVALID_SOCKET &&"
+          new = b"#ifdef _WIN32\n        descriptor->socket->GetFD() != INVALID_SOCKET &&\n#else\n" + old + b"\n#endif"
+          if src.count(old) != 1:
+              raise SystemExit("Unexpected INVALID_SOCKET comparison")
+          p.write_bytes(src.replace(old, new, 1))
+          PY
+            git add "$file"
+            git diff --cached --check -- "$file"
+          fi
           git rm -r -f --cached --ignore-unmatch .github/workflows
           rm -rf .github/workflows
           mkdir -p .github/workflows
@@ -240,6 +258,7 @@ jobs:
           Source snapshot: [mirror $MIRROR_SHA](https://github.com/$GITHUB_REPOSITORY/commit/$MIRROR_SHA).
           Upstream CI workflow files are not mirrored; this repository manages its own automation.
           The reviewed nx2 835019fec554 source snapshot includes a minimal MSVC compatibility patch extracting graphics frame-dump capture into a non-template member.
+          The reviewed nx2 5b65b0f8a773 snapshot also corrects platform-specific INVALID_SOCKET spelling for MSVC.
           Historical Eglantine-MKW development branches are left unchanged.
 
           Windows x64 portable ZIP includes GUI, CLI and Qt runtime.
