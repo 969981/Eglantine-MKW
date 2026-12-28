@@ -10,12 +10,14 @@
 #include <cstring>
 
 #include "common/logging.h"
+#include "common/settings.h"
 #include "common/string_util.h"
 #include "core/core.h"
 #include "core/file_sys/nup_container.h"
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/patch_manager.h"
+#include "core/file_sys/program_metadata.h"
 #include "core/file_sys/romfs.h"
 #include "core/file_sys/romfs_factory.h"
 #include "core/file_sys/vfs/vfs_vector.h"
@@ -116,6 +118,7 @@ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_, std::size_t requested_p
     if (nup->GetStatus() != ResultStatus::Success) {
         return;
     }
+    nup->KeepUnpackedFiles();
 
     const auto launch = nup->FindLaunchProgram(requested_program_index);
     const auto base_index = nup->FindBasePackage(launch);
@@ -179,6 +182,13 @@ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_, std::size_t requested_p
         LOG_ERROR(Loader, "NUP package has no usable ExeFS");
         return;
     }
+    if (nup->FindPackage(NupContainer::PackageKind::Addon)) {
+        FileSys::ProgramMetadata program_metadata;
+        if (program_metadata.Load(exefs->GetFile("main.npdm")) == ResultStatus::Success &&
+            program_metadata.IsSwitch2()) {
+            upgrade_program_id = program_metadata.GetTitleID();
+        }
+    }
     secondary_loader = std::make_unique<AppLoader_DeconstructedRomDirectory>(
             exefs, AppLoader_DeconstructedRomDirectory::ExeFSPatching::UpdatesAndMods);
 
@@ -211,6 +221,10 @@ AppLoader_NUP::~AppLoader_NUP() = default;
 
 FileType AppLoader_NUP::IdentifyType(const FileSys::VirtualFile& nup_file) {
     return FileSys::NupContainer::IsNupFile(nup_file) ? FileType::NUP : FileType::Error;
+}
+
+void AppLoader_NUP::CancelReads() {
+    nup->CancelReads();
 }
 
 AppLoader::LoadResult AppLoader_NUP::Load(Kernel::KProcess& process, Core::System& system) {
@@ -265,9 +279,23 @@ ResultStatus AppLoader_NUP::ReadProgramRomFS(u64 program_id, FileSys::VirtualFil
                                            program_ids.end()) {
         return ResultStatus::ErrorNoRomFS;
     }
-    const auto merged = nup->GetProgramRomFSDir(program_id);
+    auto merged = nup->GetProgramRomFSDir(program_id);
     if (merged == nullptr) {
         return ResultStatus::ErrorNoRomFS;
+    }
+    const auto dlc_disabled = [](u64 id) {
+        const auto& disabled = Settings::values.disabled_addons;
+        const auto it = disabled.find(id);
+        return it != disabled.end() && std::ranges::find(it->second, "DLC") != it->second.end();
+    };
+    if (program_id == base_title_id && upgrade_program_id != 0 && !dlc_disabled(base_title_id) &&
+        !dlc_disabled(upgrade_program_id) &&
+        !dlc_disabled(FileSys::GetBaseTitleID(upgrade_program_id))) {
+        if (const auto pack = nup->FindUpgradePack(upgrade_program_id)) {
+            merged = FileSys::NupContainer::MergeShadowDirs(merged, nup->GetRomFSDir(*pack));
+            LOG_INFO(Loader, "NUP upgrade pack {:016X} layered over the program RomFS",
+                     nup->GetPackages()[*pack].title_id);
+        }
     }
     out_file = FileSys::CreateRomFS(merged);
     if (out_file == nullptr) {

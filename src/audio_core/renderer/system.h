@@ -19,6 +19,7 @@
 #include "audio_core/renderer/splitter/splitter_context.h"
 #include "audio_core/renderer/upsampler/upsampler_manager.h"
 #include "audio_core/renderer/voice/voice_context.h"
+#include "audio_core/sink/sound_onset.h"
 #include "common/thread.h"
 #include "core/hle/service/audio/errors.h"
 
@@ -108,8 +109,16 @@ public:
     bool ValidateRoutingForSaveState(std::span<const u8> data, std::string& error);
     bool RestoreRoutingForSaveState(std::span<const u8> data, std::string& error);
 
+    std::vector<u8> CaptureSinksForSaveState();
+    bool ValidateSinksForSaveState(std::span<const u8> data, std::string& error);
+    bool RestoreSinksForSaveState(std::span<const u8> data, std::string& error);
+
+    void HoldForSaveState(bool hold);
+    Result ResetForSaveState();
+
     void SetAdoptAttachedPools(bool adopt) {
         adopt_attached_pools = adopt;
+        renew_effects = adopt;
     }
 
     void SendCommandToDsp();
@@ -117,6 +126,7 @@ public:
     u64 GenerateCommand(std::span<u8> command_buffer, u64 command_buffer_size);
 
     u32 DropVoices(CommandBuffer& command_buffer, u32 estimated_process_time, u32 time_limit);
+    void ReportHeldVoices();
 
     f32 GetVoiceDropParameter() const;
 
@@ -157,6 +167,7 @@ private:
     u64 applet_resource_user_id{};
     PerformanceManager performance_manager{};
     std::span<u8> performance_workbuffer{};
+    AudioRendererParameterInternal init_params{};
     std::unique_ptr<u8[]> workbuffer{};
     u64 workbuffer_size{};
     std::span<u8> unk_2A8{};
@@ -174,9 +185,12 @@ private:
     std::atomic<u64> frames_elapsed{};
     bool adsp_behind{};
     u32 num_voices_dropped{};
+    Sink::HeldVoiceReport held_voice_report;
     u64 render_start_tick{};
     f32 drop_voice_param{1.0f};
     bool adopt_attached_pools{};
+    bool renew_effects{};
+    Result InitializeWorkbuffer();
     void ReplaySavedMixes();
     Result SortReplayedMixes();
     bool CheckVoicesForSaveState(const VoiceSaveState& in, std::string& error) const;

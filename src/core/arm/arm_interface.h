@@ -4,12 +4,14 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <span>
 #include <string>
 #include <vector>
 
 #include "common/common_funcs.h"
 #include "common/common_types.h"
+#include "core/arm/stall_gate.h"
 #include "core/hardware_properties.h"
 
 #include "core/hle/kernel/svc_types.h"
@@ -55,6 +57,12 @@ public:
 
     virtual void Initialize() {}
 
+    virtual void RequestStallHalt() {}
+
+    virtual bool CompileAhead() {
+        return false;
+    }
+
     virtual HaltReason RunThread(Kernel::KThread* thread) = 0;
 
     virtual HaltReason StepThread(Kernel::KThread* thread) = 0;
@@ -80,6 +88,11 @@ public:
 
     virtual void GetSvcArguments(std::span<uint64_t, 8> args) const = 0;
     virtual void SetSvcArguments(std::span<const uint64_t, 8> args) = 0;
+    virtual u64 GetSvcArgument(size_t index) const {
+        std::array<uint64_t, 8> args{};
+        GetSvcArguments(args);
+        return args[index];
+    }
     virtual u32 GetSvcNumber() const = 0;
 
     void SetWatchpointArray(const WatchpointArray* watchpoints) {

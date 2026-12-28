@@ -9,16 +9,29 @@
 
 add_executable(tests
     main.cpp
+    audio_core/effect_restore.cpp
     audio_core/opus_mailbox.cpp
     audio_core/output_underrun.cpp
+    audio_core/renderer_hold.cpp
+    audio_core/sink_restore.cpp
     common/test_shader_cache_isolation.cpp
+    formal/explorer.h
+    formal/frame_handoff.cpp
+    visual/frame_check.cpp
+    visual/frame_check.h
+    visual/frame_check_tests.cpp
     core/nx2_frame_interval.cpp
     core/nx2_video_ready.cpp
+    core/kernel_finish_termination.cpp
+    core/kernel_light_lock.cpp
+    core/kernel_object_list.cpp
+    core/vfs_real_read.cpp
     core/vfs_vector.cpp
     video_core/upload_batch.cpp
     video_core/free_frame_queue.cpp
     video_core/end_renderpass_barriers.cpp
     video_core/download_coalesce.cpp
+    video_core/astc_decode_pool.cpp
     video_core/texture_swizzle.cpp
     video_core/disabled_color_aliases.cpp
     core/nx2_oot_time.cpp
@@ -29,6 +42,8 @@ add_executable(tests
     video_core/macro_dma_forward.cpp
     video_core/gpu_timestamp.cpp
     video_core/maxwell_fast_method.cpp
+    video_core/semaphore_waiters.cpp
+    video_core/engine_upload.cpp
     video_core/split_write_tracker.cpp
     video_core/list_writer_trace.cpp
     video_core/list_copy_demand.cpp
@@ -36,14 +51,18 @@ add_executable(tests
     video_core/nx2_written_pages.cpp
     video_core/frame_dump_schedule.cpp
     video_core/resource_trace.cpp
+    video_core/raiders_ink_bake.cpp
     core/nx2_debug_server.cpp
     core/system_test_context.h
     video_core/ampere_logged_numeric.cpp
     video_core/pipeline_optimization.cpp
+    video_core/geometry_outputs.cpp
     video_core/spirv_screen_linear.cpp
+    video_core/depth_clamp_clip.cpp
     video_core/spirv_nan_safe_min_max.cpp
     video_core/spirv_atomic_retry.cpp
     video_core/spirv_storage_alignment.cpp
+    video_core/spirv_ssbo_aliasing.cpp
     video_core/spirv_fragment_shuffle.cpp
     video_core/mesh_fallback.cpp
     video_core/spirv_software_matrix.cpp
@@ -57,12 +76,17 @@ add_executable(tests
     common/cpu_layout.cpp
     common/event.cpp
     common/fibers.cpp
+    common/frame_stats.cpp
+    common/loading_signal.cpp
     common/game_presets.cpp
     common/settings_restart.cpp
+    common/background_writer.cpp
     common/host_memory.cpp
     common/page_table.cpp
     common/progress_counter.cpp
     common/param_package.cpp
+    common/profile_migration.cpp
+    frontend_common/profile_import.cpp
     common/log_ring.cpp
     common/range_map.cpp
     common/range_set_subtract.cpp
@@ -70,14 +94,18 @@ add_executable(tests
     common/scratch_buffer.cpp
     common/slot_vector.cpp
     common/undefined_fix.cpp
+    common/thread_worker.cpp
     common/unique_function.cpp
     common/zstd_compression.cpp
+    input_common/switch2_native.cpp
     core/core_timing.cpp
+    core/host_wait_margin.cpp
     core/font_merge.cpp
     core/ldn.cpp
     core/internal_network/socket_proxy.cpp
     core/nup_writer.cpp
     core/ncz_decompressor.cpp
+    core/savedata_path.cpp
     core/savestate_result.cpp
     core/savestate_svci_command.cpp
     core/firmware_manager.cpp
@@ -98,6 +126,7 @@ add_executable(tests
     video_core/padded_square.cpp
     video_core/blit_dither.cpp
     video_core/texture_handles.cpp
+    video_core/separate_texture_arrays.cpp
     video_core/fast_draw.cpp
     video_core/memory_tracker.cpp
     video_core/nx2_perf.cpp
@@ -107,8 +136,10 @@ add_executable(tests
     video_core/nx2_perf_query_callback.cpp
     video_core/nx2_perf_switches.cpp
     video_core/memory_manager_runs.cpp
+    video_core/cold_hint_ranges.cpp
     video_core/nx2_sparse_residency.cpp
     video_core/spirv_storage_alignment.cpp
+    video_core/spirv_ssbo_aliasing.cpp
     video_core/pipeline_cache_dir.cpp
     video_core/pipeline_optimization.cpp
     video_core/spirv_atomic_retry.cpp
@@ -124,6 +155,7 @@ add_executable(tests
     video_core/vertex_repack.cpp
     video_core/virtual_range_cache.cpp
     video_core/query_copy.cpp
+    video_core/texture_readback.cpp
     video_core/ampere_lowering.cpp
     video_core/ampere_direct.cpp
     video_core/spirv_software_matrix.cpp
@@ -158,6 +190,7 @@ add_executable(tests
     video_core/shader_attributes.cpp
     video_core/nx2_present.cpp
     video_core/indirect_reset.cpp
+    video_core/object_pool.cpp
     video_core/ocarina_upscale.cpp
     input_common/calibration_configuration_job.cpp
     input_common/input_engine.cpp
@@ -169,11 +202,14 @@ add_executable(tests
     nvn/backing_log.cpp
     nvn/barrier_track.cpp
     nvn/bridge.cpp
+    nvn/compile_claims.cpp
     nvn/compute.cpp
     nvn/compute_census.cpp
     nvn/compute_legacy.cpp
     nvn/command_stream.cpp
     nvn/compute_vulkan.cpp
+    nvn/camera_motion.cpp
+    nvn/condition_lookahead.cpp
     nvn/condition_prefetch.cpp
     nvn/costsplit.cpp
     nvn/draw.cpp
@@ -181,8 +217,10 @@ add_executable(tests
     nvn/frame_gen.cpp
     nvn/game_dlss.cpp
     nvn/gpu_conversions.cpp
+    nvn/gpu_contents.cpp
     nvn/gpu_profile.cpp
     nvn/gpu_writes.cpp
+    nvn/handle_storage_memo.cpp
     nvn/hle_cmdbuf.cpp
     nvn/hle_cmdbuf_bind.cpp
     nvn/hle_core.cpp
@@ -198,15 +236,23 @@ add_executable(tests
     nvn/lifecycle.cpp
     nvn/line_guard.cpp
     nvn/memory.cpp
+    nvn/memory_policy.cpp
     nvn/nvn_shader_containers.cpp
     nvn/pass_state.cpp
+    nvn/pending_write_index.cpp
+    nvn/image_set_memo.cpp
+    nvn/input_use.cpp
     nvn/pipeline_cache.cpp
     nvn/pool_mirror.cpp
+    nvn/present_chain.cpp
     nvn/present_pacing.cpp
     nvn/queue_sync.cpp
+    nvn/binding_repeats.cpp
     nvn/raw_global.cpp
     nvn/recorder.cpp
+    nvn/standin_upgrade.cpp
     nvn/rescale.cpp
+    nvn/depth_resample.cpp
     nvn/screenshot.cpp
     nvn/sampler_aniso.cpp
     nvn/sdk_device_info.cpp
@@ -229,6 +275,7 @@ add_executable(tests
     nvn/write_back.cpp
     temp_path.cpp
     temp_path.h
+    yuzu/perf_metrics.cpp
 )
 
 create_target_directory_groups(tests)
@@ -259,7 +306,7 @@ if (ENABLE_SCARLETNX)
 endif()
 
 if (ARCHITECTURE_x86_64)
-    target_sources(tests PRIVATE core/dynarmic.cpp)
+    target_sources(tests PRIVATE core/dynarmic.cpp core/stall_gate.cpp)
     target_link_libraries(tests PRIVATE dynarmic::dynarmic)
 endif()
 
@@ -267,7 +314,11 @@ if (ENABLE_MCP_SERVER)
     target_sources(tests PRIVATE mcp/protocol.cpp)
     target_link_libraries(tests PRIVATE mcp)
 endif()
-target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} Catch2::Catch2 Threads::Threads)
+target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} stb::headers Catch2::Catch2 Threads::Threads)
+
+add_executable(frame-check visual/frame_check_main.cpp visual/frame_check.cpp visual/frame_check.h)
+target_include_directories(frame-check PRIVATE ..)
+target_link_libraries(frame-check PRIVATE stb::headers)
 
 target_compile_definitions(tests PRIVATE
     EGLANTINE_NX_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/core/nx_fixtures")
@@ -296,7 +347,20 @@ if(LINUX)
     target_link_libraries(tests PRIVATE SDL3::SDL3)
     foreach(function WasInit GetAudioPlaybackDevices GetAudioDeviceName OpenAudioDeviceStream
                      AddEventWatch RemoveEventWatch DestroyAudioStream
-                     ResumeAudioStreamDevice PauseAudioStreamDevice GetAudioStreamFormat)
+                     ResumeAudioStreamDevice PauseAudioStreamDevice GetAudioStreamFormat
+                     GetAudioStreamDevice GetAudioDeviceFormat)
         target_link_options(tests PRIVATE "-Wl,--wrap=SDL_${function}")
     endforeach()
+endif()
+
+if (ENABLE_SW2_NATIVE_CONTROLLERS)
+    add_executable(sw2_native_tests
+        input_common/switch2_native.cpp
+        ../input_common/drivers/switch2_dsp.cpp
+    )
+    target_include_directories(sw2_native_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(sw2_native_tests PRIVATE sw2_input_bridge Catch2::Catch2WithMain Threads::Threads)
+    target_compile_definitions(sw2_native_tests PRIVATE ENABLE_SW2_NATIVE_CONTROLLERS)
+    add_dependencies(tests sw2_native_tests)
+    add_test(NAME sw2_native_tests COMMAND sw2_native_tests)
 endif()

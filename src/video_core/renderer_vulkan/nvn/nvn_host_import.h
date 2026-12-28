@@ -25,7 +25,8 @@ constexpr VkBufferUsageFlags POOL_BUFFER_USAGE =
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
     VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+    VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
 
 constexpr VkBufferUsageFlags POOL_BUFFER_USAGE_ADDRESSABLE =
     POOL_BUFFER_USAGE | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
@@ -71,6 +72,13 @@ public:
                                           VkResult& out_result) const;
 
     static void MakeResident(const u8* ptr, VkDeviceSize size);
+
+    struct PhysicalMemory {
+        u64 total{};
+        u64 available{};
+    };
+
+    [[nodiscard]] static PhysicalMemory QueryPhysicalMemory() noexcept;
 
     struct ImportTiming {
         u64 resident_ns{};

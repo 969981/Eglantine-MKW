@@ -30,6 +30,14 @@
 
 namespace Core::Det {
 
+std::chrono::steady_clock::time_point PacingNow(Core::System& system) {
+    if (!ModeActive()) {
+        return std::chrono::steady_clock::now();
+    }
+    return std::chrono::steady_clock::time_point{std::chrono::duration_cast<
+        std::chrono::steady_clock::duration>(system.CoreTiming().GetGlobalTimeNs())};
+}
+
 std::optional<s64> WallSeconds(Core::System& system) {
     if (!ModeActive() && !ModeEligible()) {
         return std::nullopt;
@@ -38,6 +46,16 @@ std::optional<s64> WallSeconds(Core::System& system) {
     const s64 offset =
         Settings::values.custom_rtc_enabled ? Settings::values.custom_rtc_offset.GetValue() : 0;
     return Epoch + offset + system.CoreTiming().GetGlobalTimeNs().count() / 1'000'000'000;
+}
+
+std::optional<u32> RngSeed() {
+    if (Settings::values.rng_seed_enabled.GetValue()) {
+        return Settings::values.rng_seed.GetValue();
+    }
+    if (ModeActive() || ModeEligible()) {
+        return 0;
+    }
+    return std::nullopt;
 }
 
 namespace {
@@ -163,6 +181,8 @@ thread_local std::string t_host_wait_note;
 thread_local const char* t_thread_tag = nullptr;
 std::atomic<u64> g_cpu_heartbeat{};
 std::atomic<u64> g_host_wakes{};
+std::atomic<u64> g_host_interrupts{};
+std::atomic<u64> g_hold_interrupts{};
 std::atomic<Core::System*> g_system{};
 
 using Syncpoints = Tegra::Host1x::SyncpointManager;
@@ -346,6 +366,10 @@ void NoteBoundaryStall() {
     CountStall();
 }
 
+std::chrono::milliseconds StallTimeout() {
+    return GetTracker().stall_timeout;
+}
+
 void RunDeferred() {
     RunBoundaryDeferred(std::nullopt);
     std::vector<std::function<void()>> tasks;
@@ -381,6 +405,8 @@ bool HostRequestQueued(const void* request, u64 client_thread_id) {
         if (due <= now && !g_replies_held.load(std::memory_order_relaxed)) {
             tracker.held_seq = tracker.next_seq;
             tracker.hold_start = queued;
+            g_hold_interrupts.store(g_host_interrupts.load(std::memory_order_acquire),
+                                    std::memory_order_relaxed);
             g_replies_held.store(true, std::memory_order_relaxed);
         }
         seq = tracker.next_seq;
@@ -610,6 +636,10 @@ void ApplyDueReplies(Core::System& system) {
         apply = nullptr;
         lk.lock();
     }
+    if (held && !g_replies_held.load(std::memory_order_relaxed)) {
+        g_hold_interrupts.store(g_host_interrupts.load(std::memory_order_acquire),
+                                std::memory_order_relaxed);
+    }
     g_replies_held.store(held, std::memory_order_relaxed);
     if (hold_seq != 0) {
         lk.unlock();
@@ -621,6 +651,11 @@ void ApplyDueReplies(Core::System& system) {
 
 bool RepliesHeld() {
     return g_replies_held.load(std::memory_order_relaxed);
+}
+
+bool HostInterruptedHold() {
+    return g_host_interrupts.load(std::memory_order_acquire) !=
+           g_hold_interrupts.load(std::memory_order_relaxed);
 }
 
 void ServiceHeldReplies(Core::System& system) {
@@ -774,6 +809,7 @@ void NoteHostSchedule(const std::string& name, s64 at_ns) {
 }
 
 void OnHostInterrupt(std::size_t core) {
+    g_host_interrupts.fetch_add(1, std::memory_order_release);
     g_host_wakes.fetch_add(1, std::memory_order_release);
     if (Core::System* const system = g_system.load(std::memory_order_acquire)) {
         OnHostWake(*system, core, t_thread_tag != nullptr ? t_thread_tag : "host");

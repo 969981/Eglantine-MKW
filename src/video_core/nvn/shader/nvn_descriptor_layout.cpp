@@ -80,7 +80,8 @@ HandleResult ResolveHandles(bool has_secondary, u32 index, u32 offset, u32 shift
             result.sampler = primary_sampler ? primary_ref : secondary_ref;
         } else if (primary.source == HandleSource::UniformBuffer &&
                    secondary.source == HandleSource::UniformBuffer) {
-            return fail("two uniform-buffer handle words: type key ambiguous");
+            result.texture = primary_ref;
+            result.sampler = secondary_ref;
         } else {
             return fail(fmt::format("unsupported handle word pair {} + {}",
                                     HandleSourceName(primary.source),
@@ -107,7 +108,8 @@ HandleResult ResolveHandles(bool has_secondary, u32 index, u32 offset, u32 shift
                                     HandleStride));
         }
         if (result.texture.source == HandleSource::UniformBuffer &&
-            result.sampler.source == HandleSource::SeparateSampler) {
+            (result.sampler.source == HandleSource::SeparateSampler ||
+             result.sampler.source == HandleSource::UniformBuffer)) {
             result.sampler.per_element = false;
         }
         for (const HandleRef* ref : {&result.texture, &result.sampler}) {
@@ -150,6 +152,17 @@ void ApplyHandles(DescriptorBinding& binding, HandleResult&& handles) {
     if (!handles.issue.empty()) {
         binding.supported = false;
         binding.issue = std::move(handles.issue);
+    }
+}
+
+void RejectIntegerUniformPair(DescriptorBinding& binding) {
+    if (binding.supported && binding.is_integer &&
+        binding.texture.source == HandleSource::UniformBuffer &&
+        binding.sampler.source == HandleSource::UniformBuffer) {
+        binding.supported = false;
+        binding.issue = "two uniform-buffer handle words with an integer sampled type";
+        binding.texture = {};
+        binding.sampler = {};
     }
 }
 
@@ -290,6 +303,7 @@ DescriptorLayout BuildDescriptorLayout(std::span<const StageInfo> stages,
             entry.is_written = desc.is_written;
             entry.is_read = desc.is_read;
             entry.is_integer = desc.is_integer;
+            entry.is_atomic_target = desc.is_atomic;
             if (desc.handle_program != ~0U) {
                 ApplyHandleProgram(entry, info, desc.handle_program);
             } else {
@@ -327,6 +341,7 @@ DescriptorLayout BuildDescriptorLayout(std::span<const StageInfo> stages,
                                                    desc.secondary_shift_left, desc.count,
                                                    desc.size_shift, HandleWant::Texture, compute));
             }
+            RejectIntegerUniformPair(entry);
             Finish(layout, std::move(entry));
             ++binding;
         }

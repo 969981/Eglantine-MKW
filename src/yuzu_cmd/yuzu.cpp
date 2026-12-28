@@ -45,12 +45,14 @@
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/nx2_sampler.h"
+#include "common/param_package.h"
 #include "common/scm_rev.h"
 #include "common/settings.h"
 #include "common/string_util.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/cpu_manager.h"
+#include "core/det_mode.h"
 #include "core/crypto/key_manager.h"
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/nup_writer.h"
@@ -62,6 +64,8 @@
 #include "core/savestate/kernel_state.h"
 #include "core/savestate/savestate.h"
 #include "frontend_common/config.h"
+#include "hid_core/frontend/emulated_controller.h"
+#include "hid_core/hid_core.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/main.h"
 #include "network/network.h"
@@ -268,6 +272,7 @@ struct SdlState {
 
 constexpr int kRestartExitCode = 75;
 static std::atomic_bool restart_requested{false};
+static std::atomic_bool guest_exit_requested{false};
 static std::atomic_bool savestate_apply_failed{false};
 
 struct RestartHandoff {
@@ -596,12 +601,14 @@ static bool BuildWarm(Core::System& system, int argc, char** argv) {
     return result.ok;
 }
 
+static void InstallSyncKeyScriptIfEnabled(Core::System& system);
+
 extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
 #ifdef _WIN32
     SetUnhandledExceptionFilter(WriteCrashDump);
 #endif
     Nx2Sampler::StartFromEnvironment();
-    SDL_SetHint(SDL_HINT_MAIN_CALLBACK_RATE, "240");
+    SDL_SetHint(SDL_HINT_MAIN_CALLBACK_RATE, "1000");
     SdlState* state = new SdlState();
     *appstate = state;
 
@@ -807,7 +814,7 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
             [](VideoCore::LoadCallbackStage, size_t value, size_t total) {});
     }
 
-    state->system.RegisterExitCallback([] {});
+    state->system.RegisterExitCallback([] { guest_exit_requested = true; });
 
     state->system.RegisterExecuteProgramCallback([system = &state->system](std::size_t program_index) {
         RestartHandoff handoff{
@@ -852,6 +859,7 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         state->system.Run();
     });
 
+    InstallSyncKeyScriptIfEnabled(state->system);
     void(state->system.Run());
     if (state->system.DebuggerEnabled())
         state->system.InitializeDebugger();
@@ -859,6 +867,8 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
 #ifdef YUZU_ENABLE_MCP
     if (lp.mcp_enable) {
         Mcp::ServerConfig mcp_config;
+        mcp_config.bind_address =
+            lp.mcp_address.value_or(Settings::values.mcp_address.GetValue());
         mcp_config.port = lp.mcp_port.value_or(Settings::values.mcp_port.GetValue());
         mcp_config.allow_writes = lp.mcp_allow_writes || Settings::values.mcp_allow_writes.GetValue();
         mcp_config.bearer_token = Settings::values.mcp_token.GetValue();
@@ -933,12 +943,147 @@ static void RunLiveKeys(InputCommon::InputSubsystem& input_subsystem, Core::Syst
     std::filesystem::remove(taken, error);
 }
 
-static void RunKeyScript(InputCommon::InputSubsystem& input_subsystem, Core::System& system) {
-    struct KeyEvent {
-        double seconds;
-        u64 frame;
-        int code;
+struct KeyEvent {
+    double seconds;
+    u64 frame;
+    int code;
+    bool framed;
+};
+
+struct SyncKeyMap {
+    std::vector<std::pair<int, Core::HID::NpadButton>> buttons;
+    std::array<std::array<int, 4>, 2> sticks{};
+    std::array<int, 2> modifiers{};
+    std::array<float, 2> modifier_scales{1.0f, 1.0f};
+};
+
+static int KeyboardCode(const Common::ParamPackage& param) {
+    if (param.Get("engine", std::string{}) != "keyboard") {
+        return 0;
+    }
+    const int code = param.Get("code", 0);
+    if (param.Get("toggle", 0) != 0 || param.Get("turbo", 0) != 0 ||
+        param.Get("inverted", 0) != 0) {
+        LOG_WARNING(Frontend,
+                    "Key script: key {} is bound with toggle, turbo or inverted; synced key "
+                    "scripts treat it as a plain hold",
+                    code);
+    }
+    return code;
+}
+
+static SyncKeyMap LoadSyncKeyMap() {
+    using Core::HID::NpadButton;
+    static constexpr std::array<NpadButton, 16> native_to_npad{
+        NpadButton::A,      NpadButton::B,      NpadButton::X,    NpadButton::Y,
+        NpadButton::StickL, NpadButton::StickR, NpadButton::L,    NpadButton::R,
+        NpadButton::ZL,     NpadButton::ZR,     NpadButton::Plus, NpadButton::Minus,
+        NpadButton::Left,   NpadButton::Up,     NpadButton::Right, NpadButton::Down,
     };
+    const auto& player = Settings::values.players.GetValue()[0];
+    SyncKeyMap map;
+    for (size_t i = 0; i < native_to_npad.size(); ++i) {
+        if (const int code = KeyboardCode(Common::ParamPackage{player.buttons[i]}); code != 0) {
+            map.buttons.emplace_back(code, native_to_npad[i]);
+        }
+    }
+    for (size_t s = 0; s < map.sticks.size(); ++s) {
+        const Common::ParamPackage analog{player.analogs[s]};
+        if (analog.Get("engine", std::string{}) != "analog_from_button") {
+            continue;
+        }
+        const std::array<const char*, 4> directions{"up", "down", "left", "right"};
+        for (size_t d = 0; d < directions.size(); ++d) {
+            map.sticks[s][d] =
+                KeyboardCode(Common::ParamPackage{analog.Get(directions[d], std::string{})});
+        }
+        map.modifiers[s] = KeyboardCode(Common::ParamPackage{analog.Get("modifier", std::string{})});
+        map.modifier_scales[s] = analog.Get("modifier_scale", 0.5f);
+    }
+    return map;
+}
+
+static Core::HID::InjectedInput KeyStateInput(const std::vector<int>& held,
+                                              const SyncKeyMap& map) {
+    const auto is_held = [&](int code) {
+        return code != 0 && std::ranges::find(held, code) != held.end();
+    };
+    Core::HID::InjectedInput input{};
+    for (const auto& [code, button] : map.buttons) {
+        if (is_held(code)) {
+            input.buttons |= button;
+        }
+    }
+    const auto stick = [&](size_t index) -> std::optional<Core::HID::AnalogStickState> {
+        const auto& keys = map.sticks[index];
+        const float amplitude =
+            is_held(map.modifiers[index]) ? map.modifier_scales[index] : 1.0f;
+        bool u = is_held(keys[0]);
+        bool d = is_held(keys[1]);
+        bool l = is_held(keys[2]);
+        bool r = is_held(keys[3]);
+        if (r && l) {
+            r = l = false;
+        }
+        if (u && d) {
+            u = d = false;
+        }
+        const float x = static_cast<float>(r) - static_cast<float>(l);
+        const float y = static_cast<float>(u) - static_cast<float>(d);
+        if (x == 0.0f && y == 0.0f) {
+            return std::nullopt;
+        }
+        const float angle = std::atan2(y, x);
+        return Core::HID::AnalogStickState{
+            .x = static_cast<s32>(
+                std::lround(std::cos(angle) * amplitude * Core::HID::HID_JOYSTICK_MAX)),
+            .y = static_cast<s32>(
+                std::lround(std::sin(angle) * amplitude * Core::HID::HID_JOYSTICK_MAX)),
+        };
+    };
+    input.left = stick(0);
+    input.right = stick(1);
+    return input;
+}
+
+static void InstallSyncKeyScript(const std::vector<KeyEvent>& script, Core::System& system) {
+    auto timeline = std::make_shared<std::vector<std::pair<u64, Core::HID::InjectedInput>>>();
+    const SyncKeyMap map = LoadSyncKeyMap();
+    std::vector<KeyEvent> events;
+    std::ranges::copy_if(script, std::back_inserter(events),
+                         [](const KeyEvent& e) { return e.framed; });
+    std::ranges::stable_sort(events, {}, &KeyEvent::frame);
+    std::vector<int> held;
+    for (size_t i = 0; i < events.size();) {
+        const u64 frame = events[i].frame;
+        for (; i < events.size() && events[i].frame == frame; ++i) {
+            const int code = events[i].code;
+            std::erase(held, code < 0 ? -code : code);
+            if (code > 0) {
+                held.push_back(code);
+            }
+        }
+        timeline->emplace_back(frame, KeyStateInput(held, map));
+    }
+    const auto injector = [timeline]() -> std::optional<Core::HID::InjectedInput> {
+        const u64 now = Core::g_nx2_present_count.load(std::memory_order_relaxed);
+        const auto after = std::ranges::upper_bound(
+            *timeline, now, {}, &std::pair<u64, Core::HID::InjectedInput>::first);
+        if (after == timeline->begin()) {
+            return std::nullopt;
+        }
+        return std::prev(after)->second;
+    };
+    auto& hid = system.HIDCore();
+    hid.GetEmulatedController(Core::HID::NpadIdType::Player1)->SetInputInjector(injector);
+    hid.GetEmulatedController(Core::HID::NpadIdType::Handheld)->SetInputInjector(injector);
+    LOG_INFO(Frontend,
+             "Key script: {} frame events on {} frames go through the npad injector, read at "
+             "guest time",
+             events.size(), timeline->size());
+}
+
+static const std::vector<KeyEvent>& KeyScript() {
     static const std::vector<KeyEvent> script = [] {
         std::vector<KeyEvent> events;
         const auto parse_event = [](const std::string& when,
@@ -950,8 +1095,10 @@ static void RunKeyScript(InputCommon::InputSubsystem& input_subsystem, Core::Sys
                 return std::nullopt;
             }
 
-            KeyEvent event{.seconds = 0.0, .frame = 0, .code = static_cast<int>(code)};
+            KeyEvent event{
+                .seconds = 0.0, .frame = 0, .code = static_cast<int>(code), .framed = false};
             if (when.starts_with('f')) {
+                event.framed = true;
                 const auto digits = when.find_first_not_of(" \t\r\n\v\f", 1);
                 if (digits == std::string::npos || when[digits] == '-' ||
                     Common::ParseNumberPrefix(when.c_str() + digits, event.frame, std::strtoull,
@@ -989,11 +1136,38 @@ static void RunKeyScript(InputCommon::InputSubsystem& input_subsystem, Core::Sys
         }
         return events;
     }();
+    return script;
+}
+
+static bool KeySyncEnabled() {
+    static const bool sync = [] {
+        const char* value = std::getenv("EDEN_NX2_KEY_SYNC");
+        return Core::Det::g_mode_requested ||
+               (value != nullptr && *value != '\0' && std::string_view{value} != "0");
+    }();
+    return sync;
+}
+
+static void InstallSyncKeyScriptIfEnabled(Core::System& system) {
+    static bool installed = false;
+    if (KeySyncEnabled() && !installed) {
+        installed = true;
+        InstallSyncKeyScript(KeyScript(), system);
+    }
+}
+
+static void RunKeyScript(InputCommon::InputSubsystem& input_subsystem, Core::System& system) {
+    const std::vector<KeyEvent>& script = KeyScript();
+    const bool sync = KeySyncEnabled();
     static size_t next = 0;
     const double elapsed = Nx2KeyClockSeconds();
     const u64 frame = Core::g_nx2_present_count.load();
-    while (next < script.size() && (script[next].frame != 0 ? script[next].frame <= frame
-                                                            : script[next].seconds <= elapsed)) {
+    while (next < script.size() && (script[next].framed ? script[next].frame <= frame
+                                                        : script[next].seconds <= elapsed)) {
+        if (sync && script[next].framed) {
+            ++next;
+            continue;
+        }
         const int code = script[next].code;
         LOG_INFO(Frontend, "Key script: {} key {} at {:.1f} s (frame {})",
                  code < 0 ? "release" : "press", code < 0 ? -code : code, elapsed, frame);
@@ -1271,7 +1445,7 @@ extern "C" SDL_AppResult SDL_AppIterate(void *appstate) {
     if (savestate_apply_failed) {
         return SDL_APP_FAILURE;
     }
-    if (restart_requested) {
+    if (restart_requested || guest_exit_requested) {
         return SDL_APP_SUCCESS;
     }
     return state->emu_window && state->emu_window->IsOpen() ? SDL_APP_CONTINUE : SDL_APP_SUCCESS;

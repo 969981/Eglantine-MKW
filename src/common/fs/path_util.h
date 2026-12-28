@@ -22,6 +22,7 @@ enum class EdenPath {
     CacheDir,
     ConfigDir,
     CrashDumpsDir,
+    CrashReportsDir,
     DumpDir,
     KeysDir,
     LoadDir,
@@ -60,6 +61,10 @@ enum EmuPath {
     SuyuDir,
     SuyuConfigDir,
     SuyuCacheDir,
+
+    LichiiDir,
+    LichiiConfigDir,
+    LichiiCacheDir,
 
     RyujinxDir,
 };
@@ -155,6 +160,8 @@ template <typename Path>
 #endif
 
 void SetAppDirectory(const std::string& app_directory);
+
+[[nodiscard]] bool IsPortableMode();
 
 [[nodiscard]] const std::filesystem::path& GetEdenPath(EdenPath eden_path);
 

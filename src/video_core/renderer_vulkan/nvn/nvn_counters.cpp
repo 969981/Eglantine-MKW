@@ -5,15 +5,21 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 #include "common/assert.h"
+#include "common/frame_stats.h"
+#include "common/loading_signal.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "core/det_mode.h"
 #include "video_core/host_shaders/nvn_counter_comp_spv.h"
 #include "video_core/nvn/guest_memory.h"
 #include "video_core/nvn/timestamp_mode.h"
 #include "video_core/renderer_vulkan/nvn/nvn_counters.h"
+#include "video_core/renderer_vulkan/nvn/nvn_debug.h"
 
 namespace Vulkan::Nvn {
 namespace {
@@ -30,6 +36,15 @@ void Barrier(vk::CommandBuffer cmd, VkPipelineStageFlags src_stage, VkPipelineSt
         .dstAccessMask = dst_access,
     };
     cmd.PipelineBarrier(src_stage, dst_stage, 0, barrier);
+}
+
+[[nodiscard]] bool ExcludesIdleGpuTime() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_NVN_TS_IDLE");
+        return value == nullptr || std::string_view{value} != "count";
+    }();
+    return enabled && !Core::Det::ModeActive() &&
+           VideoCommon::Nvn::CurrentTimestampMode() == VideoCommon::Nvn::TimestampMode::Real;
 }
 
 constexpr u32 RING_BASE = CounterEngine::MAX_QUEUES * CounterEngine::ACCUMULATOR_STRIDE;
@@ -87,6 +102,8 @@ CounterEngine::CounterEngine(
         valid_bits = families[device.GetGraphicsFamily()].timestampValidBits;
     }
     timestamp_mask = valid_bits >= 64 ? ~u64{0} : (u64{1} << valid_bits) - 1;
+    wants_gpu_spans.store(timestamp_mask != 0 && !Core::Det::ModeActive(),
+                          std::memory_order_relaxed);
 
     VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -226,14 +243,28 @@ u32 CounterEngine::AllocateSlots(u64 seq, u32 count) {
     const u32 first = static_cast<u32>(next_slot % SLOT_COUNT);
     next_slot += count;
     for (u32 index = first; index < first + count; ++index) {
-        if (slot_seq[index] != 0 && slot_seq[index] != seq && !wait_completed(slot_seq[index])) {
-            LOG_WARNING(Render_Vulkan, "[nvn] counter scratch slot {} is still used by seq {} after "
-                                       "2 s: reusing it",
-                        index, slot_seq[index]);
+        if (slot_seq[index] > slot_completed_seq && slot_seq[index] != seq) {
+            WaitForSlot(index);
         }
         slot_seq[index] = seq;
     }
     return RING_BASE + first * SLOT_SIZE;
+}
+
+void CounterEngine::WaitForSlot(u32 index) {
+    const auto begin = std::chrono::steady_clock::now();
+    if (wait_completed(slot_seq[index])) {
+        slot_completed_seq = slot_seq[index];
+    } else {
+        LOG_WARNING(Render_Vulkan,
+                    "[nvn] counter scratch slot {} is still used by seq {} after 2 s: reusing it",
+                    index, slot_seq[index]);
+    }
+    const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - begin)
+                            .count();
+    stats.slot_waits.fetch_add(1, std::memory_order_relaxed);
+    stats.slot_wait_ns.fetch_add(static_cast<u64>(waited), std::memory_order_relaxed);
 }
 
 u32 CounterEngine::AllocateArea(u64 seq, u32 bytes) {
@@ -268,6 +299,24 @@ void CounterEngine::RecordCondition(vk::CommandBuffer cmd, VkBuffer a_buffer, u6
     RecordConditions(cmd, std::span{&input, 1}, slot_offset);
 }
 
+void CounterEngine::AppendConditionCopies(
+    const ConditionInput& condition, u64 slot, std::vector<std::pair<VkBuffer, VkBufferCopy>>& copies) {
+    static_assert(SLOT_COUNTER_B - SLOT_COUNTER_A + sizeof(u64) == REPORT_PAIR_SPAN);
+    if (condition.a_buffer == condition.b_buffer &&
+        condition.b_offset == condition.a_offset + (SLOT_COUNTER_B - SLOT_COUNTER_A)) {
+        copies.emplace_back(condition.a_buffer, VkBufferCopy{.srcOffset = condition.a_offset,
+                                                             .dstOffset = slot + SLOT_COUNTER_A,
+                                                             .size = REPORT_PAIR_SPAN});
+        return;
+    }
+    copies.emplace_back(condition.a_buffer, VkBufferCopy{.srcOffset = condition.a_offset,
+                                                         .dstOffset = slot + SLOT_COUNTER_A,
+                                                         .size = sizeof(u64)});
+    copies.emplace_back(condition.b_buffer, VkBufferCopy{.srcOffset = condition.b_offset,
+                                                         .dstOffset = slot + SLOT_COUNTER_B,
+                                                         .size = sizeof(u64)});
+}
+
 void CounterEngine::RecordConditions(vk::CommandBuffer cmd,
                                      std::span<const ConditionInput> conditions, u32 first_slot) {
     if (conditions.empty()) {
@@ -278,14 +327,8 @@ void CounterEngine::RecordConditions(vk::CommandBuffer cmd,
             VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     condition_copies.clear();
     for (size_t i = 0; i < conditions.size(); ++i) {
-        const ConditionInput& c = conditions[i];
-        const u64 slot = first_slot + i * SLOT_SIZE;
-        condition_copies.emplace_back(c.a_buffer, VkBufferCopy{.srcOffset = c.a_offset,
-                                                               .dstOffset = slot + SLOT_COUNTER_A,
-                                                               .size = sizeof(u64)});
-        condition_copies.emplace_back(c.b_buffer, VkBufferCopy{.srcOffset = c.b_offset,
-                                                               .dstOffset = slot + SLOT_COUNTER_B,
-                                                               .size = sizeof(u64)});
+        AppendConditionCopies(conditions[i], first_slot + i * SLOT_SIZE,
+                              condition_copies);
     }
     std::ranges::stable_sort(condition_copies, {}, [](const auto& copy) { return copy.first; });
     for (size_t i = 0; i < condition_copies.size();) {
@@ -318,6 +361,7 @@ void CounterEngine::RecordConditions(vk::CommandBuffer cmd,
             VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT, VK_ACCESS_SHADER_WRITE_BIT,
             VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT);
     stats.conditions_gpu.fetch_add(conditions.size(), std::memory_order_relaxed);
+    stats.condition_batches.fetch_add(1, std::memory_order_relaxed);
 }
 
 void CounterEngine::BeginConditional(vk::CommandBuffer cmd, u32 slot_offset) const {
@@ -514,7 +558,7 @@ void CounterEngine::ResolveBatch(vk::CommandBuffer cmd, CounterFlight& flight, C
                     VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         }
         report_regions.clear();
-        region_offsets.clear();
+        region_offsets.Clear();
         VkBuffer region_buffer = VK_NULL_HANDLE;
         const auto flush = [&] {
             if (!report_regions.empty()) {
@@ -531,22 +575,22 @@ void CounterEngine::ResolveBatch(vk::CommandBuffer cmd, CounterFlight& flight, C
         for (size_t r = 0; r < batch.reports.size(); ++r) {
             const CounterBatch::Report& report = batch.reports[r];
             const u64 key = region_key(report.buffer, report.offset);
-            const bool overlaps = region_offsets.contains(key) ||
-                                  region_offsets.contains(key + 4) ||
-                                  (report.offset >= 4 && region_offsets.contains(key - 4));
+            const bool overlaps = region_offsets.Contains(key) ||
+                                  region_offsets.Contains(key + 4) ||
+                                  (report.offset >= 4 && region_offsets.Contains(key - 4));
             if (report.buffer != region_buffer || overlaps) {
                 flush();
                 if (overlaps) {
                     Barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-                    region_offsets.clear();
+                    region_offsets.Clear();
                 }
                 region_buffer = report.buffer;
             }
             report_regions.push_back(VkBufferCopy{.srcOffset = reports_area + r * sizeof(u64),
                                                   .dstOffset = report.offset,
                                                   .size = sizeof(u64)});
-            region_offsets.insert(key);
+            region_offsets.Insert(key);
         }
         flush();
     }
@@ -558,8 +602,7 @@ void CounterEngine::ResolveBatch(vk::CommandBuffer cmd, CounterFlight& flight, C
     stats.occlusion_folds.fetch_add(1, std::memory_order_relaxed);
 }
 
-void CounterEngine::WriteTimestamp(vk::CommandBuffer cmd, CounterFlight& flight,
-                                   bool top_of_pipe, TimestampReport report) {
+QueryRef CounterEngine::Stamp(vk::CommandBuffer cmd, CounterFlight& flight, bool top_of_pipe) {
     u32 index = 0;
     QueryBlock& block = BlockWithRoom(flight, false, index);
     const u32 slot = block.timestamp_used++;
@@ -571,11 +614,51 @@ void CounterEngine::WriteTimestamp(vk::CommandBuffer cmd, CounterFlight& flight,
                                        : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                            *block.timestamp, slot);
     }
-    report.query = {index, slot};
+    return {index, slot};
+}
+
+void CounterEngine::WriteTimestamp(vk::CommandBuffer cmd, CounterFlight& flight,
+                                   bool top_of_pipe, TimestampReport report) {
+    report.query = Stamp(cmd, flight, top_of_pipe);
     flight.timestamps.push_back(std::move(report));
 }
 
-u64 CounterEngine::TicksToNanoseconds(u64 ticks) {
+void CounterEngine::BeginGpuSpan(vk::CommandBuffer cmd, GpuSpanFlight& flight,
+                                 bool top_of_pipe) {
+    const QueryRef begin = Stamp(cmd, flight.queries, top_of_pipe);
+    flight.spans.push_back({.begin = begin, .end = begin});
+}
+
+void CounterEngine::EndGpuSpan(vk::CommandBuffer cmd, GpuSpanFlight& flight) {
+    flight.spans.back().end = Stamp(cmd, flight.queries, false);
+}
+
+std::optional<u64> CounterEngine::ReadTicks(const CounterFlight& flight, QueryRef query) const {
+    u64 ticks = 0;
+    const VkResult result = device.GetLogical().GetQueryResults(
+        *flight.blocks[query.block].timestamp, query.slot, 1, sizeof(ticks), &ticks, sizeof(ticks),
+        VK_QUERY_RESULT_64_BIT);
+    return result == VK_SUCCESS ? std::optional{ticks} : std::nullopt;
+}
+
+std::optional<u64> CounterEngine::ReadReportTicks(const CounterFlight& flight, QueryRef query) {
+    if (block_ticks_index != query.block) {
+        block_ticks_index.reset();
+        const QueryBlock& block = flight.blocks[query.block];
+        stats.timestamp_reads.fetch_add(1, std::memory_order_relaxed);
+        const VkResult result = device.GetLogical().GetQueryResults(
+            *block.timestamp, 0, block.timestamp_used, block.timestamp_used * sizeof(u64),
+            block_ticks.data(), sizeof(u64), VK_QUERY_RESULT_64_BIT);
+        if (result != VK_SUCCESS) {
+            stats.timestamp_reads.fetch_add(1, std::memory_order_relaxed);
+            return ReadTicks(flight, query);
+        }
+        block_ticks_index = query.block;
+    }
+    return block_ticks[query.slot];
+}
+
+s64 CounterEngine::GpuNanoseconds(u64 ticks) {
     u64 raw = ticks & timestamp_mask;
     if (timestamp_mask != ~u64{0}) {
         if (raw < last_ticks && last_ticks - raw > (timestamp_mask >> 1)) {
@@ -584,29 +667,82 @@ u64 CounterEngine::TicksToNanoseconds(u64 ticks) {
         last_ticks = raw;
         raw += tick_epoch * (timestamp_mask + 1);
     }
-    const s64 gpu_ns = static_cast<s64>(static_cast<double>(raw) * timestamp_period);
-    return static_cast<u64>(
-        clock_map.Map(gpu_ns, static_cast<s64>(VideoCommon::Nvn::GuestClockNanoseconds())));
+    return static_cast<s64>(static_cast<double>(raw) * timestamp_period);
 }
 
-void CounterEngine::Complete(CounterFlight& flight, VideoCommon::Nvn::GuestMemory* memory,
+void CounterEngine::ReleaseBlocks(CounterFlight& flight) {
+    if (!flight.blocks.empty()) {
+        std::scoped_lock lock{block_mutex};
+        for (QueryBlock& block : flight.blocks) {
+            block.occlusion_used = 0;
+            block.timestamp_used = 0;
+            free_blocks.push_back(std::move(block));
+        }
+    }
+    flight.blocks.clear();
+}
+
+void CounterEngine::Complete(CounterFlight* reports, GpuSpanFlight* spans,
+                             VideoCommon::Nvn::GuestMemory* memory,
                              VideoCommon::Nvn::FrameReportClock& report_clock) {
+    if (spans) {
+        for (const GpuSpan& span : spans->spans) {
+            const auto begin_ticks = ReadTicks(spans->queries, span.begin);
+            const auto end_ticks = ReadTicks(spans->queries, span.end);
+            if (begin_ticks && end_ticks) {
+                const s64 begin_ns = GpuNanoseconds(*begin_ticks);
+                const s64 end_ns = GpuNanoseconds(*end_ticks);
+                if (ExcludesIdleGpuTime()) {
+                    report_clock.NoteGpuSpan(static_cast<u64>(begin_ns),
+                                             static_cast<u64>(end_ns));
+                }
+                const u64 busy_ns =
+                    gpu_busy.Add(static_cast<u64>(begin_ns), static_cast<u64>(end_ns));
+                Common::FrameStats::Count(Common::FrameStats::Counter::GpuBusy, busy_ns);
+                Common::Loading::NoteGpuBusy(busy_ns);
+            }
+        }
+        spans->spans.clear();
+        ReleaseBlocks(spans->queries);
+    }
+    if (reports) {
+        CompleteReports(*reports, memory, report_clock);
+    }
+}
+
+void CounterEngine::CompleteReports(CounterFlight& flight, VideoCommon::Nvn::GuestMemory* memory,
+                                    VideoCommon::Nvn::FrameReportClock& report_clock) {
     const bool legacy =
         VideoCommon::Nvn::CurrentTimestampMode() == VideoCommon::Nvn::TimestampMode::Legacy;
     const bool switch2 = Settings::CurrentProgramIsSwitch2();
     const auto clock = Settings::values.gpu_clock.GetValue();
+    const bool deterministic = Core::Det::ModeActive();
+    block_ticks_index.reset();
     for (TimestampReport& report : flight.timestamps) {
         u64 field = 0;
-        if (legacy) {
+        if (deterministic) {
+            const u64 guest_ns = VideoCommon::Nvn::NextDeterministicReportNanoseconds();
+            if (legacy) {
+                field = switch2 ? guest_ns
+                                : VideoCommon::Nvn::NanosecondsToGpuTicks(guest_ns) /
+                                      VideoCommon::Nvn::CurrentGpuClockDivisor();
+            } else {
+                field = switch2 ? report_clock.Map(guest_ns, clock)
+                                : VideoCommon::Nvn::GuestNanosecondsToReportField(guest_ns);
+            }
+        } else if (legacy) {
             field = VideoCommon::Nvn::LegacyReportField();
         } else {
-            u64 ticks = 0;
-            const VkResult result = device.GetLogical().GetQueryResults(
-                *flight.blocks[report.query.block].timestamp, report.query.slot, 1, sizeof(ticks),
-                &ticks, sizeof(ticks), VK_QUERY_RESULT_64_BIT);
-            const u64 guest_ns = result == VK_SUCCESS ? TicksToNanoseconds(ticks)
-                                                      : VideoCommon::Nvn::GuestClockNanoseconds();
-            field = switch2 ? report_clock.Map(guest_ns, clock)
+            const auto ticks = ReadReportTicks(flight, report.query);
+            const u64 now_ns = VideoCommon::Nvn::GuestClockNanoseconds();
+            u64 guest_ns = now_ns;
+            std::optional<u64> gpu_time;
+            if (ticks) {
+                const s64 gpu_ns = GpuNanoseconds(*ticks);
+                gpu_time = static_cast<u64>(gpu_ns);
+                guest_ns = static_cast<u64>(clock_map.Map(gpu_ns, static_cast<s64>(now_ns)));
+            }
+            field = switch2 ? report_clock.Map(guest_ns, clock, gpu_time)
                             : VideoCommon::Nvn::GuestNanosecondsToReportField(guest_ns);
         }
         if (report.host) {
@@ -626,15 +762,7 @@ void CounterEngine::Complete(CounterFlight& flight, VideoCommon::Nvn::GuestMemor
         VideoCommon::Nvn::TraceSamplesReport(report.address, count);
     }
     flight.traced_samples.clear();
-    if (!flight.blocks.empty()) {
-        std::scoped_lock lock{block_mutex};
-        for (QueryBlock& block : flight.blocks) {
-            block.occlusion_used = 0;
-            block.timestamp_used = 0;
-            free_blocks.push_back(std::move(block));
-        }
-    }
-    flight.blocks.clear();
+    ReleaseBlocks(flight);
 }
 
 }

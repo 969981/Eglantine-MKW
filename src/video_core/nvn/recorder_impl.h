@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <type_traits>
@@ -23,7 +24,9 @@
 
 #include "common/boot_counter.h"
 #include "common/container/unordered_map.h"
+#include "common/helper_team.h"
 #include "common/logging.h"
+#include "common/slim_mutex.h"
 #include "core/savestate/enabled.h"
 #include "video_core/nvn/guest_layouts.h"
 #include "video_core/nvn/recorder.h"
@@ -107,6 +110,7 @@ public:
     }
 
     T* Allocate() {
+        auto object = std::make_unique<T>();
         std::lock_guard lock{mutex};
         u32 index;
         if (!free_slots.empty()) {
@@ -126,10 +130,9 @@ public:
             chunks[chunk_index].store(chunk, std::memory_order_release);
         }
         Slot& slot = chunk->slots[index % CHUNK_SLOTS];
-        T* object = new T;
         object->serial = MakeSerial(kind, slot.generation.load(), index);
-        slot.object.store(object, std::memory_order_release);
-        return object;
+        slot.object.store(object.get(), std::memory_order_release);
+        return object.release();
     }
 
     [[nodiscard]] T* Get(u64 serial) const {
@@ -164,6 +167,7 @@ public:
     }
 
     void Free(u64 serial) {
+        std::vector<std::unique_ptr<T>> expired;
         std::lock_guard lifetime{live_locks[serial % live_locks.size()]};
         std::lock_guard lock{mutex};
         const u32 index = static_cast<u32>(serial);
@@ -197,8 +201,9 @@ public:
         graveyard.push_back(object);
         if (graveyard.size() > GRAVEYARD_LIMIT) {
             const size_t half = graveyard.size() / 2;
+            expired.reserve(half);
             for (size_t i = 0; i < half; ++i) {
-                delete graveyard[i];
+                expired.emplace_back(graveyard[i]);
             }
             graveyard.erase(graveyard.begin(), graveyard.begin() + half);
         }
@@ -355,8 +360,8 @@ private:
     };
 
     ObjectKind kind;
-    std::array<std::mutex, 32> live_locks;
-    std::mutex mutex;
+    std::array<Common::SlimSharedMutex, 32> live_locks;
+    Common::SlimSharedMutex mutex;
     std::vector<u32> free_slots;
     std::vector<T*> graveyard;
     std::unordered_map<u32, u32> generation_floor;
@@ -379,6 +384,8 @@ struct DeviceObject : Object {};
 struct QueueObject : Object {
     u32 index = 0;
     std::atomic<u64> last_seq{0};
+    size_t last_expanded_words = 4096;
+    u64 expand_submit_count = 0;
 };
 
 struct MemoryPoolObject : SinkObject {
@@ -451,7 +458,8 @@ public:
     [[nodiscard]] static bool Fits(size_t capacity) {
         return capacity >= MIN_WORDS && capacity <= MAX_WORDS;
     }
-    [[nodiscard]] std::vector<u64> TryTake(size_t required, size_t limit);
+    [[nodiscard]] std::vector<u64> TryTake(size_t required, size_t limit,
+                                           bool keep_contents = false);
     void TryPut(std::vector<u64>& words) noexcept;
 
 private:
@@ -492,6 +500,56 @@ struct ListLookup {
     const List* list{};
     std::span<const u64> plain;
 };
+
+struct ExpandState {
+    std::vector<u64> out;
+    std::vector<Action> actions;
+    std::vector<u64> refs;
+    std::array<u64, 1024> seen{};
+    std::optional<UniformBindingCollector> uniforms;
+    u64 collect_ns = 0;
+
+    void Reset();
+    void AppendRefs(const std::vector<u64>& added);
+    void CollectUniforms(const List& list);
+};
+
+struct ExpandRange {
+    size_t first = 0;
+    size_t last = 0;
+    size_t word_begin = 0;
+    size_t word_end = 0;
+    size_t action_begin = 0;
+    size_t action_end = 0;
+
+    [[nodiscard]] static ExpandRange Whole(const List& list) {
+        return {0, list.index.expand.size(), 0, list.index.end, 0, list.actions.size()};
+    }
+};
+
+struct ExpandUnit {
+    const List* list{};
+    ExpandRange range;
+    u32 depth = 0;
+    bool prologue = false;
+    u32 worker = 0;
+    u32 claimed = 0;
+    size_t out_begin = 0;
+    size_t out_end = 0;
+    size_t actions_begin = 0;
+    size_t actions_end = 0;
+    size_t offset = 0;
+};
+
+struct alignas(128) ExpandWorker {
+    ExpandState state;
+    UniformSnapshotScratch scratch;
+    UniformSnapshotTotals totals;
+};
+
+inline constexpr size_t EXPAND_UNIT_CALLS = 64;
+inline constexpr size_t MIN_PARALLEL_UNITS = 8;
+inline constexpr size_t MAX_PLANNED_CALLS = 256;
 
 struct ListEntry {
     u64 end = 0;
@@ -580,9 +638,9 @@ private:
     }
 
     struct Spare {
+        static constexpr size_t Limit = 3;
         std::mutex mutex;
-        std::unique_ptr<std::vector<u64>> table;
-        u64 revision = 0;
+        std::vector<std::pair<u64, std::unique_ptr<std::vector<u64>>>> tables;
     };
     std::shared_ptr<Spare> spare{std::make_shared<Spare>()};
     std::shared_ptr<const std::vector<u64>> snapshot;
@@ -610,6 +668,7 @@ struct AtomicStats {
     std::atomic<u64> unknown_call_handle{};
     std::atomic<u64> call_depth_exceeded{};
     std::atomic<u64> deferred_read_failed{};
+    std::atomic<u64> parallel_expansions{};
     std::atomic<u64> program_code_unavailable{};
     std::atomic<u64> stage_fallback{};
     std::atomic<u64> reinitialized_objects{};
@@ -651,9 +710,15 @@ struct Recorder::Impl {
     };
     static constexpr u64 BUFFER_SPAN_CHUNK_SHIFT = 20;
     static constexpr u64 BUFFER_SPAN_LARGE_LIMIT = u64{16} << 20;
-    std::shared_mutex buffer_spans_mutex;
-    std::unordered_map<u64, std::unordered_map<u64, BufferSpan>> buffer_span_chunks;
-    std::unordered_map<u64, BufferSpan> buffer_spans_large;
+    struct alignas(64) BufferSpanShard {
+        Common::SlimSharedMutex mutex;
+        std::unordered_map<u64, std::vector<BufferSpan>> chunks;
+        std::unordered_map<u64, BufferSpan> large;
+    };
+    std::array<BufferSpanShard, 16> buffer_span_shards;
+    [[nodiscard]] BufferSpanShard& SpanShardOf(u64 serial) {
+        return buffer_span_shards[static_cast<u32>(serial) % buffer_span_shards.size()];
+    }
     [[nodiscard]] u32 BufferBytesFrom(u64 address);
     void AddBufferSpan(u64 begin, u64 end, u64 serial);
     void RemoveBufferSpan(u64 begin, u64 end, u64 serial);
@@ -665,7 +730,7 @@ struct Recorder::Impl {
     DescriptorTable texture_table;
     DescriptorTable sampler_table;
 
-    std::mutex sink_mutex;
+    Common::SlimSharedMutex sink_mutex;
     std::atomic<u64> next_seq{0};
     std::atomic<u32> next_queue_index{0};
     std::atomic<u64> synthetic_cursor{SYNTHETIC_BASE};
@@ -680,6 +745,9 @@ struct Recorder::Impl {
     };
     std::mutex completion_mutex;
     std::condition_variable completion_cv;
+    std::mutex published_mutex;
+    std::condition_variable published_cv;
+    std::atomic<u64> published_seq{0};
     std::condition_variable queue_finish_cv;
     u32 native_queue_finish_waiters{};
     std::mutex event_mutex;
@@ -691,6 +759,7 @@ struct Recorder::Impl {
 
     std::atomic<UniformSnapshotMode> uniform_snapshot{UniformSnapshotMode::Off};
     std::atomic<bool> batch_command_copies{false};
+    std::atomic<bool> list_waits_recorded{false};
     u64 binding_queues{};
     UniformSnapshotPools snapshot_pools;
     UniformSnapshotCpuPages snapshot_cpu;
@@ -698,8 +767,11 @@ struct Recorder::Impl {
     UniformSnapshotTotals snapshot_totals;
     u64 snapshot_submissions = 0;
     u64 snapshot_ns = 0;
-    size_t last_expanded_words = 4096;
-    u64 expand_submit_count = 0;
+    ExpandState submit_state;
+    u32 expand_helpers = DefaultExpandHelpers();
+    std::vector<ExpandUnit> expand_units;
+    std::vector<ExpandWorker> expand_workers;
+    std::unique_ptr<Common::HelperTeam> expand_team;
     std::chrono::steady_clock::time_point snapshot_log_time{};
     void CaptureUniformsLocked(Submission& submission);
 
@@ -712,10 +784,11 @@ struct Recorder::Impl {
     std::mutex destroy_mutex;
     std::vector<u64> destroy_queue;
 
-    std::mutex lists_mutex;
+    Common::SlimSharedMutex lists_mutex;
     std::map<u64, ListEntry> lists;
     Common::unordered_map<u64, ListLookup> lists_by_handle;
     const std::shared_ptr<RecordedWordPool> recorded_word_pool;
+    const std::shared_ptr<RecordedWordPool> expanded_word_pool;
     std::map<u64, u64> synthetic_lru;
     u64 lru_clock = 0;
     u64 synthetic_count = 0;
@@ -756,9 +829,18 @@ struct Recorder::Impl {
     u64 AnonymousSamplerSerial(const SamplerDesc& desc);
 
     [[nodiscard]] ListLookup FindListLocked(u64 handle, u64 presents);
-    bool ExpandLocked(u64 handle, std::vector<u64>& out, std::vector<Action>& actions,
-                      std::vector<u64>& refs, u32 depth, u64 presents,
-                      UniformBindingCollector* uniforms);
+    [[nodiscard]] bool TracksSyntheticUseLocked() const {
+        return synthetic_cap_bytes != 0 || synthetic_lru.size() >= MAX_SYNTHETIC_LISTS / 2;
+    }
+    [[nodiscard]] static u32 DefaultExpandHelpers();
+    bool ExpandLocked(const ListLookup& lookup, ExpandState& state, u32 depth, u64 presents);
+    void ExpandRangeLocked(const List& list, const ExpandRange& range, ExpandState& state,
+                           u32 depth, u64 presents);
+    size_t ExpandRecordLocked(const List& list, size_t offset, const ListLookup* found,
+                              ExpandState& state, u32 depth, u64 presents);
+    void ReserveExpandedLocked(const List& list, std::vector<u64>& out, size_t expected_words);
+    void PlanExpandLocked(const List& root, u64 presents);
+    bool ExpandParallelLocked(const List& root, ExpandState& state, u64 presents);
     void ResolveDeferred(u64* record);
     u64 FinishSubmitLocked(QueueObject& queue, Submission&& submission,
                            std::vector<Action>&& actions, std::vector<u64>&& refs);

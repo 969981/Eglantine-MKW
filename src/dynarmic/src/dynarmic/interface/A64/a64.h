@@ -69,7 +69,12 @@ public:
 
     void ClearExclusiveState();
 
+    bool DropPredictedReturn();
+
     bool IsExecuting() const;
+
+    [[nodiscard]] bool HasBlock(std::uint64_t descriptor) const;
+    bool CompileAhead(std::uint64_t descriptor);
 
     std::string Disassemble() const;
 

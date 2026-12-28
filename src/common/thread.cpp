@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from https://github.com/zortos293/Lichii/pull/1016 and https://github.com/zortos293/Lichii/pull/1733
 
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -8,11 +9,13 @@
 // SPDX-FileCopyrightText: 2014 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -461,6 +464,8 @@ namespace {
 struct WindowsCpuSets {
     std::vector<ULONG> performance;
     std::vector<ULONG> efficiency;
+    std::vector<ULONG> replay;
+    std::vector<ULONG> shared;
     bool hybrid = false;
 };
 
@@ -493,6 +498,7 @@ const WindowsCpuSets& CpuSets() {
         struct Entry {
             ULONG id;
             u8 efficiency_class;
+            u32 core;
         };
         std::vector<Entry> entries;
         u8 best = 0;
@@ -503,14 +509,29 @@ const WindowsCpuSets& CpuSets() {
                 break;
             }
             if (info->Type == CpuSetInformation) {
-                entries.push_back({info->CpuSet.Id, info->CpuSet.EfficiencyClass});
+                entries.push_back({info->CpuSet.Id, info->CpuSet.EfficiencyClass,
+                                   (u32{info->CpuSet.Group} << 8) | info->CpuSet.CoreIndex});
                 best = (std::max)(best, static_cast<u8>(info->CpuSet.EfficiencyClass));
             }
             offset += info->Size;
         }
+        std::set<u32> performance_cores;
         for (const Entry& entry : entries) {
-            (entry.efficiency_class == best ? result.performance : result.efficiency)
-                .push_back(entry.id);
+            if (entry.efficiency_class == best) {
+                performance_cores.insert(entry.core);
+            }
+        }
+        const bool reservable = performance_cores.size() >= 6;
+        const u32 last_core = performance_cores.empty() ? 0 : *performance_cores.rbegin();
+        for (const Entry& entry : entries) {
+            if (entry.efficiency_class != best) {
+                result.efficiency.push_back(entry.id);
+                continue;
+            }
+            result.performance.push_back(entry.id);
+            if (reservable) {
+                (entry.core == last_core ? result.replay : result.shared).push_back(entry.id);
+            }
         }
         result.hybrid = !result.efficiency.empty() && result.performance.size() >= 2;
         if (result.hybrid) {
@@ -524,17 +545,91 @@ const WindowsCpuSets& CpuSets() {
     return sets;
 }
 
-void SelectCurrentThreadCpuSets(const std::vector<ULONG>& ids) {
+void SelectThreadCpuSets(HANDLE thread, const std::vector<ULONG>& ids) {
     using PFN_SetThreadSelectedCpuSets = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
     static const auto set = reinterpret_cast<PFN_SetThreadSelectedCpuSets>(reinterpret_cast<void*>(
         GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadSelectedCpuSets")));
     if (set == nullptr) {
         return;
     }
-    if (!set(GetCurrentThread(), ids.empty() ? nullptr : ids.data(),
+    if (!set(thread, ids.empty() ? nullptr : ids.data(),
              static_cast<ULONG>(ids.size()))) {
         LOG_WARNING(Common, "SetThreadSelectedCpuSets failed: {}", Common::GetLastErrorMsg());
     }
+}
+
+void KeepOtherThreadsOffReplayCore(bool reserve) {
+    static bool applied = false;
+    if (!reserve && !applied) {
+        return;
+    }
+    using PFN_SetProcessDefaultCpuSets = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
+    static const auto set = reinterpret_cast<PFN_SetProcessDefaultCpuSets>(reinterpret_cast<void*>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessDefaultCpuSets")));
+    if (set == nullptr) {
+        return;
+    }
+    std::vector<ULONG> ids;
+    if (reserve) {
+        ids = CpuSets().shared;
+        ids.insert(ids.end(), CpuSets().efficiency.begin(), CpuSets().efficiency.end());
+    }
+    if (!set(GetCurrentProcess(), ids.empty() ? nullptr : ids.data(),
+             static_cast<ULONG>(ids.size()))) {
+        LOG_WARNING(Common, "SetProcessDefaultCpuSets failed: {}", Common::GetLastErrorMsg());
+        return;
+    }
+    applied = reserve;
+    LOG_INFO(Common, "Threads without a placement {} the replay core",
+             reserve ? "stay off" : "may use");
+}
+
+struct PerformanceThreads {
+    std::mutex mutex;
+    std::vector<std::pair<DWORD, HANDLE>> threads;
+    bool reserved = false;
+
+    void RemoveLocked(DWORD tid) {
+        std::erase_if(threads, [tid](const auto& entry) {
+            if (entry.first != tid) {
+                return false;
+            }
+            CloseHandle(entry.second);
+            return true;
+        });
+    }
+};
+
+PerformanceThreads& GetPerformanceThreads() {
+    static PerformanceThreads* const state = new PerformanceThreads();
+    return *state;
+}
+
+struct PerformanceThreadRegistration {
+    ~PerformanceThreadRegistration() {
+        PerformanceThreads& state = GetPerformanceThreads();
+        std::scoped_lock lock{state.mutex};
+        state.RemoveLocked(GetCurrentThreadId());
+    }
+};
+
+thread_local PerformanceThreadRegistration t_performance_thread;
+
+void SelectCurrentThreadCpuSets(const std::vector<ULONG>& ids, bool performance = false) {
+    PerformanceThreads& state = GetPerformanceThreads();
+    std::scoped_lock lock{state.mutex};
+    state.RemoveLocked(GetCurrentThreadId());
+    if (performance) {
+        (void)&t_performance_thread;
+        HANDLE handle = nullptr;
+        if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &handle,
+                            THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
+                            FALSE, 0)) {
+            state.threads.emplace_back(GetCurrentThreadId(), handle);
+        }
+    }
+    SelectThreadCpuSets(GetCurrentThread(),
+                        performance && state.reserved ? CpuSets().shared : ids);
 }
 }
 #endif
@@ -864,6 +959,38 @@ void SetCurrentThreadLinuxGroup(LinuxCoreGroup group) {
 }
 #endif
 
+#ifdef _WIN32
+RaisableThread::RaisableThread()
+    : handle{OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE,
+                        GetCurrentThreadId())},
+      previous{GetThreadPriority(GetCurrentThread())} {}
+
+RaisableThread::~RaisableThread() {
+    if (handle != nullptr) {
+        CloseHandle(handle);
+    }
+}
+
+void RaisableThread::Raise(ThreadPriority priority) {
+    const int wanted = priority == ThreadPriority::High ? THREAD_PRIORITY_ABOVE_NORMAL
+                                                        : THREAD_PRIORITY_NORMAL;
+    if (handle != nullptr && previous < wanted) {
+        SetThreadPriority(handle, wanted);
+    }
+}
+
+void RaisableThread::Restore() {
+    if (handle != nullptr) {
+        SetThreadPriority(handle, previous);
+    }
+}
+#else
+RaisableThread::RaisableThread() = default;
+RaisableThread::~RaisableThread() = default;
+void RaisableThread::Raise(ThreadPriority) {}
+void RaisableThread::Restore() {}
+#endif
+
 void SetCurrentThreadPriority(ThreadPriority new_priority) {
 #ifdef _WIN32
     int windows_priority = [&]() {
@@ -961,10 +1088,39 @@ void SetCurrentThreadToPerformanceCores() {
 #elif defined(_WIN32)
     SetCurrentThreadWin32Group(Win32CoreGroup::Performance);
     if (const WindowsCpuSets& sets = CpuSets(); sets.hybrid) {
-        SelectCurrentThreadCpuSets(sets.performance);
+        SelectCurrentThreadCpuSets(sets.performance, true);
     }
 #elif defined(__linux__)
     SetCurrentThreadLinuxGroup(LinuxCoreGroup::Performance);
+#endif
+}
+
+bool ReserveReplayCore(bool reserve) {
+#ifdef _WIN32
+    const WindowsCpuSets& sets = CpuSets();
+    if (!sets.hybrid || sets.replay.empty()) {
+        return false;
+    }
+    PerformanceThreads& state = GetPerformanceThreads();
+    std::scoped_lock lock{state.mutex};
+    if (state.reserved != reserve) {
+        state.reserved = reserve;
+        for (const auto& [tid, handle] : state.threads) {
+            SelectThreadCpuSets(handle, reserve ? sets.shared : sets.performance);
+        }
+        KeepOtherThreadsOffReplayCore(reserve);
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+void SetCurrentThreadToReplayCore() {
+#ifdef _WIN32
+    if (const WindowsCpuSets& sets = CpuSets(); sets.hybrid && !sets.replay.empty()) {
+        SelectCurrentThreadCpuSets(sets.replay);
+    }
 #endif
 }
 
@@ -1178,6 +1334,129 @@ bool Event::WaitFor(const std::chrono::nanoseconds time) {
     is_set = false;
     return true;
 #endif
+}
+#endif
+
+#if defined(ARCHITECTURE_x86_64) && defined(__clang__)
+__attribute__((target("waitpkg,mwaitx")))
+#endif
+bool WaitForFlag(const std::atomic<bool>& flag, std::chrono::steady_clock::time_point deadline) {
+#ifdef ARCHITECTURE_x86_64
+    if (const auto& caps = Common::g_cpu_caps; caps.monitorx || caps.waitpkg) {
+        auto* const line = const_cast<std::atomic<bool>*>(std::addressof(flag));
+        const u64 ticks_per_second = Common::g_wall_clock.NsToTicks(std::chrono::seconds{1});
+        while (true) {
+            if (caps.monitorx) {
+                _mm_monitorx(line, 0, 0);
+            } else {
+                _umonitor(line);
+            }
+            if (flag.load(std::memory_order_acquire)) {
+                return true;
+            }
+            const u32 cycles = MwaitxTimeoutCycles(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    deadline - std::chrono::steady_clock::now()),
+                ticks_per_second);
+            if (cycles == 0) {
+                return false;
+            }
+            if (caps.monitorx) {
+                _mm_mwaitx(1 << 1, 0u, cycles);
+            } else {
+                _umwait(0, Common::X64::FencedRDTSC() + cycles);
+            }
+        }
+    }
+#endif
+    while (!flag.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    return flag.load(std::memory_order_acquire);
+}
+
+bool Event::SpinFor(const std::chrono::nanoseconds time) {
+    const auto deadline = std::chrono::steady_clock::now() + time;
+    while (WaitForFlag(is_set, deadline)) {
+        bool expected = true;
+        if (is_set.compare_exchange_strong(expected, false, std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+Event::~Event() {
+    if (sleep_wake) {
+        CloseHandle(sleep_wake);
+    }
+}
+
+void Event::WakeSleeper() {
+    SetEvent(sleep_wake);
+}
+
+bool Event::SleepFor(const std::chrono::nanoseconds time) {
+    struct Timer {
+        Timer() {
+            handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                            TIMER_ALL_ACCESS);
+            if (!handle) {
+                handle = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+            }
+        }
+        ~Timer() {
+            if (handle) {
+                CloseHandle(handle);
+            }
+        }
+        HANDLE handle;
+    };
+    static thread_local Timer timer;
+    using TimerTicks = std::chrono::duration<s64, std::ratio<1, 10'000'000>>;
+
+    std::unique_lock lk{mutex};
+    const auto deadline = std::chrono::steady_clock::time_point{EventWaitDeadline(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()), time)};
+    if (!sleep_wake) {
+        sleep_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+    while (!is_set.load()) {
+        const auto remaining = deadline - std::chrono::steady_clock::now();
+        if (remaining <= std::chrono::nanoseconds::zero()) {
+            return false;
+        }
+        LARGE_INTEGER due{};
+        due.QuadPart = -std::chrono::ceil<TimerTicks>(remaining).count();
+        if (!sleep_wake || !timer.handle ||
+            !SetWaitableTimerEx(timer.handle, &due, 0, nullptr, nullptr, nullptr, 0)) {
+            condvar.wait_until(lk, deadline, [this] { return is_set.load(); });
+            continue;
+        }
+        ++sleepers;
+        lk.unlock();
+        const HANDLE handles[]{static_cast<HANDLE>(sleep_wake), timer.handle};
+        const auto backstop = std::chrono::ceil<std::chrono::milliseconds>(remaining).count() + 1;
+        const DWORD result = WaitForMultipleObjects(
+            2, handles, FALSE, static_cast<DWORD>((std::min<s64>)(backstop, INFINITE - 1)));
+        lk.lock();
+        --sleepers;
+        if (result == WAIT_FAILED) {
+            condvar.wait_until(lk, deadline, [this] { return is_set.load(); });
+        }
+    }
+    is_set = false;
+    return true;
+}
+#else
+bool Event::SleepFor(const std::chrono::nanoseconds time) {
+    return WaitFor(time);
 }
 #endif
 

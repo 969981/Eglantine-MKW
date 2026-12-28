@@ -149,6 +149,12 @@ void LogSettings() {
     LOG_INFO(Config, "Eden Configuration:");
     for (auto const& e : settings_list)
         LOG_INFO(Config, "{}", e);
+    if (const u16 knobs = values.debug_knobs.GetValue(); knobs != 0) {
+        LOG_WARNING(Config,
+                    "Debug knobs are set to {}. They change how games are emulated; set them to 0 "
+                    "unless a developer asked for this value",
+                    knobs);
+    }
 #define LOG_PATH(NAME) \
     LOG_INFO(Config, #NAME ": {}", Common::FS::PathToUTF8String(Common::FS::GetEdenPath(Common::FS::EdenPath::NAME)))
     LOG_PATH(CacheDir);
@@ -278,7 +284,7 @@ const char* NvnHleReasonText(NvnHleReason reason) {
     case NvnHleReason::EnvironmentOff:
         return "EDEN_NX2_NVN_HLE=0";
     case NvnHleReason::SettingHle:
-        return "Graphics path setting: VTX-HLE (NVN)";
+        return "Graphics path setting: NVN (VTX-HLE)";
     case NvnHleReason::SettingEmulated:
         return "Graphics path setting: Emulated GPU";
     case NvnHleReason::NotSwitch2:

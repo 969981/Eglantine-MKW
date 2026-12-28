@@ -6,6 +6,74 @@ New entries go under `## [Unreleased]`; `tools/ci/bump-version.sh` turns them in
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-28
+
+### Highlights
+
+- Added a Quick Start wizard for first-time setup, profile import, game folders and controllers.
+  The settings and controls pages have been redesigned and now include search.
+- NVN (VTX-HLE) supports anti-aliasing, post-processing and frame generation, with new options
+  for replacing games' DLSS networks. Pipeline preparation, replay and memory handling have
+  also been reworked to reduce stalls and improve performance.
+- Experimental save states now capture NVN virtual mappings and GPU-only contents, with further
+  work on restoring textures, audio, video and service calls.
+- Added opt-in crash reports and manual bug reports, and native Switch 2 controller support
+  with Joy-Con 2 mouse input and HD Rumble 2.
+
+### Graphics and performance
+
+- Added FXAA, SMAA, ReShade, FSR 3 and LSFG frame generation to NVN. Anti-aliasing is off by
+  default. The graphics settings now call the path **NVN (VTX-HLE)**.
+- Added a **DLSS Replacement** setting for choosing the game's network, FSR, bilinear scaling,
+  NVIDIA DLSS or DLAA where available. Replacement upscalers can derive motion vectors from
+  camera movement; independently moving objects are treated as stationary.
+- NVN prepares programs and pipelines earlier, expands command lists on several threads,
+  submits work sooner, reuses bindings and uniform data, and reduces upload and replay overhead.
+  Memory pressure handling now reclaims superseded targets sooner and applies low-VRAM rules
+  more broadly. The performance overlay reports GPU load on the NVN path.
+- Added support for 90 and 120 FPS display caps on NVN. Updated texture, depth, stencil,
+  geometry, shader and synchronization handling across both graphics paths.
+- Improved Dynarmic code generation and ahead-of-time compilation, ScarletNX Linux startup,
+  parallel game-file requests and H.264 movie decoding. Logs and frame statistics are written
+  in the background.
+
+### Compatibility and save states
+
+- Switch 2 Edition upgrade packs can be layered over the program RomFS. Packages containing
+  both console versions now select the Switch 2 program by default; large compressed NUP files
+  can be read in place instead of being unpacked on every launch.
+- Added Switch 2 Mii model and editor input support, and support for Ocarina of Time 1.1.3 in
+  the real-time speed patch. A second program can use its game's existing save data.
+- Experimental save states capture virtual mappings and GPU-only NVN pool contents, including
+  sparse tiles. Loading also restores more audio and video state, handles temporary storage and
+  checks save owners against available profiles. Save states remain experimental.
+- Improved texture and terrain handling for Mario Kart World, shader preparation for Fire Emblem:
+  Fortune's Weave, and texture detail handling for Tears of the Kingdom. Some game-specific
+  changes remain untested in the affected games.
+
+### Desktop, input and audio
+
+- Quick Start guides users through importing data, choosing a theme and graphics settings,
+  adding game folders and selecting a controller. It can be reopened from Help or launched with
+  `--quickstart`.
+- Redesigned settings, controls and hotkeys pages, added settings search and theme-aware window
+  decoration, and improved Windows fullscreen and Wayland window behavior.
+- Added opt-in crash reporting and manual bug reports. Controller navigation is restricted to
+  active windows.
+- Added native Joy-Con 2 and Switch 2 Pro Controller input over Bluetooth LE and USB, including
+  motion, Joy-Con 2 mouse mode, GL/GR/C bindings and HD Rumble 2 tuning. The Controls page offers
+  controller discovery, pairing and configuration; Linux Bluetooth discovery and connection have
+  also been improved. USB support can depend on the platform and input backend.
+- Added a low-latency option for SDL3 audio. The updater's Nightly channel now includes newer
+  stable releases, and `--help` and `--version` respond without starting the GUI.
+
+### Developer and build changes
+
+- Builds now require Clang and C++26. The Switch 2 native input bridge is implemented in C++,
+  removing its Rust build requirement. Linux AppImages include embedded QML modules.
+- Deterministic mode supports NVN, and `eden-cli` can use frame-timed input scripts. Added tools
+  for visual and performance fix evidence, portability checks and documentation validation.
+
 ## [1.1.0] - 2026-12-20
 
 ### Highlights

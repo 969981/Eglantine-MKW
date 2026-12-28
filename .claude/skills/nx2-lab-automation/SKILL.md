@@ -37,6 +37,8 @@ all without the user. Built on `eden-cli` (SDL frontend) and the shader lab's di
   with `-I`.
 - Check `pgrep -af 'eden-cli|eglantine'` before launching: only one instance should own the GPU.
   When the user says they're testing manually, `lab_ctl stop` the lab instance at once.
+- **Do not call the GPU busy from one utilization reading.** An idle GPU at low clocks can show 98%.
+  Read utilization, clock and power for a few seconds, and look for a running emulator.
 - **Lab-run every port before the user gets the build**, at least boot-to-save plus a walk.
   Sync and fence-timing changes from forks can deadlock in this tree's GPU split even when they
   work in the fork; the user should never be the first to boot an untested change.
@@ -156,7 +158,7 @@ thread`, is a fence/split deadlock: see `references/gpu-split-hangs.md` for the 
 - The shader lab browser UI (`EDEN_NX2_LAB=open`) and `lab_ctl` share the same files and can run
   together. The lab shows each program's shader catalogue entry and saves new names to the local
   catalogue (`tools/nx2/catalog.py`); `catalog.py status` / `merge` before a commit (AGENTS.md).
-- The debug server (`EDEN_NX2_DEBUG_SERVER`, `docs/nx2/debug-mcp.md`) works in `eden-cli` too:
+- The debug server (`EDEN_NX2_DEBUG_SERVER`, `docs/nx2/debug-mcp.mdx`) works in `eden-cli` too:
   `input_sequence` replays exact frame-timed moves, `capture_frame` dumps the frame's passes.
 
 ## References

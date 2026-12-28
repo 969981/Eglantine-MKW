@@ -13,6 +13,7 @@
 #include <array>
 #include <cstring>
 #include <cstdlib>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -29,6 +30,61 @@ namespace VideoCommon {
 template <typename T, typename Id = u32>
 class DescriptorTable {
 public:
+    struct Snapshot {
+        std::vector<std::pair<u32, u32>> runs;
+        std::vector<T> entries;
+        bool valid{};
+    };
+
+    void CaptureSnapshot(std::span<u32> indices, Snapshot& snapshot) const {
+        std::ranges::sort(indices);
+        const auto duplicates = std::ranges::unique(indices);
+        snapshot.runs.clear();
+        snapshot.entries.clear();
+        snapshot.valid = !invalidated;
+        for (const u32 index : std::span{indices.begin(), duplicates.begin()}) {
+            if (!ContainsIndex(index)) {
+                continue;
+            }
+            if (!HasRead(index)) {
+                snapshot.valid = false;
+                return;
+            }
+            if (!snapshot.runs.empty() &&
+                snapshot.runs.back().first + snapshot.runs.back().second == index) {
+                ++snapshot.runs.back().second;
+            } else {
+                snapshot.runs.emplace_back(index, 1);
+            }
+            snapshot.entries.push_back(descriptors[index]);
+        }
+    }
+
+    template <class MemoryManager>
+    [[nodiscard]] bool MatchesSnapshot(const MemoryManager& gpu_memory,
+                                       const Snapshot& snapshot) const noexcept {
+        if (!snapshot.valid) {
+            return false;
+        }
+        const auto* expected = reinterpret_cast<const u8*>(snapshot.entries.data());
+        for (const auto& [first, count] : snapshot.runs) {
+            GPUVAddr addr = current_gpu_addr + size_t{first} * sizeof(T);
+            for (size_t left = size_t{count} * sizeof(T); left != 0;) {
+                const size_t bytes =
+                    (std::min<size_t>)(left, Core::Memory::YUZU_PAGESIZE -
+                                                 (addr & Core::Memory::YUZU_PAGEMASK));
+                const u8* host = gpu_memory.GetPointer(addr);
+                if (!host || std::memcmp(host, expected, bytes) != 0) {
+                    return false;
+                }
+                addr += bytes;
+                expected += bytes;
+                left -= bytes;
+            }
+        }
+        return true;
+    }
+
     [[nodiscard]] bool Synchronize(GPUVAddr gpu_addr, u32 limit) noexcept {
         bool ret = !(current_gpu_addr == gpu_addr && current_limit == limit);
         if (ret) {
@@ -40,6 +96,15 @@ public:
     void Invalidate() noexcept {
         invalidated = true;
         ++binding_generation;
+        ++changes;
+    }
+
+    [[nodiscard]] bool ContainsIndex(u32 index) const noexcept {
+        return index <= current_limit && index < bound_ids.size();
+    }
+
+    void Retry(u32 index) noexcept {
+        read_descriptors[index / 64] &= ~(1ULL << (index % 64));
     }
 
     template <class MemoryManager>
@@ -87,7 +152,7 @@ public:
         } else {
             gpu_memory.ReadBlockUnsafe(gpu_addr, std::addressof(result.first), sizeof(T));
         }
-        if ((read_descriptors[index / 64] & (1ULL << (index % 64))) != 0) {
+        if (HasRead(index)) {
             result.second = result.first != descriptors[index];
         } else {
             read_descriptors[index / 64] |= 1ULL << (index % 64);
@@ -144,20 +209,20 @@ public:
         static constexpr bool word_reads = true;
         if (word_reads) {
             static_assert(sizeof(T) == 4 * sizeof(u64));
-            std::array<u64, 4> words;
-            std::memcpy(&words[0], source, sizeof(u64));
-            std::memcpy(&words[1], source + sizeof(u64), sizeof(u64));
-            std::memcpy(&words[2], source + 2 * sizeof(u64), sizeof(u64));
-            std::memcpy(&words[3], source + 3 * sizeof(u64), sizeof(u64));
+            u64 w0, w1, w2, w3;
+            std::memcpy(&w0, source, sizeof(u64));
+            std::memcpy(&w1, source + sizeof(u64), sizeof(u64));
+            std::memcpy(&w2, source + 2 * sizeof(u64), sizeof(u64));
+            std::memcpy(&w3, source + 3 * sizeof(u64), sizeof(u64));
             T& cached = descriptors[index];
-            const bool changed = (seen & bit) == 0 || words[0] != cached.raw[0] ||
-                                 words[1] != cached.raw[1] || words[2] != cached.raw[2] ||
-                                 words[3] != cached.raw[3];
+            const bool changed = (seen & bit) == 0 || w0 != cached.raw[0] ||
+                                 w1 != cached.raw[1] || w2 != cached.raw[2] ||
+                                 w3 != cached.raw[3];
             if (changed) {
-                cached.raw[0] = words[0];
-                cached.raw[1] = words[1];
-                cached.raw[2] = words[2];
-                cached.raw[3] = words[3];
+                cached.raw[0] = w0;
+                cached.raw[1] = w1;
+                cached.raw[2] = w2;
+                cached.raw[3] = w3;
                 seen |= bit;
             }
             return {cached, changed};
@@ -174,6 +239,7 @@ public:
     void Refresh(GPUVAddr gpu_addr, u32 limit) noexcept {
         ++binding_generation;
         ++table_generation;
+        ++changes;
         current_gpu_addr = gpu_addr;
         current_limit = limit;
         const size_t num_descriptors = ((limit + 0x80000) & (~0x7ffff)) + 1;
@@ -191,9 +257,14 @@ public:
     u32 current_limit{};
     u64 binding_generation{};
     u64 table_generation{};
+    u64 changes{};
     bool invalidated{};
 
 private:
+    [[nodiscard]] bool HasRead(u32 index) const noexcept {
+        return (read_descriptors[index / 64] & (1ULL << (index % 64))) != 0;
+    }
+
     static constexpr size_t PageCacheSize = 256;
     struct PageCacheEntry {
         GPUVAddr page_addr{~GPUVAddr{0}};

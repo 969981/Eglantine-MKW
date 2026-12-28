@@ -89,7 +89,7 @@ struct GuestPages {
 
 }
 
-TEST_CASE("Debug server endpoints are loopback only", "[core][nx2_debug_server]") {
+TEST_CASE("Debug server endpoints accept IP addresses", "[core][nx2_debug_server]") {
     std::string error;
     const auto port_only = Core::Nx2Debug::ParseEndpoint("7777", error);
     REQUIRE(port_only);
@@ -101,12 +101,32 @@ TEST_CASE("Debug server endpoints are loopback only", "[core][nx2_debug_server]"
     const auto ipv6 = Core::Nx2Debug::ParseEndpoint("[::1]:80", error);
     REQUIRE(ipv6);
     REQUIRE(ipv6->host == "::1");
-    REQUIRE_FALSE(Core::Nx2Debug::ParseEndpoint("0.0.0.0:7777", error));
-    REQUIRE(error.find("loopback") != std::string::npos);
-    REQUIRE_FALSE(Core::Nx2Debug::ParseEndpoint("192.168.1.2:7777", error));
+    const auto wildcard = Core::Nx2Debug::ParseEndpoint("0.0.0.0:7777", error);
+    REQUIRE(wildcard);
+    REQUIRE(wildcard->host == "0.0.0.0");
+    REQUIRE(wildcard->port == 7777);
+    const auto lan = Core::Nx2Debug::ParseEndpoint("192.168.1.2:7777", error);
+    REQUIRE(lan);
+    REQUIRE(lan->host == "192.168.1.2");
+    REQUIRE_FALSE(Core::Nx2Debug::ParseEndpoint("localhost.example:7777", error));
+    REQUIRE(error.find("IP address") != std::string::npos);
     REQUIRE_FALSE(Core::Nx2Debug::ParseEndpoint("127.0.0.1:", error));
     REQUIRE_FALSE(Core::Nx2Debug::ParseEndpoint("127.0.0.1:70000", error));
     REQUIRE_FALSE(Core::Nx2Debug::ParseEndpoint("12ab", error));
+}
+
+TEST_CASE("Debug server binds a wildcard address", "[core][nx2_debug_server]") {
+    Core::Nx2Debug::Server server{{"0.0.0.0", 0}, EchoHandlers()};
+    REQUIRE(server.Port() != 0);
+    boost::asio::io_context io;
+    boost::asio::ip::tcp::socket socket{io};
+    socket.connect({boost::asio::ip::make_address("127.0.0.1"), server.Port()});
+    const std::string request = "{\"id\":3,\"method\":\"echo\",\"params\":{\"ok\":1}}\n";
+    boost::asio::write(socket, boost::asio::buffer(request));
+    std::string input;
+    const size_t length = boost::asio::read_until(socket, boost::asio::dynamic_buffer(input), '\n');
+    const json response = json::parse(input.substr(0, length - 1));
+    REQUIRE(response == json{{"id", 3}, {"result", {{"ok", 1}}}});
 }
 
 TEST_CASE("Debug server requests map to handlers", "[core][nx2_debug_server]") {
@@ -397,7 +417,7 @@ TEST_CASE("Debug control fails running requests when their renderer stops",
     }
     const auto stopped = WaitCapture(capture, 1s);
     REQUIRE(stopped);
-    REQUIRE(stopped->error == "the VTX-HLE (NVN) renderer stopped before the request finished");
+    REQUIRE(stopped->error == "the NVN (VTX-HLE) renderer stopped before the request finished");
     REQUIRE(stopped->consumer == NVN);
     const auto stopped_read = WaitGpuRead(read, 1s);
     REQUIRE(stopped_read);
@@ -751,6 +771,8 @@ TEST_CASE("NVN draw probe skips by stage hash and takes a census per full frame"
     const std::filesystem::path& directory = temp_dir.Path();
     const std::string dir = Common::FS::ToUTF8String(directory.generic_u8string());
     Probe::ArmDump(0xb0, dir);
+    REQUIRE_FALSE(Probe::DumpRequested(b).has_value());
+    Probe::OnPresent();
     REQUIRE_FALSE(Probe::DumpRequested(a).has_value());
     const auto ticket = Probe::DumpRequested(b);
     REQUIRE(ticket.has_value());
@@ -878,7 +900,7 @@ TEST_CASE("NVN draw probe dumps the next dispatches of a compute program into on
     REQUIRE(text.find("  000020..00004f: zeros (3 rows)\n") != std::string::npos);
     REQUIRE(text.find("  000050: ef be ad de") != std::string::npos);
 
-    Probe::ArmDump(sky.hash, dir, 99);
+    Probe::ArmDump(sky.hash, dir, Probe::MaxDumpCount + 1);
     REQUIRE(Probe::GetDump().count == Probe::MaxDumpCount);
     Probe::WriteDump(*second, "late\n");
     REQUIRE(Probe::GetDump().written == 0);

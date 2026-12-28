@@ -57,6 +57,7 @@ target_link_libraries(yuzu-cmd PRIVATE SDL3::SDL3)
 if(ENABLE_QT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(yuzu-cmd PRIVATE
         ../yuzu/render/performance_overlay.cpp ../yuzu/render/performance_overlay.h
+        ../yuzu/render/perf_metrics.h
         ../yuzu/render/perf_overlay_layout.h
         ../yuzu/render/perf_sampler.cpp ../yuzu/render/perf_sampler.h)
     target_link_libraries(yuzu-cmd PRIVATE Qt6::Widgets)
@@ -69,11 +70,7 @@ if(UNIX AND NOT APPLE)
 endif()
 
 if(WIN32)
-    if(MSVC)
-        set_target_properties(yuzu-cmd PROPERTIES LINK_FLAGS_RELEASE "/SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup")
-    elseif(MINGW)
-        set_target_properties(yuzu-cmd PROPERTIES LINK_FLAGS_RELEASE "-Wl,--subsystem,windows")
-    endif()
+    set_target_properties(yuzu-cmd PROPERTIES LINK_FLAGS_RELEASE "/SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup")
 endif()
 
 create_target_directory_groups(yuzu-cmd)
@@ -86,6 +83,6 @@ if (NOT MSVC)
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-missing-field-initializers>)
 endif()
 
-if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_options(yuzu-cmd PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
 endif()

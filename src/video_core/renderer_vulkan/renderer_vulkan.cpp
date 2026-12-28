@@ -133,7 +133,8 @@ Device CreateDevice(const vk::Instance& instance, const vk::InstanceDispatch& dl
 RendererVulkan::RendererVulkan(Core::Frontend::EmuWindow& emu_window,
                                Tegra::MaxwellDeviceMemoryManager& device_memory_,
                                Tegra::GPU& gpu_,
-                               std::unique_ptr<Core::Frontend::GraphicsContext> context_)
+                               std::unique_ptr<Core::Frontend::GraphicsContext> context_,
+                               VideoCommon::ShaderWarm::LibraryProgramSource library_programs)
 try
     : RendererBase(emu_window, std::move(context_))
     , device_memory(device_memory_)
@@ -213,7 +214,8 @@ try
                     device, scheduler, present_manager, render_window, gpu.ShaderNotify(),
                     gpu.LoadProgress(),
                     turbo_mode ? std::function<void()>{[this] { turbo_mode->QueueSubmitted(); }}
-                               : std::function<void()>{});
+                               : std::function<void()>{},
+                    std::move(library_programs));
                 nvn_context->SetScreenshotRequests(renderer_settings);
                 LOG_INFO(Render_Vulkan, "[nvn] Vulkan replay context created");
                 VideoCommon::ShaderLog::Start();
@@ -252,6 +254,10 @@ RendererVulkan::~RendererVulkan() {
     VideoCommon::ShaderLog::Stop();
     scheduler.RegisterOnSubmit([] {});
     void(device.GetLogical().WaitIdle());
+}
+
+std::string RendererVulkan::GetDeviceDriverVersion() const {
+    return GetDriverVersion(device);
 }
 
 void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebuffers) {

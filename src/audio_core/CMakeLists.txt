@@ -211,6 +211,7 @@ add_library(audio_core STATIC
     sink/sink_details.h
     sink/sink_stream.cpp
     sink/sink_stream.h
+    sink/sound_onset.h
 )
 
 if (MSVC)
@@ -227,7 +228,7 @@ else()
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-sign-conversion>)
 endif()
 
-if (NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+if (NOT MSVC)
     target_compile_options(audio_core PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
 endif()
 

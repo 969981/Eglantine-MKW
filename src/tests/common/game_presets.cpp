@@ -44,11 +44,14 @@ void CheckPreset(const Settings::Values& settings, u64 program_id) {
     CHECK(settings.astc_recompression.GetValue() == Settings::AstcRecompression::Bc3);
     CHECK(settings.vram_usage_mode.GetValue() == Settings::VramUsageMode::Conservative);
     CHECK(settings.use_reactive_flushing.GetValue() ==
-          (program_id == Settings::OcarinaOfTimeProgramId));
+          (program_id == Settings::OcarinaOfTimeProgramId ||
+           program_id == Settings::HyruleWarriorsProgramId));
     CHECK(settings.vsync_mode.GetValue() == Settings::VSyncMode::Mailbox);
     CHECK(settings.use_docked_mode.GetValue() == Settings::ConsoleMode::Docked);
     CHECK(settings.scaling_filter.GetValue() == Settings::ScalingFilter::ScaleForce);
-    CHECK(settings.anti_aliasing.GetValue() == Settings::AntiAliasing::Fxaa);
+    CHECK(settings.anti_aliasing.GetValue() ==
+          (program_id == Settings::MarioKartWorldProgramId ? Settings::AntiAliasing::None
+                                                           : Settings::AntiAliasing::Fxaa));
 }
 
 void CheckPreferences(const Settings::Values& settings, bool global = false) {
@@ -66,10 +69,10 @@ void CheckPreferences(const Settings::Values& settings, bool global = false) {
 }
 }
 
-TEST_CASE("Display filter defaults use ScaleForce and FXAA", "[game_presets]") {
+TEST_CASE("Display filter defaults use ScaleForce without anti-aliasing", "[game_presets]") {
     auto settings = std::make_unique<Settings::Values>();
     CHECK(settings->scaling_filter.GetDefault() == Settings::ScalingFilter::ScaleForce);
-    CHECK(settings->anti_aliasing.GetDefault() == Settings::AntiAliasing::Fxaa);
+    CHECK(settings->anti_aliasing.GetDefault() == Settings::AntiAliasing::None);
 }
 
 TEST_CASE("Catalogue recommendations refer to valid per-game settings", "[game_presets]") {
@@ -143,6 +146,14 @@ TEST_CASE("Game preset overrides saved settings for the session", "[game_presets
     CheckPreset(*settings, program_id);
 }
 
+TEST_CASE("Mario Kart World preset selects the NVN graphics path", "[game_presets]") {
+    auto settings = std::make_unique<Settings::Values>();
+    REQUIRE(settings->graphics_path.GetValue() == Settings::GraphicsPath::Emulated);
+    REQUIRE(Settings::ApplyGamePreset(*settings, Settings::MarioKartWorldProgramId, true));
+    CHECK(settings->graphics_path.GetValue() == Settings::GraphicsPath::Hle);
+    CHECK(settings->graphics_path.GetValue(true) == Settings::GraphicsPath::Emulated);
+}
+
 TEST_CASE("Donkey Kong Bananza preset uses real GPU time and no memory operation sync",
           "[game_presets]") {
     auto settings = std::make_unique<Settings::Values>();
@@ -157,6 +168,24 @@ TEST_CASE("Donkey Kong Bananza preset uses real GPU time and no memory operation
     CHECK(settings->use_reactive_flushing.GetValue());
     CHECK(settings->gpu_clock.GetValue(true) == Settings::GpuClock::Boost);
     CHECK(settings->sync_memory_operations.GetValue(true));
+}
+
+TEST_CASE("Hyrule Warriors preset uses Mailbox vsync, reactive flushing and real GPU time",
+          "[game_presets]") {
+    auto settings = std::make_unique<Settings::Values>();
+    settings->gpu_clock.SetGlobal(true);
+    settings->gpu_clock.SetValue(Settings::GpuClock::Boost);
+    settings->vsync_mode.SetGlobal(true);
+    settings->vsync_mode.SetValue(Settings::VSyncMode::Fifo);
+    settings->skip_cpu_inner_invalidation.SetGlobal(true);
+    settings->skip_cpu_inner_invalidation.SetValue(true);
+    REQUIRE(Settings::ApplyGamePreset(*settings, Settings::HyruleWarriorsProgramId, true));
+    CHECK(settings->vsync_mode.GetValue() == Settings::VSyncMode::Mailbox);
+    CHECK(settings->use_reactive_flushing.GetValue());
+    CHECK(settings->gpu_clock.GetValue() == Settings::GpuClock::Normal);
+    CHECK_FALSE(settings->skip_cpu_inner_invalidation.GetValue());
+    CHECK(settings->gpu_clock.GetValue(true) == Settings::GpuClock::Boost);
+    CHECK(settings->vsync_mode.GetValue(true) == Settings::VSyncMode::Fifo);
 }
 
 TEST_CASE("Game preset does not change unrelated games", "[game_presets]") {

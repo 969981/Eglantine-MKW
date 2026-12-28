@@ -453,7 +453,7 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         if (process.IsApplication()) {
             const Settings::NvnHleChoice choice = Settings::ResolveNvnHle();
             LOG_INFO(Loader, "[nvn] graphics path: {} ({})",
-                     choice.hle ? "VTX-HLE (NVN)" : "emulated GPU", Settings::NvnHleReasonText(choice.reason));
+                     choice.hle ? "NVN (VTX-HLE)" : "emulated GPU", Settings::NvnHleReasonText(choice.reason));
             Core::NvnHle::Bridge::Instance().SetHle(choice.hle);
             if (choice.hle) {
                 Core::NvnHle::Hle::RegisterAll(Core::NvnHle::Bridge::Instance());
@@ -471,14 +471,12 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
                             : Settings::NvnHleReasonText(choice.reason));
     }
     if (name == "main" && process.GetProgramId() == Common::GameIds::OcarinaOfTimeProgramId) {
-        const size_t hook = module_start + Service::Nx2OotTime::HookOffset;
-        u32 word = 0;
-        if (codeset.memory.size() >= hook + sizeof(word)) {
-            std::memcpy(&word, codeset.memory.data() + hook, sizeof(word));
-        }
-        process.SetOotDeltaAddress(word == Service::Nx2OotTime::HookInstruction
-                                       ? load_base + module_start + Service::Nx2OotTime::DeltaOffset
-                                       : 0);
+        const std::span<const u8> image{codeset.memory};
+        const u64 delta_offset = Service::Nx2OotTime::FindDeltaOffset(
+            image.subspan((std::min)(module_start, image.size())),
+            Common::HexToString(nso_header.build_id));
+        process.SetOotDeltaAddress(
+            delta_offset != 0 ? load_base + module_start + delta_offset : 0);
     }
     if (frame_interval_offset != 0) {
         process.SetFrameIntervalAddresses(load_base + module_start + frame_interval_offset,

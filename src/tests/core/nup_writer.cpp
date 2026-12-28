@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <array>
@@ -306,7 +307,7 @@ TEST_CASE("NUP reads zstd members above the memory cache through a temporary fil
     FileSys::RealVfsFilesystem real;
     {
         NupContainer nup{real.OpenFile(archive.string(), FileSys::OpenMode::Read), 64 * 1024,
-                         spill_dir};
+                         spill_dir, false};
         REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
         const auto file = nup.GetRomFSDir(0)->GetFile("large.bin");
         REQUIRE(file != nullptr);
@@ -338,7 +339,7 @@ TEST_CASE("NUP reads zstd members above the memory cache through a temporary fil
 
     {
         NupContainer nup{real.OpenFile(archive.string(), FileSys::OpenMode::Read), 1024 * 1024,
-                         spill_dir};
+                         spill_dir, false};
         REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
         const auto file = nup.GetRomFSDir(0)->GetFile("large.bin");
         REQUIRE(file != nullptr);
@@ -350,6 +351,63 @@ TEST_CASE("NUP reads zstd members above the memory cache through a temporary fil
         }
         REQUIRE(file->Read(reinterpret_cast<u8*>(chunk.data()), 10, large.size()) == 0);
     }
+}
+
+TEST_CASE("NUP unpacks a large member once and reuses it on the next launch", "[nup]") {
+    TempDir t;
+    const auto root = t.path / "Game";
+    MakeDump(root);
+    std::string large(300 * 1024, '\0');
+    u32 x = 7;
+    for (auto& c : large) {
+        x = x * 1664525 + 1013904223;
+        c = static_cast<char>('a' + (x >> 28));
+    }
+    Put(root / "Base/RomFS/large.bin", large);
+    const auto archive = t.path / "Game.nup";
+    REQUIRE(FileSys::Nup::PackDump(root, archive, {.raw_threshold = 1024 * 1024}) ==
+            FileSys::Nup::PackResult::Success);
+
+    const auto spill_dir = t.path / "spill";
+    const auto kept = [&] {
+        std::vector<fs::path> paths;
+        for (const auto& entry : fs::directory_iterator(spill_dir)) {
+            paths.push_back(entry.path());
+        }
+        return paths;
+    };
+    FileSys::RealVfsFilesystem real;
+    const auto launch = [&](u64 limit) {
+        NupContainer nup{real.OpenFile(archive.string(), FileSys::OpenMode::Read), 64 * 1024,
+                         spill_dir, false};
+        nup.KeepUnpackedFiles(limit);
+        const auto bytes = nup.GetRomFSDir(0)->GetFile("large.bin")->ReadAllBytes();
+        CHECK(nup.VerifyIntegrity({}) == Loader::ResultStatus::Success);
+        return std::string(bytes.begin(), bytes.end());
+    };
+
+    REQUIRE(launch(large.size() - 1) == large);
+    REQUIRE(kept().empty());
+
+    REQUIRE(launch(large.size()) == large);
+    REQUIRE(kept().size() == 1);
+    const auto file = kept().front();
+
+    std::string marked = large;
+    marked[1000] = '!';
+    Put(file, marked);
+    REQUIRE(launch(large.size()) == marked);
+
+    Put(file, "cut short");
+    REQUIRE(launch(large.size() * 2) == large);
+    REQUIRE(ReadAll(file) == large);
+
+    Put(spill_dir / "other.unpacked", std::string(1000, 'o'));
+    fs::last_write_time(spill_dir / "other.unpacked",
+                        fs::file_time_type::clock::now() - std::chrono::hours{2});
+    fs::remove(file);
+    REQUIRE(launch(large.size()) == large);
+    REQUIRE(kept() == std::vector<fs::path>{file});
 }
 
 TEST_CASE("NUP rejects a TOC whose counts or offsets wrap", "[nup]") {
@@ -668,14 +726,16 @@ TEST_CASE("NUP edits default-language metadata in place", "[nup]") {
             FileSys::Nup::EditResult::Success);
     INFO(error);
 
-    FileSys::RealVfsFilesystem real;
-    FileSys::NupContainer nup{real.OpenFile(archive.string(), FileSys::OpenMode::Read)};
-    REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
-    REQUIRE(nup.VerifyIntegrity({}) == Loader::ResultStatus::Success);
-    REQUIRE(nup.GetPackages()[0].title_name == "After");
-    REQUIRE(nup.GetPackages()[0].publisher == "After Inc");
-    REQUIRE(nup.GetPackages()[0].display_version == "2.0.0");
-    REQUIRE(nup.GetPackages()[0].icon == std::vector<u8>{0x89, 0x50, 0x4E, 0x47});
+    {
+        FileSys::RealVfsFilesystem real;
+        FileSys::NupContainer nup{real.OpenFile(archive.string(), FileSys::OpenMode::Read)};
+        REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+        REQUIRE(nup.VerifyIntegrity({}) == Loader::ResultStatus::Success);
+        REQUIRE(nup.GetPackages()[0].title_name == "After");
+        REQUIRE(nup.GetPackages()[0].publisher == "After Inc");
+        REQUIRE(nup.GetPackages()[0].display_version == "2.0.0");
+        REQUIRE(nup.GetPackages()[0].icon == std::vector<u8>{0x89, 0x50, 0x4E, 0x47});
+    }
 
     const auto probed = FileSys::Nup::ProbeNupMetadata(archive);
     REQUIRE(probed.title_name == "After");
@@ -1150,6 +1210,69 @@ TEST_CASE("NUP keeps every program of a multi-program application", "[nup]") {
             SourceTree(other / "romfs"));
     REQUIRE(SourceTree(out / "programs" / fmt::format("{:016X}", Index0) / "updates/131072") ==
             SourceTree(other / "updates/131072"));
+}
+
+TEST_CASE("NUP starts the Switch 2 program when no launch flag is set", "[nup]") {
+    constexpr u64 Switch1 = 0x0400ABCD00010000ULL;
+    constexpr u64 Switch2 = 0x0400ABCD00010001ULL;
+    const bool flagged = GENERATE(false, true);
+    const auto platform_npdm = [](u64 id, bool switch2) {
+        std::string npdm(0x600, '\0');
+        const auto put = [&npdm](size_t at, u64 value, size_t bytes) {
+            for (size_t i = 0; i < bytes; ++i) {
+                npdm[at + i] = static_cast<char>(value >> (8 * i));
+            }
+        };
+        npdm.replace(0, 4, "META");
+        put(0x70, 0x400, 4);
+        put(0x74, 0x100, 4);
+        put(0x78, 0x80, 4);
+        put(0x7C, 0x300, 4);
+        npdm.replace(0x80 + (switch2 ? 0x300 : 0x200), 4, "ACID");
+        npdm.replace(0x400, 4, "ACI0");
+        put(0x410, id, 8);
+        return npdm;
+    };
+    TempDir t;
+    const auto root = t.path / "Game";
+    Put(root / "base/exefs/main", "switch 2 main");
+    Put(root / "base/exefs/main.npdm", platform_npdm(Switch2, true));
+    Put(root / "base/romfs/two.bin", "two");
+    const auto other = root / "programs" / fmt::format("{:016X}", Switch1);
+    Put(other / "exefs/main", "switch 1 main");
+    Put(other / "exefs/main.npdm", platform_npdm(Switch1, false));
+    Put(other / "romfs/one.bin", "one");
+    const auto archive = t.path / "Game.nup";
+    std::string error;
+    REQUIRE(FileSys::Nup::PackDump(root, archive, {}, {}, nullptr, &error) ==
+            FileSys::Nup::PackResult::Success);
+    INFO(error);
+    if (!flagged) {
+        auto bytes = ReadAll(archive);
+        const u64 toc = Le(bytes, 0x08, 8);
+        for (u64 i = 0; i < Le(bytes, toc + 0x04, 4); ++i) {
+            bytes[toc + 0x30 + i * 0x40 + 0x19] = 0;
+        }
+        const auto hash = Sha256(std::string_view{bytes}.substr(toc, Le(bytes, 0x10, 8)));
+        std::copy(hash.begin(), hash.end(), bytes.begin() + 0x18);
+        Put(archive, bytes);
+    }
+
+    FileSys::RealVfsFilesystem real;
+    const auto file = real.OpenFile(archive.string(), FileSys::OpenMode::Read);
+    NupContainer nup{file};
+    REQUIRE(nup.GetStatus() == Loader::ResultStatus::Success);
+    REQUIRE(nup.GetProgramIds() == std::vector<u64>{Switch1, Switch2});
+    REQUIRE(nup.FindLaunchProgram() == Switch2);
+    REQUIRE(Loader::IsSwitch2Program(file));
+
+    Loader::AppLoader_NUP loader{file};
+    u64 started{};
+    REQUIRE(loader.ReadProgramId(started) == Loader::ResultStatus::Success);
+    REQUIRE(started == Switch2);
+    FileSys::VirtualFile romfs;
+    REQUIRE(loader.ReadProgramRomFS(Switch1, romfs) == Loader::ResultStatus::Success);
+    REQUIRE(Read(FileSys::ExtractRomFS(romfs)->GetFile("one.bin")) == "one");
 }
 
 TEST_CASE("NUP packs a dump with program/<index> folders", "[nup]") {

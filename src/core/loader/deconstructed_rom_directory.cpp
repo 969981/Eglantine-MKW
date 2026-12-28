@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include "common/alignment.h"
@@ -24,6 +25,7 @@
 #include "common/settings.h"
 #include "common/string_util.h"
 #include "core/core.h"
+#include "core/det_mode.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/patch_manager.h"
@@ -627,10 +629,9 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
 
     code_size += patch_ctx.GetTotalPatchSize();
 
+    const std::optional<u32> seed = Core::Det::RngSeed();
     std::uintptr_t aslr_offset =
-        ((::Settings::values.rng_seed_enabled.GetValue() ? ::Settings::values.rng_seed.GetValue()
-                                                         : Common::Random::Random64(0))
-         << 12) &
+        ((seed ? u64{*seed} : Common::Random::Random64(0)) << 12) &
         0xfff000;
     if (const auto pinned = system.TakeFreshBootCodeAslrOffset(metadata.GetTitleID())) {
         struct CodeBounds {
@@ -674,7 +675,8 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
                          bounds.region_end > bounds.code_base &&
                          code_size_u64 <= bounds.region_end - bounds.code_base &&
                          *pinned <= bounds.region_end - bounds.code_base - code_size_u64 &&
-                         *pinned <= static_cast<u64>(std::numeric_limits<std::uintptr_t>::max());
+                         std::cmp_less_equal(*pinned,
+                                             std::numeric_limits<std::uintptr_t>::max());
         if (valid_pin && bounds.is_39bit) {
             using Type = Kernel::KAddressSpaceInfo::Type;
             const u64 layout_program_id = metadata.GetTitleID();

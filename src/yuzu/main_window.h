@@ -36,8 +36,8 @@
 #include "qt_common/config/qt_config.h"
 #include "qt_common/qt_common.h"
 #include "qt_common/util/game.h"
+#include "yuzu/crash_report.h"
 #include "yuzu/hotkeys.h"
-#include "yuzu/user_data_migration.h"
 
 #ifdef __unix__
 #include <QDBusObjectPath>
@@ -74,12 +74,14 @@ class QHBoxLayout;
 class WaitTreeWidget;
 class PerformanceOverlay;
 class ShaderStatusOverlay;
+class TitleBar;
 #ifdef HAS_RESHADE
 class ConfigurePostProcessing;
 #endif
 enum class GameListOpenTarget;
 enum class DumpRomFSTarget;
 class GameListPlaceholder;
+struct QuickStartResult;
 
 class QtAmiiboSettingsDialog;
 class QtControllerSelectorDialog;
@@ -282,10 +284,15 @@ private:
     void UpdateMenuState();
 
     void SetupPrepareForSleep();
+    void ShowQuickStart();
+    void ApplyQuickStartResult(const QuickStartResult& result);
+    void ApplyQuickStartController(const QString& device_id);
 
     void PreventOSSleep();
     void AllowOSSleep();
 
+    Core::SystemResultStatus LoadSystem(const std::string& path,
+                                        Service::AM::FrontendAppletParameters& params);
     bool LoadROM(const QString& filename, Service::AM::FrontendAppletParameters params,
                  const std::optional<std::filesystem::path>& pending_savestate = std::nullopt,
                  bool strict_savestate = false);
@@ -318,6 +325,8 @@ private:
     void closeEvent(QCloseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void moveEvent(QMoveEvent* event) override;
+
+    void SetupWindowDecoration();
 
     std::string CreateTASFramesString(
         std::array<size_t, InputCommon::TasInput::PLAYER_NUMBER> frames) const;
@@ -355,6 +364,7 @@ private slots:
     void OnMenuReportCompatibility();
     void OnOpenModsPage();
     void OnOpenUserHandbook();
+    void OnQuickStart();
 
     void OnGameListLoadFile(QString game_path, u64 program_id);
     void OnGameListOpenFolder(u64 program_id, GameListOpenTarget target,
@@ -405,6 +415,10 @@ private slots:
     void OnOpenSDMCFolder();
     void OnOpenModFolder();
     void OnOpenLogFolder();
+    void OnReportBug();
+    void OnSentCrashReports();
+    void ProcessPendingCrashReports();
+    void OnFreezeTick();
     void OnVerifyInstalledContents();
     void OnInstallFirmware();
     void OnInstallFirmwareFromZIP();
@@ -450,9 +464,6 @@ private slots:
     void OnCreateHomeMenuApplicationMenuShortcut();
     void OnCaptureScreenshot();
     void OnCheckFirmwareDecryption(bool prompt = true);
-#ifdef __unix__
-    void OnCheckGraphicsBackend();
-#endif
     void OnLanguageChanged(const QString& locale);
     void OnMouseActivity();
     bool OnShutdownBegin();
@@ -469,6 +480,7 @@ private slots:
 
 private:
     void OpenConfigureDialog(bool select_profiles);
+    void ReloadAfterImport();
     void RestartEmulator();
     bool LaunchRestartedInstance();
     bool PrepareNxWrite();
@@ -514,6 +526,8 @@ private:
                                   std::optional<u64> expected_stop_count = std::nullopt);
     void StartSaveStateTask(bool is_save, const std::filesystem::path& path, bool was_running);
     bool ConfirmShutdownGame();
+    void StartFreezeSession();
+    void ResetFreezeWait();
 
     QString GetTasStateDescription() const;
     bool CreateShortcutMessagesGUI(QWidget* parent, int imsg, const QString& game_title);
@@ -587,10 +601,12 @@ private:
     QElapsedTimer session_timer;
     QColor theme_window_color;
     bool updating_theme = false;
+    TitleBar* title_bar = nullptr;
+    QWidget* menu_bar_container = nullptr;
+    bool custom_window_decoration = false;
 
     QString m_fpsSuffix{};
 
-    UserDataMigrator user_data_migrator;
     std::unique_ptr<QtConfig> config;
     QFileSystemWatcher* controls_reload_watcher = nullptr;
     bool controls_reload_queued = false;
@@ -602,12 +618,14 @@ private:
     bool close_confirming = false;
     bool restart_pending = false;
 
-    void MaybeStartMcpServer(bool cli_enable, std::optional<u16> cli_port, bool cli_allow_writes);
+    void MaybeStartMcpServer(bool cli_enable, std::optional<std::string> cli_address,
+                             std::optional<u16> cli_port, bool cli_allow_writes);
 #ifdef YUZU_ENABLE_MCP
     void StartMcpServer();
     void StopMcpServer();
-    void ApplyMcpSettings(bool old_enabled, u16 old_port, const std::string& old_token,
-                          bool old_writes);
+    void ApplyMcpSettings(bool old_enabled, const std::string& old_address, u16 old_port,
+                          const std::string& old_token, bool old_writes);
+    [[nodiscard]] QString McpUrl(const char* path) const;
     void SetupMcpMenu();
     void UpdateMcpMenu();
     void UpdateMcpStatusLabel();
@@ -620,6 +638,7 @@ private:
     std::unique_ptr<QtMcpHost> mcp_host;
     std::unique_ptr<Mcp::Server> mcp_server;
     bool mcp_stopping = false;
+    std::optional<std::string> mcp_cli_address;
     std::optional<u16> mcp_cli_port;
     bool mcp_cli_allow_writes = false;
     std::string mcp_last_error;
@@ -641,6 +660,19 @@ private:
 #endif
     QTimer mouse_hide_timer;
     QTimer update_input_timer;
+    QTimer freeze_timer;
+    CrashReports::SessionFacts crash_facts;
+    s64 freeze_session_start_ns{};
+    s64 freeze_build_start_ns{};
+    s64 freeze_last_present_ns{};
+    u64 freeze_last_count{};
+    bool freeze_ever_presented{};
+    bool freeze_recorded{};
+    bool freeze_build_active{};
+    bool crash_prompt_active{};
+    bool crash_prompt_scheduled{};
+    bool manual_report_active{};
+    std::string last_load_failure_reason;
 
     QActionGroup* game_size_actions;
     QActionGroup* savestate_slot_group = nullptr;

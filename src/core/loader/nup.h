@@ -46,6 +46,7 @@ public:
     ResultStatus ReadAddOnContent(std::vector<std::pair<u64, u32>>& out_content) override;
     ResultStatus ReadControlData(FileSys::NACP& control) override;
     ResultStatus ReadNSOModules(Modules& modules) override;
+    void CancelReads() override;
 
 private:
     [[nodiscard]] u64 AddonApplicationId() const;
@@ -57,6 +58,7 @@ private:
     std::unique_ptr<FileSys::NACP> nacp_file;
     FileSys::VirtualFile icon_file;
     u64 base_title_id{};
+    u64 upgrade_program_id{};
     std::string display_version;
     std::string title_override;
     bool has_program{};

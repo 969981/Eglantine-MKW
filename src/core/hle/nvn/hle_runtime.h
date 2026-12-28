@@ -55,6 +55,7 @@ public:
                   bool observer = false);
 
     [[nodiscard]] VideoCommon::Nvn::Recorder* ReadyScalarRecorder(Core::System& system);
+    void PublishSubmittedWork(Core::System& system);
 
     void Run(Kernel::Svc::ThreadContext& ctx, VideoCommon::Nvn::GuestMemory& memory,
              VideoCommon::Nvn::Recorder& recorder, Handler handler);
@@ -72,6 +73,9 @@ public:
     [[nodiscard]] bool HasFailed() const {
         return failed.load(std::memory_order_acquire);
     }
+    [[nodiscard]] bool PublishWaitAbandoned() const {
+        return publish_wait_abandoned.load(std::memory_order_acquire);
+    }
 
     [[nodiscard]] u32 CallsInProgress() const {
         return calls_in_progress.load(std::memory_order_acquire);
@@ -87,6 +91,9 @@ public:
                    u64 queue_finish_seq = 0, u64 fence_seq = 0);
     void SetWaitHook(WaitHook hook) {
         wait_hook = std::move(hook);
+    }
+    void SetWakeHook(std::function<void()> hook) {
+        wake_hook = std::move(hook);
     }
 
     DeviceState device;
@@ -104,8 +111,12 @@ public:
         u32 first_height{};
         u64 last_display_ns{};
         u64 last_display_period_ns{};
+        u64 last_lead_ns{};
+        u64 extra_lead_ns{};
+        u32 limited_presents{};
         s32 displayed_slot{-1};
         u64 avail_ns[4]{};
+        u64 acquire_sync[4]{};
     };
     std::mutex window_mutex;
     std::map<u64, WindowState> windows;
@@ -157,11 +168,13 @@ private:
     std::atomic<bool> created{};
     std::atomic<bool> stopped{false};
     std::atomic<bool> failed{false};
+    std::atomic<bool> publish_wait_abandoned{false};
     std::unique_ptr<VideoCommon::Nvn::GuestMemory> memory;
     std::unique_ptr<VideoCommon::Nvn::SinkGate> gate;
     std::unique_ptr<VideoCommon::Nvn::Recorder> recorder;
     Kernel::KernelCore* kernel{};
     WaitHook wait_hook;
+    std::function<void()> wake_hook;
     std::mutex heartbeat_mutex;
     std::jthread heartbeat;
     void HeartbeatLoop(std::stop_token token);
@@ -205,6 +218,14 @@ void RestoreTextureBindings(const std::vector<TextureBindingEntry>& entries);
 void RestoreEventStorage(const std::vector<EventStorageEntry>& entries);
 void RestorePoolTable(const std::vector<PoolTableEntry>& entries);
 void RestoreWindowHdrRequest(Call& c, u64 window, u32 color_space);
+
+enum class WindowSyncWait {
+    Ready,
+    Released,
+    Expired,
+};
+
+[[nodiscard]] WindowSyncWait WaitWindowSync(Call& c, u64 sync, std::chrono::nanoseconds timeout);
 [[nodiscard]] u32 NextDlssNetworkHandle();
 void RaiseNextDlssNetworkHandle(u32 at_least);
 

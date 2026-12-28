@@ -3,7 +3,7 @@
 ## Source paths
 
 - Resources and storage: `src/video_core/renderer_vulkan/nvn/nvn_resources.cpp`,
-  `nvn_storage.cpp`, `nvn_storage_pressure.h`, `nvn_upload.cpp`,
+  `nvn_storage.cpp`, `nvn_storage_pressure.h`, `nvn_memory_policy.h`, `nvn_upload.cpp`,
   `nvn_upload.h`, `nvn_host_import.cpp`, `nvn_host_import.h`,
   `nvn_pool_mirror.cpp`, `nvn_pool_mirror.h`, `nvn_write_back.cpp`,
   `nvn_write_back.h`, `nvn_alias_gpu.cpp`, `nvn_gpu_writes.h`,
@@ -12,13 +12,16 @@
   `nvn_texture_layout.h`, `nvn_format.cpp`, `nvn_format.h`, `nvn_scaled_copy.cpp`,
   `nvn_scaled_copy.h`, `nvn_untile_gpu.cpp`, `nvn_untile_gpu.h`, `nvn_untile_staging.h`,
   `nvn_astc_gpu.cpp`, `nvn_astc_gpu.h`, `nvn_bc_encode.cpp`,
-  `nvn_bc_encode.h`, `nvn_sampler_aniso.h`
+  `nvn_bc_encode.h`, `nvn_standin_upgrade.cpp`, `nvn_standin_upgrade.h`, `nvn_sampler_aniso.h`
 - Sparse and virtual memory: `nvn_sparse.cpp`, `nvn_sparse.h`,
   `nvn_sparse_layout.cpp`, `nvn_sparse_layout.h`, `nvn_sparse_writes.h`
 - Uniform snapshot replay: `nvn_uniform_snapshot.cpp`,
   `nvn_uniform_snapshot.h`, `src/video_core/nvn/uniform_snapshot.*`
 - Shared guest memory and layouts: `src/video_core/nvn/guest_memory.h`,
   `guest_layouts.h`, `state_layouts.h`, `records` in `src/video_core/nvn/`
+- Save-state GPU contents: `src/video_core/renderer_vulkan/nvn/nvn_save_state.cpp`
+  captures and restores pools, textures and sparse tiles with the
+  `src/video_core/nvn/gpu_contents.*` encoding
 - Context integration: `nvn_context.cpp`, `nvn_exec.cpp`, `DESIGN.md`
   sections on memory pools, mirrors, textures, virtual pools and write-back
 
@@ -59,6 +62,8 @@ Overlap and change scans (`StorageNeedsCommands`, `ResolveOverlaps`) walk
   decode, CPU/GPU visibility, host writes, sparse residency, aliases, scaled
   same-format and cross-format texture copies, view-format overrides and mirror
   paths.
+- `src/tests/nvn/memory_policy.cpp`: `[nvn][nvn-memory-policy]` low video memory rules.
+- `src/tests/nvn/standin_upgrade.cpp`: `[nvn][standin-upgrade]` BC7 upgrade pacing.
 - `src/tests/nvn/astc_bc.cpp`: `[nvn]` and `[nvn][nvn-bc-mips]` GPU ASTC
   stand-in, BC format rules, block edges, mip tails, encoding/decoding on GPU,
   smart BC classifier, BC4/BC5 swizzles and optional encoder base SPIR-V case.
@@ -177,6 +182,9 @@ per `docs/Build.mdx`.
 - ASTC/BC encoder tests can skip while CPU fallback tests pass; report both.
 - GPU mirror/write-back tests use headless single-device contexts and do not
   replace bounded game visual checks for every title.
+- `nvn_save_state.cpp` has no direct replay test for capture and restore of GPU
+  contents; its page encoding is covered by `src/tests/nvn/gpu_contents.cpp`,
+  listed in `recorder-queue-sync.md`.
 - Hidden stress/bench/filter tests are opt-in and not part of the public
   `[nvn]` filter result.
 

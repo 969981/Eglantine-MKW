@@ -744,7 +744,7 @@ struct MacroJITx64Impl final : public Xbyak::CodeGenerator, public DynamicCached
     std::span<const u32> code;
 };
 
-void MacroJITx64Impl::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, std::span<const u32> parameters, u32 method) {
+[[clang::no_sanitize("function")]] void MacroJITx64Impl::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, std::span<const u32> parameters, u32 method) {
     ASSERT_OR_EXECUTE(program != nullptr, { return; });
     JITState state{};
     state.maxwell3d = &maxwell3d;
@@ -1470,6 +1470,26 @@ void MacroEngine::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u
         }
         if (!result.success) {
             native_execution_failed = true;
+            if (static bool logged{};
+                !logged && method == 0x1e7) {
+                logged = true;
+                std::string detail;
+                const u32 first = result.pc > 8 ? result.pc - 8 : 0;
+                for (u32 pc = first; pc < result.pc + 16 && pc * 3 + 2 < native_code.size();
+                     ++pc) {
+                    const auto d = TuringMacroInterpreter::Decode(
+                        {native_code[pc * 3 + 2], native_code[pc * 3 + 1], native_code[pc * 3]});
+                    detail += fmt::format(
+                        "\n  pc={:#x} end={} op={}/{} imm={:#x}/{:#x} dst={}/{} a={}/{} "
+                        "b={}/{} out={}/{} emit={}/{}",
+                        pc, d.end, d.op[0], d.op[1], d.imm[0], d.imm[1], d.dst[0], d.dst[1],
+                        d.src_a[0], d.src_a[1], d.src_b[0], d.src_b[1], d.out_method[0],
+                        d.out_method[1], d.out_emit[0], d.out_emit[1]);
+                }
+                LOG_ERROR(HW_GPU,
+                          "Native MME failure detail: start={:#x} pc={:#x} params=[{}] code:{}",
+                          method, result.pc, fmt::join(parameters, ","), detail);
+            }
             if (static const bool diagnostics = std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS") != nullptr;
                 diagnostics) {
                 std::ofstream dump("native-mme-" + std::to_string(method) + ".bin", std::ios::binary);

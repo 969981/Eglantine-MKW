@@ -756,6 +756,35 @@ TEST_CASE("NVN layout reports unsupported handle words", "[nvn][shaders]") {
     CHECK(layout.binding_count == 8);
 }
 
+TEST_CASE("NVN layout marks storage texel buffers used by image atomics", "[nvn][shaders]") {
+    Shader::Info info;
+    info.image_buffer_descriptors.push_back({.format = Shader::ImageFormat::R32_UINT,
+                                             .is_written = true,
+                                             .is_read = true,
+                                             .is_integer = true,
+                                             .cbuf_index = HandleBank,
+                                             .cbuf_offset = 0x120,
+                                             .count = 1,
+                                             .size_shift = 0,
+                                             .is_atomic = true});
+    info.image_buffer_descriptors.push_back({.format = Shader::ImageFormat::R32_UINT,
+                                             .is_written = true,
+                                             .is_read = false,
+                                             .is_integer = true,
+                                             .cbuf_index = HandleBank,
+                                             .cbuf_offset = 0x128,
+                                             .count = 1,
+                                             .size_shift = 0});
+    const StageInfo stages[] = {{ShaderStage::Fragment, info}};
+    const auto layout = BuildDescriptorLayout(stages);
+    INFO(DescribeLayout(layout));
+    REQUIRE(layout.bindings.size() == 2);
+    CHECK(layout.bindings[0].kind == DescriptorKind::StorageTexelBuffer);
+    CHECK(layout.bindings[0].is_atomic_target);
+    CHECK(layout.bindings[1].kind == DescriptorKind::StorageTexelBuffer);
+    CHECK_FALSE(layout.bindings[1].is_atomic_target);
+}
+
 TEST_CASE("NVN layout resolves textures whose handle is a program", "[nvn][shaders]") {
     Shader::Info info;
     info.handle_programs.push_back({static_cast<u32>(Shader::HandleOp::Immediate), 8U});
@@ -1069,7 +1098,7 @@ TEST_CASE("NVN geometry after tessellation takes its input from the domain",
                    Shader::InputTopology::Triangles);
 }
 
-TEST_CASE("NVN layout rejects ambiguous uniform-buffer handle pairs", "[nvn][shaders]") {
+TEST_CASE("NVN layout keeps both words of a uniform-buffer handle pair", "[nvn][shaders]") {
     Shader::Info info;
     info.texture_descriptors.push_back({Shader::TextureType::Color2D, false, false, false, true, 3,
                                         0x10, 0, 4, 0x20, 0, 1, 0});
@@ -1079,9 +1108,44 @@ TEST_CASE("NVN layout rejects ambiguous uniform-buffer handle pairs", "[nvn][sha
     const auto layout = BuildDescriptorLayout(stages);
     INFO(DescribeLayout(layout));
     REQUIRE(layout.bindings.size() == 2);
-    CHECK_FALSE(layout.bindings[0].supported);
-    CHECK(layout.bindings[0].issue.find("type key ambiguous") != std::string::npos);
+    CHECK(layout.bindings[0].supported);
+    CHECK(layout.bindings[0].texture.source == HandleSource::UniformBuffer);
+    CHECK(layout.bindings[0].texture.bank == 3);
+    CHECK(layout.bindings[0].texture.byte_offset == 0x10);
+    CHECK(layout.bindings[0].sampler.source == HandleSource::UniformBuffer);
+    CHECK(layout.bindings[0].sampler.bank == 4);
+    CHECK(layout.bindings[0].sampler.byte_offset == 0x20);
     CHECK(layout.bindings[1].supported);
+}
+
+TEST_CASE("NVN layout rejects a uniform-buffer handle pair with an integer sampled type",
+          "[nvn][shaders]") {
+    Shader::Info info;
+    info.texture_descriptors.push_back({Shader::TextureType::Color2D, false, false, true, true, 3,
+                                        0x10, 0, 4, 0x20, 0, 1, 0});
+    const StageInfo stages[] = {{ShaderStage::Fragment, info}};
+    const auto layout = BuildDescriptorLayout(stages);
+    INFO(DescribeLayout(layout));
+    REQUIRE(layout.bindings.size() == 1);
+    CHECK_FALSE(layout.bindings[0].supported);
+    CHECK(layout.bindings[0].issue.find("integer sampled type") != std::string::npos);
+    CHECK(layout.bindings[0].texture.source == HandleSource::None);
+    CHECK(layout.bindings[0].sampler.source == HandleSource::None);
+}
+
+TEST_CASE("NVN layout keeps the sampler word of a uniform-buffer handle array fixed",
+          "[nvn][shaders]") {
+    Shader::Info info;
+    info.texture_descriptors.push_back({Shader::TextureType::Color2D, false, false, false, true, 3,
+                                        0x10, 0, 4, 0x20, 0, 4, 3});
+    const StageInfo stages[] = {{ShaderStage::Fragment, info}};
+    const auto layout = BuildDescriptorLayout(stages);
+    INFO(DescribeLayout(layout));
+    REQUIRE(layout.bindings.size() == 1);
+    const DescriptorBinding& binding = layout.bindings[0];
+    CHECK(binding.supported);
+    CHECK(HandleElement(binding.texture, 2).byte_offset == 0x10 + 2 * 8);
+    CHECK(HandleElement(binding.sampler, 2).byte_offset == 0x20);
 }
 
 TEST_CASE("NVN environment reserves the last handle key", "[nvn][shaders]") {

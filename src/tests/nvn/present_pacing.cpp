@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 
+#include <array>
 #include <chrono>
 
 #include <catch2/catch_test_macros.hpp>
@@ -57,6 +58,33 @@ TEST_CASE("NVN present pacing: a fixed cap holds the present at the cap's period
                 PaceMode::None);
         REQUIRE(PlanPresentPacing({.frame_rate_cap = 30, .speed_limit_percent = 0}).mode ==
                 PaceMode::None);
+    }
+}
+
+TEST_CASE("NVN present pacing: a cap above 60 raises the emulated display rate", "[nvn][present]") {
+    using Core::NvnHle::DisplayPeriodNs;
+    using Core::NvnHle::EmulatedDisplayHz;
+    SECTION("only for a game that presents every refresh") {
+        REQUIRE(EmulatedDisplayHz(120, 1, false, false) == 120);
+        REQUIRE(EmulatedDisplayHz(90, 1, false, false) == 90);
+        REQUIRE(EmulatedDisplayHz(120, 2, false, false) == 60);
+        REQUIRE(EmulatedDisplayHz(120, 0, false, false) == 60);
+    }
+    SECTION("never for a fixed-step game or a video") {
+        REQUIRE(EmulatedDisplayHz(120, 1, true, false) == 60);
+        REQUIRE(EmulatedDisplayHz(120, 1, false, true) == 60);
+    }
+    SECTION("a cap of 60 or less, and Auto, keep the console's rate") {
+        REQUIRE(EmulatedDisplayHz(0, 1, false, false) == 60);
+        REQUIRE(EmulatedDisplayHz(30, 1, false, false) == 60);
+        REQUIRE(EmulatedDisplayHz(60, 1, false, false) == 60);
+    }
+    SECTION("the slot period and the present interval follow it") {
+        REQUIRE(DisplayPeriodNs(60) == 16'666'667);
+        REQUIRE(DisplayPeriodNs(120) == 8'333'333);
+        const auto plan = PlanPresentPacing({.display_hz = 120, .frame_rate_cap = 120});
+        REQUIRE(plan.mode == PaceMode::Interval);
+        REQUIRE(plan.interval == nanoseconds{8'333'333});
     }
 }
 
@@ -192,6 +220,17 @@ TEST_CASE("NVN short Mario Kart queues can feed a pending fence earlier", "[nvn]
     CHECK(BusySubmitDelayUs(false, 4) == 4000);
 }
 
+TEST_CASE("NVN an idle GPU gets the next piece sooner", "[nvn][mkw]") {
+    using Vulkan::Nvn::IdleSubmitDue;
+    CHECK_FALSE(IdleSubmitDue(1999, 2000, false, false));
+    CHECK(IdleSubmitDue(2000, 2000, false, false));
+    CHECK_FALSE(IdleSubmitDue(2999, 2000, true, false));
+    CHECK(IdleSubmitDue(3000, 2000, true, false));
+    CHECK_FALSE(IdleSubmitDue(2999, 2000, false, true));
+    CHECK(IdleSubmitDue(3000, 2000, false, true));
+    CHECK_FALSE(IdleSubmitDue(100000, 0, false, false));
+}
+
 TEST_CASE("NVN early submits maintain overlap without frequent splits of passes and shadows",
           "[nvn][mkw]") {
     using Vulkan::Nvn::CoalescedEarlySubmitDue;
@@ -229,4 +268,66 @@ TEST_CASE("NVN present depth limit: EDEN_NX2_MAX_FRAMES_IN_FLIGHT parsing", "[nv
     REQUIRE(ParseMaxFramesInFlight("99") == Core::NvnHle::PresentDepthLimit::MaxDepth);
     REQUIRE(ParseMaxFramesInFlight("self") == 0u);
     REQUIRE_FALSE(ParseMaxFramesInFlight("Self").has_value());
+}
+
+TEST_CASE("NVN window slots: a sync takes the oldest texture before the display frees it",
+          "[nvn][present]") {
+    using namespace Core::NvnHle;
+    const std::array slots{
+        WindowSlotRelease{.seq = 7, .release_ns = SlotOnDisplay},
+        WindowSlotRelease{.seq = 5, .release_ns = 2000},
+        WindowSlotRelease{.acquired = true, .seq = 3, .release_ns = 0},
+    };
+    const auto with_sync = ChooseWindowSlot(slots, 7, 500, true);
+    CHECK(with_sync.slot == 1);
+    CHECK_FALSE(WindowSlotReleased(slots[1], 7, 500));
+    CHECK_FALSE(WindowSlotReleased(slots[1], 4, 2000));
+    CHECK(WindowSlotReleased(slots[1], 5, 2000));
+
+    const auto without_sync = ChooseWindowSlot(slots, 7, 500, false);
+    CHECK(without_sync.slot == -1);
+    CHECK(without_sync.wait_ns == 1500);
+    CHECK(ChooseWindowSlot(slots, 7, 2000, false).slot == 1);
+    CHECK(ChooseWindowSlot(slots, 4, 2000, false).slot == -1);
+}
+
+TEST_CASE("NVN window slots: a removed lead over the display shrinks to nothing",
+          "[nvn][present]") {
+    using namespace Core::NvnHle;
+    CHECK(ReleaseWithExtraLead(1000, 1000, 160, 2, 0) == 1000);
+    CHECK(ReleaseWithExtraLead(1000, 1000, 160, 2, 160) == 840);
+    CHECK(ReleaseWithExtraLead(1000, 1000, 160, 2, 40) == 960);
+    CHECK(ReleaseWithExtraLead(700, 1000, 160, 2, 40) == 700);
+    CHECK(ReleaseWithExtraLead(1160, 1000, 160, 1, 160) == 1000);
+    CHECK(ReleaseWithExtraLead(50, 50, 160, 2, 160) == 0);
+    u64 extra = 160;
+    for (u32 i = 0; i < WindowLeadSteps; ++i) {
+        CHECK(extra > 0);
+        extra = WindowLeadAfterPresent(extra, 160);
+    }
+    CHECK(extra == 0);
+    CHECK(WindowLeadAfterPresent(5, 0) == 4);
+    CHECK(ExtraLeadAfterSwitch(320, 160, 3, 2) == 160);
+    CHECK(ExtraLeadAfterSwitch(200, 160, 3, 2) == 40);
+    CHECK(ExtraLeadAfterSwitch(160, 160, 3, 2) == 0);
+    CHECK(ExtraLeadAfterSwitch(0, 160, 3, 2) == 0);
+    CHECK(ExtraLeadAfterSwitch(480, 160, 4, 2) == 320);
+    CHECK(ExtraLeadAfterSwitch(900, 160, 3, 2) == 160);
+    CHECK(ExtraLeadAfterSwitch(320, 160, 2, 3) == 0);
+    CHECK(ReleaseWithinLead(0, 1000, 160, 3) == 840);
+    CHECK(ReleaseWithinLead(840, 1000, 160, 3) == 840);
+    CHECK(ReleaseWithinLead(900, 1000, 160, 3) == 900);
+    CHECK(ReleaseWithinLead(0, 1000, 160, 1) == 1160);
+    CHECK(ReleaseWithinLead(0, 50, 160, 4) == 0);
+}
+
+TEST_CASE("NVN window slots: the texture on display has no known release", "[nvn][present]") {
+    using namespace Core::NvnHle;
+    const std::array slots{
+        WindowSlotRelease{.seq = 7, .release_ns = SlotOnDisplay},
+        WindowSlotRelease{.acquired = true, .seq = 6, .release_ns = 0},
+    };
+    const auto choice = ChooseWindowSlot(slots, 7, 500, true);
+    CHECK(choice.slot == -1);
+    CHECK(choice.wait_ns == ~u64{0});
 }

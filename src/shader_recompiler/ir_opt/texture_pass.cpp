@@ -8,6 +8,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <map>
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
@@ -258,7 +259,7 @@ std::optional<u32> DescriptorStrideShift(const IR::U32& dynamic_offset) {
         if (!stride.IsImmediate() || !std::has_single_bit(stride.U32())) {
             return std::nullopt;
         }
-        shift = std::countr_zero(stride.U32());
+        shift = static_cast<u32>(std::countr_zero(stride.U32()));
     }
     if (shift < DESCRIPTOR_SIZE_SHIFT || shift >= 31) {
         return std::nullopt;
@@ -507,6 +508,11 @@ static inline u32 GetTextureHandleCached(Environment& env, const ConstBufferAddr
 static inline TextureType ReadTextureTypeCached(Environment& env, const ConstBufferAddr& cbuf) {
     if (cbuf.handle_program != ~0U) return TextureType::Color2D;
     return env.ReadTextureType(GetTextureHandleCached(env, cbuf));
+}
+static inline bool IsTextureTypeCached(Environment& env, const ConstBufferAddr& cbuf,
+                                       TextureType type) {
+    if (cbuf.handle_program != ~0U) return type == TextureType::Color2D;
+    return env.IsTextureType(GetTextureHandleCached(env, cbuf), type);
 }
 static inline TexturePixelFormat ReadTexturePixelFormatCached(Environment& env,
                                                                 const ConstBufferAddr& cbuf) {
@@ -1232,6 +1238,29 @@ std::optional<u32> TryGetConstant(IR::Value& value, Environment& env) {
     return ReadCbufCached(env, index_number, offset_number);
 }
 
+bool IsStaticWordExpression(const IR::Value& value, int depth = 4) {
+    const IR::Value resolved{value.Resolve()};
+    if (resolved.IsImmediate()) {
+        return true;
+    }
+    if (depth == 0) {
+        return false;
+    }
+    const IR::Inst* const inst{resolved.InstRecursive()};
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::GetCbufU32:
+        return inst->Arg(0).IsImmediate() && inst->Arg(1).IsImmediate();
+    case IR::Opcode::BitwiseAnd32:
+    case IR::Opcode::BitwiseOr32:
+    case IR::Opcode::ShiftLeftLogical32:
+    case IR::Opcode::ShiftRightLogical32:
+        return IsStaticWordExpression(inst->Arg(0), depth - 1) &&
+               IsStaticWordExpression(inst->Arg(1), depth - 1);
+    default:
+        return false;
+    }
+}
+
 std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block) {
     switch (inst->GetOpcode()) {
     default:
@@ -1264,6 +1293,32 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
             .count = lhs->count,
             .has_secondary = true,
         };
+    }
+    case IR::Opcode::SelectU32: {
+        if (!IsStaticWordExpression(inst->Arg(1)) || !IsStaticWordExpression(inst->Arg(2))) {
+            return std::nullopt;
+        }
+        const auto arm = [&](size_t index) -> std::optional<ConstBufferAddr> {
+            const IR::Inst* const source{inst->Arg(index).TryInstRecursive()};
+            return source ? TryGetConstBuffer(source, env, host_info, block) : std::nullopt;
+        };
+        std::optional pair{arm(1)};
+        std::optional word{arm(2)};
+        if (!pair || !word) {
+            return std::nullopt;
+        }
+        if (!pair->has_secondary) {
+            std::swap(pair, word);
+        }
+        if (!pair->has_secondary || pair->count > 1 || word->has_secondary || word->count > 1) {
+            return std::nullopt;
+        }
+        const bool is_primary{word->index == pair->index && word->offset == pair->offset &&
+                              word->shift_left == pair->shift_left};
+        const bool is_secondary{word->index == pair->secondary_index &&
+                                word->offset == pair->secondary_offset &&
+                                word->shift_left == pair->secondary_shift_left};
+        return is_primary || is_secondary ? pair : std::nullopt;
     }
     case IR::Opcode::ShiftLeftLogical32: {
         const IR::Value shift{inst->Arg(1)};
@@ -1553,6 +1608,7 @@ public:
         image_buffer_descriptors[index].is_written |= desc.is_written;
         image_buffer_descriptors[index].is_read |= desc.is_read;
         image_buffer_descriptors[index].is_integer |= desc.is_integer;
+        image_buffer_descriptors[index].is_atomic |= desc.is_atomic;
         return index;
     }
 
@@ -1741,6 +1797,20 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                 texture_inst.inst->Flags<IR::TextureInstInfo>().type.Value());
         }
     }
+    using CbufHandle = std::tuple<u32, u32, bool, u32, u32, u32>;
+    const auto cbuf_handle{[](const ConstBufferAddr& cbuf) {
+        return CbufHandle{cbuf.index,           cbuf.offset,           cbuf.has_secondary,
+                          cbuf.secondary_index, cbuf.secondary_offset, cbuf.handle_program};
+    }};
+    std::map<CbufHandle, TextureType> cbuf_handle_types;
+    for (const TextureInst& texture_inst : to_replace) {
+        const IR::Opcode opcode{IndexedInstruction(*texture_inst.inst)};
+        const TextureType type{texture_inst.inst->Flags<IR::TextureInstInfo>().type.Value()};
+        if (!IsStorageImageOpcode(opcode) && type != TextureType::Color1D &&
+            type != TextureType::Buffer) {
+            cbuf_handle_types.try_emplace(cbuf_handle(texture_inst.cbuf), type);
+        }
+    }
     for (TextureInst& texture_inst : to_replace) {
         IR::Inst* const inst{texture_inst.inst};
         inst->ReplaceOpcode(IndexedInstruction(*inst));
@@ -1760,6 +1830,9 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
             } else if (const auto it{handle_program_types.find(cbuf.handle_program)};
                 it != handle_program_types.end()) {
                 flags.type.Assign(it->second);
+            } else if (const auto cbuf_it{cbuf_handle_types.find(cbuf_handle(cbuf))};
+                       cbuf_it != cbuf_handle_types.end()) {
+                flags.type.Assign(cbuf_it->second);
             } else {
                 flags.type.Assign(ReadTextureTypeCached(env, cbuf));
             }
@@ -1772,7 +1845,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
             }
             is_rect_sample =
                 (!host_info.runtime_rectangle_sampling || program.stage == Stage::Compute) &&
-                !cbuf.bindless && ReadTextureTypeCached(env, cbuf) == TextureType::Color2DRect;
+                !cbuf.bindless && IsTextureTypeCached(env, cbuf, TextureType::Color2DRect);
             break;
         case IR::Opcode::ImageFetch:
             if (flags.type == TextureType::Color2D || flags.type == TextureType::Color2DRect ||
@@ -1784,7 +1857,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
             if (flags.type != TextureType::Color1D) {
                 break;
             }
-            if (!cbuf.bindless && ReadTextureTypeCached(env, cbuf) == TextureType::Buffer) {
+            if (!cbuf.bindless && IsTextureTypeCached(env, cbuf, TextureType::Buffer)) {
                 flags.type.Assign(TextureType::Buffer);
             }
             break;
@@ -1830,6 +1903,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                     .count = count,
                     .size_shift = size_shift,
                     .handle_program = cbuf.handle_program,
+                    .is_atomic = is_written && is_read,
                 });
             } else {
                 index = descriptors.Add(ImageDescriptor{

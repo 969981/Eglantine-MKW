@@ -13,11 +13,13 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "tests/nvn/hle_rig.h"
 #include "video_core/nvn/record.h"
 #include "video_core/nvn/sink.h"
 #include "video_core/nvn/uniform_snapshot.h"
+#include "video_core/renderer_vulkan/nvn/nvn_uniform_snapshot.h"
 
 namespace {
 
@@ -227,6 +229,18 @@ public:
             }
         }
     }
+    bool SupportsDisarmWritten() const override {
+        return can_disarm;
+    }
+    void DisarmWritten(u64 id, u64 va, u64 size, std::vector<std::pair<u64, u64>>& runs) override {
+        const size_t first = runs.size();
+        TakeWritten(id, va, size, runs);
+        for (size_t i = first; i < runs.size(); ++i) {
+            for (u64 page = runs[i].first >> 12; page < runs[i].second >> 12; ++page) {
+                armed.erase(page);
+            }
+        }
+    }
     std::shared_ptr<const std::atomic<u64>> WriteEpoch(u64) override {
         return use_peek_and_epoch ? write_epoch : nullptr;
     }
@@ -237,6 +251,7 @@ public:
     }
 
     bool use_peek_and_epoch{};
+    bool can_disarm{};
     size_t arm_calls{};
     size_t take_calls{};
     size_t peek_calls{};
@@ -473,4 +488,134 @@ TEST_CASE("nvn uniform snapshot: PeekWritten avoids intra-frame re-arm and rearm
     ++cpu.presents;
     cpu.last_rearm_presents = cpu.presents;
     CHECK(capture() == nullptr);
+}
+
+TEST_CASE("nvn uniform snapshot: pages rewritten every few frames stay writable between probes",
+          "[nvn]") {
+    constexpr u64 B = TrackingMemory::BASE;
+    const u64 interval = GENERATE(u64{1}, u64{2}, u64{3});
+    CAPTURE(interval);
+    TrackingMemory memory;
+    memory.use_peek_and_epoch = true;
+    memory.can_disarm = true;
+    UniformSnapshotPools pools{{B, UniformSnapshotPool{B + 0x100000}}};
+    UniformSnapshotCpuPages cpu;
+    UniformSnapshotShared shared;
+    shared.Reset(UniformSnapshotMode::Strict);
+    UniformSnapshotScratch scratch;
+    UniformSnapshotTotals totals;
+    const auto lists = BindList({{B + 0x1000, 0x100}});
+    const auto capture = [&] {
+        return CaptureUniformSnapshot(lists, pools, cpu, shared, memory, 0, scratch, totals);
+    };
+    const auto present = [&] {
+        RearmUniformSnapshotPools(pools, cpu, memory, scratch.runs, cpu.presents + 1);
+        ++cpu.presents;
+        cpu.last_rearm_presents = cpu.presents;
+    };
+
+    CHECK(capture() == nullptr);
+    for (u64 frame = 0; frame < 300; ++frame) {
+        if (frame % interval == 0) {
+            const u8 value = static_cast<u8>(frame / interval + 1);
+            memory.Fill(B + 0x1000, 0x100, value);
+            const auto snapshot = capture();
+            REQUIRE(snapshot != nullptr);
+            REQUIRE(snapshot->bytes[0] == value);
+        }
+        present();
+    }
+    CHECK(memory.write_epoch->load() < 16);
+
+    for (u64 frame = 0; frame < UNIFORM_SNAPSHOT_PROBE_SLOTS + 2; ++frame) {
+        present();
+    }
+    CHECK(capture() == nullptr);
+    memory.Fill(B + 0x1000, 0x100, 0xee);
+    const auto again = capture();
+    REQUIRE(again != nullptr);
+    CHECK(again->bytes[0] == 0xee);
+}
+
+TEST_CASE("nvn uniform snapshot: the write log stays bounded without snapshots", "[nvn]") {
+    constexpr u64 WRITES_PER_SUBMISSION = 64;
+    constexpr u64 IN_FLIGHT = 3;
+    constexpr u64 SUBMISSIONS = 2000;
+    Vulkan::Nvn::UniformSnapshotTracker tracker;
+    tracker.Arrive(1, 0);
+    tracker.Leave(1, 0);
+    size_t most = 0;
+    for (u64 seq = 2; seq < SUBMISSIONS; ++seq) {
+        tracker.NoteCompleted(seq > IN_FLIGHT ? seq - IN_FLIGHT : 0);
+        for (u64 i = 0; i < WRITES_PER_SUBMISSION; ++i) {
+            tracker.NoteWrite(UBO + i * 0x2000, UBO + i * 0x2000 + 0x100, seq);
+        }
+        most = (std::max)(most, tracker.TrackedWrites());
+    }
+    CHECK(most <= 4096);
+}
+
+TEST_CASE("nvn uniform snapshot: a waiting snapshot keeps the writes it may need", "[nvn]") {
+    constexpr u64 WRITES = 5000;
+    auto snapshot = std::make_shared<UniformSnapshot>();
+    snapshot->ranges.push_back({UBO, UBO + 0x100, 0});
+    snapshot->bytes.resize(0x100);
+    snapshot->completed_seq = 1;
+    Vulkan::Nvn::UniformSnapshotTracker tracker;
+    tracker.Arrive(2, 1);
+    tracker.Arrive(4, 1);
+    tracker.Leave(2, 1);
+    tracker.NoteWrite(UBO, UBO + 0x100, 3);
+    tracker.NoteCompleted(100);
+    for (u64 i = 0; i < WRITES; ++i) {
+        tracker.NoteWrite(FAR_UBO + i * 0x2000, FAR_UBO + i * 0x2000 + 0x100, 5);
+    }
+    Vulkan::Nvn::UniformSnapshotView view;
+    view.Reset(snapshot.get(), 4);
+    tracker.Activate(view);
+    CHECK(view.Find(UBO, 0x100) == Vulkan::Nvn::UniformSnapshotView::npos);
+    tracker.Deactivate(view);
+    tracker.Leave(4, 1);
+}
+
+TEST_CASE("nvn uniform snapshot: a page forgotten after a GPU write is noted again", "[nvn]") {
+    auto& shared = SharedUniformSnapshot();
+    const UniformSnapshotMode mode = shared.Mode();
+    shared.Reset(UniformSnapshotMode::Strict);
+    Vulkan::Nvn::UniformSnapshotTracker tracker;
+    tracker.Arrive(1, 0);
+    tracker.NoteWrite(UBO, UBO + 0x10, 1);
+    tracker.NoteWrite(UBO + 0x20, UBO + 0x30, 1);
+    CHECK(shared.Runs() == 1);
+    shared.Forget(UBO, UBO + 0x1000);
+    CHECK(shared.Runs() == 0);
+    tracker.NoteWrite(UBO + 0x20, UBO + 0x30, 2);
+    CHECK(shared.Runs() == 1);
+    tracker.Leave(1, 0);
+    shared.Reset(mode);
+}
+
+TEST_CASE("nvn uniform snapshot: a missing range stays missing until the next snapshot", "[nvn]") {
+    UniformSnapshot snapshot;
+    snapshot.ranges.push_back({UBO, UBO + 0x100, 0});
+    snapshot.ranges.push_back({UBO + 0x1000, UBO + 0x1100, 0x100});
+    snapshot.bytes.resize(0x200);
+    constexpr size_t npos = Vulkan::Nvn::UniformSnapshotView::npos;
+    Vulkan::Nvn::UniformSnapshotView view;
+    CHECK(view.Epoch() != 0);
+    view.Reset(&snapshot, 1);
+    const u64 epoch = view.Epoch();
+    CHECK(view.Find(UBO + 0x800, 0x100) == npos);
+    CHECK(view.Find(UBO, 0x100) != npos);
+    const std::vector<u8> data(0x2000, u8{7});
+    view.Layer(UBO, data.data(), data.size());
+    CHECK(view.Find(UBO + 0x800, 0x100) == npos);
+    view.Drop(UBO, UBO + 0x100);
+    CHECK(view.Find(UBO, 0x100) == npos);
+    view.DropAll();
+    CHECK(view.Find(UBO + 0x1000, 0x100) == npos);
+    CHECK(view.Epoch() == epoch);
+    view.Reset(&snapshot, 2);
+    CHECK(view.Epoch() != epoch);
+    CHECK(view.Find(UBO, 0x100) != npos);
 }

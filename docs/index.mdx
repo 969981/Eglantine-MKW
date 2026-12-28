@@ -32,6 +32,12 @@ This documentation includes user guides, build instructions, development guideli
 | [Development Guidelines](./Development) | Development practices |
 | [Qt UI Verification](./developer/qt-ui-verification) | Isolated Qt Widgets tests, evidence, and the verification skill |
 | [NVN verification](./developer/nvn-verification) | NVN HLE, recorder, and Vulkan replay tests, feature map, and platform matrix |
+| [Formal verification](./developer/formal-verification) | Models that try every order of events, and how they stay in step with the code |
+| [Crash report server](./developer/crash-reports-server) | Opt-in crash report API, schema validation, GDPR retention, and hosting |
+| [Set up the local checks](./developer/local-checks) | What to install so errors for other platforms show up before you push |
+| [Portability check](./developer/portability-check) | Find compile errors for other platforms before a push |
+| [Agent guard](./developer/agent-guard) | Make agents fix the errors and warnings in their own changes before they finish |
+| [Knowledge check](./developer/knowledge-check) | Find paths, links, tags and switches in the documentation that no longer exist |
 | [Dependencies](./Deps) | Project dependencies |
 | [Debug Guidelines](./Debug) | Includes [RenderDoc guidance](./Debug#renderdoc) |
 | [CPM - CMake Package Manager](./CPMUtil) | CPM instructions |
@@ -40,13 +46,16 @@ This documentation includes user guides, build instructions, development guideli
 | [Driver Bugs](./DriverBugs) | Known driver issues |
 | [Building Older Commits](./build/OlderCommits) | Older revision builds |
 | [Design Overview](./DesignOverview) | System architecture |
+| [Modernization baseline](./developer/modernization-baseline) | Modernization audits, gates and build baseline |
 | [Icons](./developer/icons) | UI glyph set and theme tinting |
 | [Dynarmic](./dynarmic/README.mdx) | ARM dynamic recompiler |
 | [HOS Kernel](./HosKernel) | Operating system kernel |
 | [NX2 Debug MCP](./nx2/debug-mcp) | NX2 debugging via MCP |
 | [NX2 Benchmarks](./nx2/benchmarks) | Replay save routes and compare GPU paths with recorded performance overlays |
+| [NX2 Fix Proofs](./nx2/fix-proofs) | Show that a fix removes a visual, performance or crash bug |
 | [NX2 Benchmark Save Bank](./nx2/save-bank) | Save export layout and downloads |
 | [NX2 Emulated Bindless Table](./nx2/bindless-table) | Run-time texture handles on the emulated GPU path |
+| [NX2 Separate Texture Array Set](./nx2/separate-texture-arrays) | Retained descriptor set for large graphics texture arrays |
 | [Architecture Decision Records](./adr/README) | Decisions that used to live in code comments |
 | [Switchbrew references](./developer/switchbrew) | Where HLE behaviour comes from on Switchbrew and libnx |
 | [NX2 Determinism Log](./nx2/determinism-log) | Per-present state hashes and SVC/IPC traces to compare two runs; deterministic single-core mode |
@@ -55,11 +64,16 @@ This documentation includes user guides, build instructions, development guideli
 
 | Resource | Description |
 | --- | --- |
+| [Launch Arguments and Flags](./EnvFlags) | Every launch argument and environment variable |
+| [Crash Reports](./user/CrashReports) | Opt-in anonymized crash, freeze and launch-failure reports |
 | [Quick Start](./user/QuickStart) | Get started with Eglantine |
+| [First Launch](./user/FirstRun) | Visual guide to the desktop Quick Start window and data import |
 | [Basics](./user/Basics) | Basic concepts |
 | [Save States](./user/SaveStates) | Saving, loading, slots, and hotkeys |
 | [Architecture](./user/Architectures) | CPU/GPU architectures |
 | [Controllers](./user/Controllers) | Input configuration |
+| [Switch 2 Controllers](./user/Switch2Controllers) | Native Switch 2 BLE/USB, optical mouse, 9-axis gyro, and HD Rumble 2 |
+| [Testing Switch 2 on macOS & Linux](./user/TESTING_MACOS_LINUX) | 5-minute cross-platform tester checklist, udev rules, and macOS/Linux setup |
 | [Graphics](./user/Graphics) | Graphics settings and features |
 | [Performance](./user/Performance) | Shader caches, pacing, and frame rate |
 | [GPU Troubleshooting](./user/GpuTroubleshooting) | Driver and rendering problems |
@@ -98,6 +112,7 @@ This documentation includes user guides, build instructions, development guideli
 | --- | --- |
 | [AI and LLM Usage](./policies/AI) | AI usage policy |
 | [Coding guidelines](./policies/Coding) | Coding guidance |
+| [Corrections](./policies/Corrections) | Repeated corrections and the check that enforces each |
 
 ## External Resources
 

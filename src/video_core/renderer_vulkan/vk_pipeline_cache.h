@@ -180,7 +180,7 @@ private:
                                                   bool is_indexed) noexcept;
 
     void RecordSkippedGeometry(bool is_indexed, const GraphicsPipeline* pipeline) noexcept;
-    [[nodiscard]] bool OneTimeColorDraw() noexcept;
+    [[nodiscard]] bool OneTimeColorDraw() const noexcept;
     [[nodiscard]] bool ShouldSkipDepthOnlyGeometry(bool is_indexed,
                                                     const GraphicsPipeline& pipeline) noexcept;
     void ClearSkippedGeometryIfDrawn(bool is_indexed) noexcept;
@@ -246,6 +246,16 @@ private:
         std::span<Shader::Environment* const> envs, PipelineStatistics* statistics,
         bool build_in_parallel, bool native_turing = false, bool parallel_stages = false,
         bool new_pipeline = false);
+
+    std::unique_ptr<GraphicsPipeline> CreateWorkerGraphicsPipeline(
+        ShaderPools& pools, const GraphicsPipelineCacheKey& key,
+        std::span<Shader::Environment* const> envs, PipelineStatistics* statistics,
+        bool native_turing = false);
+
+    ComputePipelineCacheEntry CreateWorkerComputePipeline(ShaderPools& pools,
+                                                          const ComputePipelineCacheKey& key,
+                                                          Shader::Environment& env,
+                                                          PipelineStatistics* statistics);
 
     void RunInParallel(size_t count, const std::function<void(size_t)>& task);
 

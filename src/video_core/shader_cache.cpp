@@ -40,6 +40,10 @@ namespace VideoCommon {
 
 void ShaderCache::InvalidateRegion(VAddr addr, size_t size) {
     std::scoped_lock lock{invalidation_mutex};
+    if (!page_filter.Any(addr, size)) {
+        RemovePendingShaders();
+        return;
+    }
     InvalidatePagesInRegion(addr, size);
     RemovePendingShaders();
 }
@@ -49,6 +53,12 @@ void ShaderCache::InvalidateRegions(std::span<const std::pair<DAddr, size_t>> se
         return;
     }
     std::scoped_lock lock{invalidation_mutex};
+    if (!std::ranges::any_of(sequences, [this](const auto& range) {
+            return page_filter.Any(range.first, range.second);
+        })) {
+        RemovePendingShaders();
+        return;
+    }
     for (const auto& [addr, size] : sequences) {
         InvalidatePagesInRegion(addr, size);
     }

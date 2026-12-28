@@ -9,14 +9,19 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
+#include "common/crash_record.h"
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
 #include <utility>
@@ -27,10 +32,15 @@
 #include "common/assert.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
+#include "common/env_gate.h"
+#include "common/frame_stats.h"
+#include "common/game_ids.h"
 #include "common/literals.h"
+#include "common/memory_detect.h"
 #include <ranges>
 #include "common/settings.h"
 #include "common/settings_enums.h"
+#include "common/thread.h"
 #include "shader_recompiler/bindless_table.h"
 #include "video_core/vulkan_common/nsight_aftermath_tracker.h"
 #include "video_core/vulkan_common/vma.h"
@@ -794,8 +804,151 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     InitializeGPULogging();
 }
 
+namespace {
+std::atomic<PFN_vkAllocateMemory> allocate_memory{};
+std::atomic<PFN_vkFreeMemory> free_memory{};
+std::atomic<u64> memory_calls{};
+
+void NoteMemoryCall(const char* what, u64 bytes, u32 type,
+                    std::chrono::steady_clock::time_point start) {
+    const u64 calls = memory_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    const auto ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - start)
+                        .count();
+    if (ms >= 4.0) {
+        LOG_INFO(Render_Vulkan,
+                 "slow memory call: {} {} KiB of type {} in {:.1f} ms ({} calls so far)", what,
+                 bytes >> 10, type, ms, calls);
+    }
+}
+
+void FreeMemoryNow(VkDevice device, VkDeviceMemory memory,
+                   const VkAllocationCallbacks* callbacks) {
+    const auto start = std::chrono::steady_clock::now();
+    free_memory.load(std::memory_order_relaxed)(device, memory, callbacks);
+    NoteMemoryCall("freed", 0, 0, start);
+}
+
+class MemoryReleaser {
+public:
+    static MemoryReleaser& Get() {
+        static MemoryReleaser* const instance = new MemoryReleaser;
+        return *instance;
+    }
+
+    void NoteAllocation(VkDeviceMemory memory, u64 bytes) {
+        std::scoped_lock lock{mutex};
+        sizes.insert_or_assign(memory, bytes);
+    }
+
+    void Release(VkDevice device, VkDeviceMemory memory) {
+        {
+            std::scoped_lock lock{mutex};
+            if (const auto it = sizes.find(memory); it != sizes.end()) {
+                waiting_bytes += it->second;
+                sizes.erase(it);
+            }
+            if (!started) {
+                started = true;
+                std::thread([this] { Run(); }).detach();
+            }
+            waiting.push_back({device, memory});
+        }
+        work.notify_one();
+    }
+
+    bool Drain(u64 allowed_bytes = 0) {
+        std::unique_lock lock{mutex};
+        if ((waiting.empty() && !busy) || (allowed_bytes != 0 && waiting_bytes <= allowed_bytes)) {
+            return false;
+        }
+        idle.wait(lock, [this] { return waiting.empty() && !busy; });
+        return true;
+    }
+
+private:
+    struct Entry {
+        VkDevice device;
+        VkDeviceMemory memory;
+    };
+
+    void Run() {
+        Common::SetCurrentThreadName("VkMemoryFree");
+        std::vector<Entry> batch;
+        std::unique_lock lock{mutex};
+        while (true) {
+            work.wait(lock, [this] { return !waiting.empty(); });
+            batch.swap(waiting);
+            busy = true;
+            lock.unlock();
+            for (const Entry& entry : batch) {
+                FreeMemoryNow(entry.device, entry.memory, nullptr);
+            }
+            batch.clear();
+            lock.lock();
+            busy = false;
+            if (waiting.empty()) {
+                waiting_bytes = 0;
+                idle.notify_all();
+            }
+        }
+    }
+
+    std::mutex mutex;
+    std::condition_variable work;
+    std::condition_variable idle;
+    std::vector<Entry> waiting;
+    std::unordered_map<VkDeviceMemory, u64> sizes;
+    u64 waiting_bytes{};
+    bool busy{};
+    bool started{};
+};
+
+VKAPI_ATTR VkResult VKAPI_CALL TimedAllocateMemory(VkDevice device,
+                                                   const VkMemoryAllocateInfo* info,
+                                                   const VkAllocationCallbacks* callbacks,
+                                                   VkDeviceMemory* memory) {
+    const Common::FrameStats::Scope stall{Common::FrameStats::Cause::VramAllocate};
+    const auto start = std::chrono::steady_clock::now();
+    const auto allocate = allocate_memory.load(std::memory_order_relaxed);
+    constexpr u64 MAX_WAITING_BYTES = u64{64} << 20;
+    auto& releaser = MemoryReleaser::Get();
+    releaser.Drain(MAX_WAITING_BYTES);
+    VkResult result = allocate(device, info, callbacks, memory);
+    if (result != VK_SUCCESS && releaser.Drain()) {
+        result = allocate(device, info, callbacks, memory);
+    }
+    if (result == VK_SUCCESS) {
+        releaser.NoteAllocation(*memory, info->allocationSize);
+    }
+    NoteMemoryCall("allocated", info->allocationSize, info->memoryTypeIndex, start);
+    return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL TimedFreeMemory(VkDevice device, VkDeviceMemory memory,
+                                           const VkAllocationCallbacks* callbacks) {
+    const Common::FrameStats::Scope stall{Common::FrameStats::Cause::VramFree};
+    if (callbacks == nullptr && memory != VK_NULL_HANDLE) {
+        MemoryReleaser::Get().Release(device, memory);
+        return;
+    }
+    FreeMemoryNow(device, memory, callbacks);
+}
+
+}
+
 VmaAllocator Device::CreateAllocator(bool externally_synchronized) const {
     VmaVulkanFunctions functions{};
+    const auto allocate = reinterpret_cast<PFN_vkAllocateMemory>(
+        dld.vkGetDeviceProcAddr(*logical, "vkAllocateMemory"));
+    const auto release = reinterpret_cast<PFN_vkFreeMemory>(
+        dld.vkGetDeviceProcAddr(*logical, "vkFreeMemory"));
+    if (allocate != nullptr && release != nullptr) {
+        allocate_memory.store(allocate, std::memory_order_relaxed);
+        free_memory.store(release, std::memory_order_relaxed);
+        functions.vkAllocateMemory = TimedAllocateMemory;
+        functions.vkFreeMemory = TimedFreeMemory;
+    }
     functions.vkGetInstanceProcAddr = dld.vkGetInstanceProcAddr;
     functions.vkGetDeviceProcAddr = dld.vkGetDeviceProcAddr;
 
@@ -856,6 +1009,7 @@ Device::~Device() {
         }
     }
     vmaDestroyAllocator(allocator);
+    MemoryReleaser::Get().Drain();
 }
 
 VmaPool Device::GetSeparatePool(SeparatePool kind, u32 memory_type,
@@ -1006,6 +1160,8 @@ VkFormat Device::GetSupportedFormat(VkFormat wanted_format, VkFormatFeatureFlags
 
 void Device::ReportLoss() const {
     LOG_CRITICAL(Render_Vulkan, "Device loss occurred!");
+    Common::CrashRecord::WriteHere(Common::CrashRecord::Kind::DeviceLost,
+                                   std::source_location::current(), "device_lost");
 
     std::this_thread::sleep_for(std::chrono::seconds{15});
 }
@@ -1484,6 +1640,17 @@ void Device::RemoveUnsuitableExtensions() {
     RemoveExtensionFeatureIfUnsuitable(extensions.depth_clip_control, features.depth_clip_control,
                                        VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
 
+    extensions.depth_clip_enable = features.depth_clip_enable.depthClipEnable;
+    RemoveExtensionFeatureIfUnsuitable(extensions.depth_clip_enable, features.depth_clip_enable,
+                                       VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+
+    if (const char* const value = std::getenv("EDEN_NX2_NV_GEOMETRY_PASSTHROUGH");
+        value != nullptr && std::string_view{value} == "0") {
+        RemoveExtension(extensions.geometry_shader_passthrough,
+                        VK_NV_GEOMETRY_SHADER_PASSTHROUGH_EXTENSION_NAME);
+        RemoveExtension(extensions.viewport_array2, VK_NV_VIEWPORT_ARRAY2_EXTENSION_NAME);
+    }
+
     extensions.descriptor_buffer = features.descriptor_buffer.descriptorBuffer &&
                                    std::getenv("EDEN_NX2_NO_DESCRIPTOR_BUFFER") == nullptr;
     RemoveExtensionFeatureIfUnsuitable(extensions.descriptor_buffer, features.descriptor_buffer,
@@ -1651,6 +1818,12 @@ void Device::RemoveUnsuitableExtensions() {
         LOG_INFO(Render_Vulkan, "Task/mesh shaders set to the compute fallback: "
                                 "VK_EXT_mesh_shader disabled");
         extensions.mesh_shader = false;
+    } else if (extensions.mesh_shader && mesh_mode == Settings::MeshShaderMode::Auto &&
+               mesh_driver == VK_DRIVER_ID_AMD_PROPRIETARY &&
+               Settings::GetCurrentProgramID() == Common::GameIds::MarioKartWorldProgramId &&
+               Settings::ResolveNvnHle().hle && Common::EnvGate("EGLANTINE_AMD_NATIVE_MESH")) {
+        LOG_INFO(Render_Vulkan, "AMD driver: keeping native task/mesh shaders for Mario Kart "
+                                "World (EGLANTINE_AMD_NATIVE_MESH=0 turns them off)");
     } else if (extensions.mesh_shader && mesh_mode == Settings::MeshShaderMode::Auto &&
                amd_task_on_compute_queue) {
         LOG_INFO(Render_Vulkan, "AMD driver: VK_EXT_mesh_shader disabled, task/mesh draws use the "
@@ -1935,11 +2108,15 @@ void Device::CollectPhysicalMemoryInfo() {
         const VkMemoryHeap& main = mem_properties.memoryHeaps[main_heap];
         u64 heap_size = mem_properties.memoryHeaps[element].size;
         if (is_heap_local) {
-            if ((main.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0 || heap_size > main.size) {
+            if (!is_integrated &&
+                ((main.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0 || heap_size > main.size)) {
                 main_heap = element;
             }
             heap_size = limit(heap_size);
             local_memory += heap_size;
+        }
+        if (is_integrated && heap_size > limit(main.size)) {
+            main_heap = element;
         }
         if (extensions.memory_budget) {
             device_initial_usage += budget.heapUsage[element];
@@ -1951,8 +2128,20 @@ void Device::CollectPhysicalMemoryInfo() {
     }
     if (is_integrated) {
         const s64 available_memory = static_cast<s64>(device_access_memory - device_initial_usage);
-        const u64 memory_size = Settings::values.vram_usage_mode.GetValue() == Settings::VramUsageMode::Aggressive ? 6_GiB : 4_GiB;
-        device_access_memory = static_cast<u64>(std::max<s64>(std::min<s64>(available_memory - 8_GiB, memory_size), std::min<s64>(local_memory, memory_size)));
+        const u64 host_ram = Common::GetMemInfo().TotalPhysicalMemory;
+        const bool aggressive =
+            Settings::values.vram_usage_mode.GetValue() == Settings::VramUsageMode::Aggressive;
+        u64 memory_size = aggressive ? 6_GiB : 4_GiB;
+        if (host_ram != 0 && host_ram <= 10_GiB) {
+            memory_size = aggressive ? 2_GiB : 1536_MiB;
+        } else if (host_ram != 0 && host_ram <= 18_GiB) {
+            memory_size = aggressive ? 3_GiB : 2304_MiB;
+        }
+        const s64 system_share = available_memory > static_cast<s64>(8_GiB)
+                                     ? available_memory - static_cast<s64>(8_GiB)
+                                     : (available_memory * 3) / 4;
+        device_access_memory = static_cast<u64>(std::max<s64>(
+            std::min<s64>(system_share, memory_size), std::min<s64>(local_memory, memory_size)));
     } else {
         const u64 reserve_memory = Settings::GetVramReserve(device_access_memory);
         device_access_memory -= reserve_memory;

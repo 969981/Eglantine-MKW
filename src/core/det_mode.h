@@ -31,6 +31,10 @@ inline bool ModeActive() {
 
 std::optional<s64> WallSeconds(Core::System& system);
 
+std::optional<u32> RngSeed();
+
+std::chrono::steady_clock::time_point PacingNow(Core::System& system);
+
 void ActivateMode(bool multicore);
 
 void Shutdown();
@@ -45,6 +49,8 @@ std::optional<std::chrono::steady_clock::time_point> BoundaryDeadline();
 
 void NoteBoundaryStall();
 
+std::chrono::milliseconds StallTimeout();
+
 u64 NextThreadSeed();
 
 bool HostRequestQueued(const void* request, u64 client_thread_id);
@@ -58,6 +64,8 @@ u32 HostRequestsInFlight();
 bool HostRequestsUnresolved();
 
 bool RepliesHeld();
+
+bool HostInterruptedHold();
 
 void ServiceHeldReplies(Core::System& system);
 

@@ -17,9 +17,9 @@
 namespace VideoCommon::ShaderWarm {
 
 
-constexpr u32 WarmCacheVersion = 50;
+constexpr u32 WarmCacheVersion = 51;
 
-constexpr u32 WarmBuilderVersion = 6;
+constexpr u32 WarmBuilderVersion = 7;
 
 using ComputeKey = std::array<u8, 24>;
 

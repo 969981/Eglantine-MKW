@@ -31,6 +31,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/frame_stats.h"
 #include "common/alignment.h"
 #include "common/div_ceil.h"
 #include "common/frame_capture_list.h"
@@ -59,6 +60,7 @@
 #include "core/hle/kernel/k_memory_manager.h"
 #include "core/hle/kernel/k_page_group.h"
 #include "core/hle/kernel/k_resource_limit.h"
+#include "core/hle/kernel/k_scoped_resource_reservation.h"
 #include "core/hle/kernel/k_server_session.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/kernel/k_hardware_timer.h"
@@ -115,13 +117,22 @@ inline std::chrono::steady_clock::time_point MkwMovieNow(Core::System& system) {
 
 template <class T>
 inline Kernel::KClientSession* CreateRawSession(Core::System& system, HLERequestContext& ctx,
-                                                std::shared_ptr<T> iface) {
+                                                std::shared_ptr<T> iface, Result& result) {
     auto& kernel = system.Kernel();
-    ASSERT(Kernel::GetCurrentProcess(kernel).GetResourceLimit()->Reserve(
-        kernel, Kernel::LimitableResource::SessionCountMax, 1));
+    Kernel::KScopedResourceReservation reservation{
+        kernel, &Kernel::GetCurrentProcess(kernel), Kernel::LimitableResource::SessionCountMax};
+    if (!reservation.Succeeded()) {
+        result = Kernel::ResultLimitReached;
+        return nullptr;
+    }
 
     auto* session = Kernel::KSession::Create(kernel);
+    if (session == nullptr) {
+        result = Kernel::ResultOutOfResource;
+        return nullptr;
+    }
     session->Initialize(kernel, nullptr, 0);
+    reservation.Commit();
     Kernel::KSession::Register(kernel, session);
 
     auto manager =
@@ -151,7 +162,17 @@ inline void TipcHandshake(HLERequestContext& ctx, std::string_view session) {
 
 template <class T>
 inline void ReturnRawSession(Core::System& system, HLERequestContext& ctx, std::shared_ptr<T> iface) {
-    auto* client = CreateRawSession(system, ctx, std::move(iface));
+    Result result = ResultSuccess;
+    auto* client = CreateRawSession(system, ctx, std::move(iface), result);
+    if (client == nullptr) {
+        IPC::ResponseBuilder rb{ctx, 2};
+        if (ctx.IsTipc()) {
+            rb.PushRaw<u32>(result.raw);
+        } else {
+            rb.Push(result);
+        }
+        return;
+    }
     IPC::ResponseBuilder rb{ctx, 2, 1, 0};
     rb.Push(ResultSuccess);
     rb.PushCopyObjects(ctx, *client);
@@ -1765,6 +1786,8 @@ struct Nx2NativeObjects {
         bool window_pool{};
         bool decoder{};
         bool gpu_read{};
+        bool pitch_frame{};
+        std::shared_ptr<std::mutex> decoder_mutex;
         u32 gpu_maps{};
         bool mapped_here{};
     };
@@ -1773,6 +1796,12 @@ struct Nx2NativeObjects {
     std::map<u32, Image> images;
     u32 next_memory{1};
     u32 next_image{1};
+
+    std::shared_ptr<std::mutex> DecoderMutex(u32 id) {
+        std::scoped_lock lk{mutex};
+        const auto image = images.find(id);
+        return image != images.end() ? image->second.decoder_mutex : nullptr;
+    }
 };
 
 inline std::optional<Nx2NativeImageInfo> Nx2DescribeNativeImage(Nx2NativeObjects& objects,
@@ -1966,6 +1995,29 @@ inline Nx2DecoderImageLayout Nx2CalculateDecoderImageLayout(const u32* preferenc
     layout.size = layout.chroma_offset +
                   (nv12 ? layout.pitch * Common::AlignUp((u64{layout.height} + 1) / 2, BlockRows) : 0);
     return layout;
+}
+
+inline void Nx2RelayoutDecoderImage(Core::System& system, u64 address,
+                                    const Nx2DecoderImageLayout& layout) {
+    if (layout.format == Tegra::Host1x::Nx2PictureFormat::Nv12 ||
+        system.ApplicationProcess() == nullptr) {
+        return;
+    }
+    auto& memory = system.ApplicationMemory();
+    std::vector<u8> linear(layout.size);
+    memory.ReadBlock(address, linear.data(), linear.size());
+    if (layout.format == Tegra::Host1x::Nx2PictureFormat::Bgra8) {
+        for (size_t i = 0; i + 3 < linear.size(); i += 4) {
+            std::swap(linear[i], linear[i + 2]);
+        }
+    }
+    std::vector<u8> tiled(layout.size);
+    Tegra::Texture::SwizzleTexture(tiled, linear, 4, static_cast<u32>(layout.pitch / 4),
+                                   layout.height, 1, 4, 0, 1, true);
+    memory.WriteBlock(address, tiled.data(), tiled.size());
+    if (const auto device = Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(address)) {
+        system.GPU().InvalidateRegion(*device, tiled.size());
+    }
 }
 
 class INx2Vi2Session final : public ServiceFramework<INx2Vi2Session> {
@@ -2186,13 +2238,15 @@ private:
         const bool ahead_start =
             frames_ahead_setting == 1 ||
             (frames_ahead_setting == -1 &&
-             app_program_id == Common::GameIds::XenobladeChronicles2ProgramId);
+             (app_program_id == Common::GameIds::XenobladeChronicles2ProgramId ||
+              app_program_id == Common::GameIds::HyruleWarriorsProgramId));
         int frames_ahead = Settings::GetDebugKnobAt(1) != ahead_start
                                ? 1
                                : (ahead_start ? -1 : frames_ahead_setting);
         if (frames_ahead == -1 && (app_program_id == Common::GameIds::DonkeyKongBananzaProgramId ||
                                    app_program_id == Common::GameIds::OcarinaOfTimeProgramId ||
-                                   app_program_id == Settings::SplatoonRaidersProgramId)) {
+                                   app_program_id == Common::GameIds::SplatoonRaidersProgramId ||
+                                   app_program_id == Common::GameIds::LegendsZAProgramId)) {
             frames_ahead = 0;
         }
         const auto entered = std::chrono::steady_clock::now();
@@ -2254,13 +2308,16 @@ private:
         }
         const auto paced = std::chrono::steady_clock::now();
         VideoCommon::Nx2Spikes::OnPresent(entered, waited, composited, paced);
+        Common::FrameStats::NoteGuestPresent(paced);
         Nx2Sampler::NotePresent();
         if (const auto* const process = system.ApplicationProcess(); process != nullptr) {
             if (const u64 address = process->GetOotDeltaAddress(); address != 0) {
                 system.ApplicationMemory().Write32(
-                    address, std::bit_cast<u32>(m_oot_frame_delta.Update(entered)));
+                    address,
+                    std::bit_cast<u32>(m_oot_frame_delta.Update(Core::Det::PacingNow(system))));
             }
-            m_frame_interval_driver.Update(system.ApplicationMemory(), *process, entered);
+            m_frame_interval_driver.Update(system.ApplicationMemory(), *process,
+                                           Core::Det::PacingNow(system));
         }
         {
             using us = std::chrono::microseconds;
@@ -3373,6 +3430,7 @@ public:
             m_writing = false;
             m_writing_completed = false;
             m_parameter_sets = std::move(state.parameter_sets);
+            m_setup.Restore(m_parameter_sets);
             m_registered = std::set<u32>(state.registered.begin(), state.registered.end());
             m_release_fences.clear();
             for (const auto& f : state.release_fences) {
@@ -3480,6 +3538,7 @@ private:
 
     static constexpr u32 NoSyncpoint = ~0U;
     static constexpr size_t MaxDecodedAhead = 2;
+    static constexpr std::chrono::milliseconds FeedAheadWait{60};
     static constexpr u32 HostSyncpoints = 192;
     static constexpr u32 MaxDroppedInARow = 30;
     static constexpr size_t MaxHeldForPacing = 2;
@@ -3528,6 +3587,7 @@ private:
     void Configure(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
         std::string codec;
+        Tegra::Host1x::VideoSetupData setup;
         std::span<const u8> name_buf;
         if (!ctx.BufferDescriptorA().empty()) {
             name_buf = ctx.ReadBufferA(0);
@@ -3540,6 +3600,9 @@ private:
                          strnlen(reinterpret_cast<const char*>(name_buf.data()), name_buf.size()));
         }
         if (!name_buf.empty()) {
+            if (setup.Configure(name_buf)) {
+                codec = "video/avc";
+            }
             if (codec.empty()) {
                 const std::string_view sv{reinterpret_cast<const char*>(name_buf.data()), name_buf.size()};
                 for (const auto& candidate : {"video/avc", "video/vp9", "video/vp8", "video/hevc"}) {
@@ -3555,13 +3618,17 @@ private:
             }
         }
         Log(ctx, "configure");
-        LOG_INFO(Service, "{} configure codec \"{}\" {}x{} rate {}", GetServiceName(), codec, w[5],
-                 w[6], w[7]);
+        LOG_INFO(Service, "{} configure codec \"{}\" {}x{} rate {}, {} parameter sets",
+                 GetServiceName(), codec, w[5], w[6], w[7], setup.Count());
         {
             std::scoped_lock lk{m_mutex};
             if (!codec.empty() && codec != m_codec) {
                 m_parameter_sets.clear();
             }
+            if (setup.Count() != 0) {
+                m_parameter_sets = setup.Sets();
+            }
+            m_setup = std::move(setup);
             m_codec = std::move(codec);
             m_width = w[5];
             m_height = w[6];
@@ -3964,6 +4031,7 @@ private:
             }
             if (m_flush) {
                 m_flush = false;
+                m_setup.Restart();
                 m_decoded.clear();
                 m_last_decoded_pts = 0;
                 m_frame_interval = 16'667;
@@ -4052,6 +4120,7 @@ private:
                              GetServiceName(), input.pts, m_keyframe_drops);
                 }
             }
+            m_setup.Apply(m_codec, input.data);
             if (!input.end && Core::SaveState::Enabled()) {
                 Tegra::Host1x::CollectVideoParameterSets(m_codec, input.data, m_parameter_sets);
             }
@@ -4062,9 +4131,30 @@ private:
                 LOG_INFO(Service, "{} empty codec, detected H.264 stream: using \"{}\"",
                          GetServiceName(), codec);
             }
+            const bool open_decoder = !decoder || decoder->Name() != codec;
+            u32 frame_threads = 1;
+            if (open_decoder && !Core::Det::ModeActive()) {
+                frame_threads = Tegra::Host1x::Nx2VideoDecoder::CpuFrameThreads(codec);
+                if (frame_threads > 1) {
+                    const auto fed_ahead = [&] {
+                        return m_inputs.Size() >= frame_threads + MaxDecodedAhead;
+                    };
+                    m_cv.wait_for(lk, FeedAheadWait, [&] {
+                        return m_quit || m_flush || !m_inputs.HasRoom() || fed_ahead();
+                    });
+                    if (m_quit || m_flush) {
+                        continue;
+                    }
+                    if (!fed_ahead()) {
+                        frame_threads = 1;
+                    }
+                }
+            }
             lk.unlock();
-            if (!decoder || decoder->Name() != codec) {
-                decoder = std::make_unique<Tegra::Host1x::Nx2VideoDecoder>(codec);
+            if (open_decoder) {
+                decoder = std::make_unique<Tegra::Host1x::Nx2VideoDecoder>(codec, frame_threads);
+                LOG_INFO(Service, "{} decodes \"{}\" with {} CPU frame threads", GetServiceName(),
+                         codec, frame_threads);
             }
             pictures.clear();
             decoder->Decode(input.data, input.pts, pictures);
@@ -4111,13 +4201,18 @@ private:
 
     std::pair<u32, u32> WriteImage(Tegra::Host1x::Nx2VideoDecoder* decoder, u32 image_id,
                                    const Decoded& frame, std::vector<u8>& bytes) {
+        const auto image_mutex = m_objects->DecoderMutex(image_id);
+        if (!image_mutex) {
+            return {m_width, m_height};
+        }
+        std::scoped_lock image_lock{*image_mutex};
         u64 address{};
         Nx2DecoderImageLayout layout{};
         bool block_linear{};
         {
             std::scoped_lock lk{m_objects->mutex};
             const auto image = m_objects->images.find(image_id);
-            if (image == m_objects->images.end()) {
+            if (image == m_objects->images.end() || image->second.decoder_mutex != image_mutex) {
                 return {m_width, m_height};
             }
             layout = Nx2CalculateDecoderImageLayout(image->second.preference.data());
@@ -4167,6 +4262,18 @@ private:
         }
         if (const auto device = Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(address)) {
             system.GPU().InvalidateRegion(*device, layout.size);
+        }
+        bool relayout = false;
+        if (layout.format != Tegra::Host1x::Nx2PictureFormat::Nv12) {
+            std::scoped_lock lk{m_objects->mutex};
+            if (const auto image = m_objects->images.find(image_id);
+                image != m_objects->images.end()) {
+                relayout = image->second.gpu_read;
+                image->second.pitch_frame = !relayout;
+            }
+        }
+        if (relayout) {
+            Nx2RelayoutDecoderImage(system, address, layout);
         }
         Core::NvnHle::Hle::Runtime::Instance().NotifyHostWrite(address, layout.size);
         return {width, height};
@@ -4243,6 +4350,7 @@ private:
     bool m_wait_keyframe{};
     u64 m_keyframe_drops{};
     std::vector<std::vector<u8>> m_parameter_sets;
+    Tegra::Host1x::VideoSetupData m_setup;
     static_assert(Tegra::Host1x::MaxVideoParameterSets ==
                       Core::SaveState::ServiceBlobs::Nx2VideoState::MaxParameterSets &&
                   Tegra::Host1x::MaxVideoParameterSetSize ==
@@ -4281,6 +4389,7 @@ public:
              "CalculateDecoderImagePoolBuffer"},
             {901, &INx2GraphicsSystemSession::Stub, "CreateVideoDecoderContext"},
             {902, &INx2GraphicsSystemSession::OpenVideoSession, "InitializeVideoDecoderContext"},
+            {903, &INx2GraphicsSystemSession::Stub, "DestroyVideoDecoderContext"},
             {905, &INx2GraphicsSystemSession::OpenVideoSession, "InitializeVideoDecoderContext2"},
             {906, &INx2GraphicsSystemSession::OpenVideoSession, "OpenVideoDecoderSessionWithVersion"},
             {1001, &INx2GraphicsSystemSession::Stub, "CreateVideoEncoderContext"},
@@ -4755,16 +4864,23 @@ private:
     }
 
     bool QueryDecoderImage(HLERequestContext& ctx, u32 handle) {
+        const auto image_mutex = m_objects->DecoderMutex(handle);
+        if (!image_mutex) {
+            return false;
+        }
+        std::scoped_lock image_lock{*image_mutex};
         const bool map = ctx.GetCommand() == 426;
         u64 address{};
         u64 size{};
         u64 offset{};
         u32 dimensions{};
         bool register_mapping = false;
+        u64 relayout_address{};
+        Nx2DecoderImageLayout relayout_layout{};
         {
             std::scoped_lock lk{m_objects->mutex};
             const auto image = m_objects->images.find(handle);
-            if (image == m_objects->images.end() || !image->second.decoder) {
+            if (image == m_objects->images.end() || image->second.decoder_mutex != image_mutex) {
                 return false;
             }
             const auto memory = m_objects->memories.find(image->second.memory);
@@ -4772,6 +4888,10 @@ private:
                 return false;
             }
             image->second.gpu_read = true;
+            if (std::exchange(image->second.pitch_frame, false)) {
+                relayout_address = memory->second.address + image->second.offset;
+                relayout_layout = Nx2CalculateDecoderImageLayout(image->second.preference.data());
+            }
             offset = image->second.offset;
             size = image->second.size;
             dimensions = image->second.preference[2];
@@ -4784,6 +4904,9 @@ private:
         }
         if (register_mapping) {
             Nvidia::Devices::Nx2GpuMemoryRegistry::Get().Register(address, size);
+        }
+        if (relayout_address != 0) {
+            Nx2RelayoutDecoderImage(system, relayout_address, relayout_layout);
         }
         LOG_INFO(Service, "nx2:gsv {} decoder image {} at {:#x}+{:#x}{}", ctx.GetCommand(), handle,
                  address, size, register_mapping ? ", mapped for the GPU" : "");
@@ -4813,6 +4936,11 @@ private:
     void UnmapNativeImage(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
         const u32 handle = w[2];
+        const auto image_mutex = m_objects->DecoderMutex(handle);
+        std::unique_lock<std::mutex> image_lock;
+        if (image_mutex) {
+            image_lock = std::unique_lock{*image_mutex};
+        }
         std::optional<std::pair<u64, u64>> unmap;
         {
             std::scoped_lock lk{m_objects->mutex};
@@ -4861,6 +4989,7 @@ private:
             image.size = layout.size;
             image.offset = layout.size * i;
             image.decoder = true;
+            image.decoder_mutex = std::make_shared<std::mutex>();
         }
         LOG_INFO(Service, "nx2:gsv 911 decoder images {}..{} code={} {}x{} in memory {}", first,
                  first + count - 1, layout.code, layout.width, layout.height, w[19]);
@@ -4897,6 +5026,11 @@ private:
 
     void DestroyNativeImage(HLERequestContext& ctx) {
         const u32 id = ctx.CommandBuffer()[2];
+        const auto image_mutex = m_objects->DecoderMutex(id);
+        std::unique_lock<std::mutex> image_lock;
+        if (image_mutex) {
+            image_lock = std::unique_lock{*image_mutex};
+        }
         std::optional<std::pair<u64, u64>> unmap;
         {
             std::scoped_lock lk{m_objects->mutex};

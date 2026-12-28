@@ -3,8 +3,14 @@
 
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
+#include <span>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "video_core/renderer_vulkan/nvn/nvn_draw_resources.h"
@@ -12,9 +18,44 @@
 
 namespace Vulkan::Nvn {
 
+inline void AppendBufferInfo(std::vector<VkDescriptorBufferInfo>& infos, VkBuffer buffer,
+                             VkDeviceSize offset, VkDeviceSize range) {
+    VkDescriptorBufferInfo& info = infos.emplace_back();
+    info.buffer = buffer;
+    info.offset = offset;
+    info.range = range;
+}
+
+struct ShortPipelineKey {
+    static constexpr size_t FIXED_BYTES = offsetof(GraphicsFixedState, attributes);
+
+    std::array<u64, GRAPHICS_STAGE_COUNT> programs;
+    std::array<u8, FIXED_BYTES> fixed;
+    decltype(GraphicsFixedState::vertex_types) vertex_types;
+    std::array<u8, sizeof(RenderPassKey)> targets;
+
+    [[nodiscard]] static ShortPipelineKey Make(
+        const GraphicsFixedState& state, const std::array<u64, GRAPHICS_STAGE_COUNT>& programs,
+        const RenderPassKey& targets) noexcept {
+        ShortPipelineKey key;
+        std::memset(&key, 0, sizeof(key));
+        key.programs = programs;
+        std::memcpy(key.fixed.data(), &state, FIXED_BYTES);
+        key.vertex_types = state.vertex_types;
+        std::memcpy(key.targets.data(), &targets, sizeof(targets));
+        return key;
+    }
+    [[nodiscard]] bool operator==(const ShortPipelineKey& other) const noexcept {
+        return std::memcmp(this, &other, sizeof(*this)) == 0;
+    }
+};
+static_assert(std::is_trivially_copyable_v<ShortPipelineKey>);
+static_assert(std::has_unique_object_representations_v<RenderPassKey>);
+
 struct DrawPlan {
     struct ImageUse {
         Storage* storage;
+        u32 next_image{};
         VkImageLayout layout;
         bool needs_contents{false};
         bool skip{false};
@@ -34,17 +75,18 @@ struct DrawPlan {
             return is_storage_image || layout == VK_IMAGE_LAYOUT_GENERAL;
         }
     };
+    u64 classified_revision{};
     struct RangeUse {
         static constexpr u32 NO_INFO = ~u32{0};
         Pool* pool;
         u64 offset;
         u64 size;
-        bool write;
-        bool shadowable{false};
         u32 info_index{NO_INFO};
-        bool redirected{false};
-        bool creates_mirror{false};
-        bool direct_imported{false};
+        bool write : 1 {};
+        bool shadowable : 1 {};
+        bool redirected : 1 {};
+        bool creates_mirror : 1 {};
+        bool direct_imported : 1 {};
         u8 shadow_index{0xFF};
     };
     struct ImageBinding {
@@ -85,12 +127,24 @@ struct DrawPlan {
     InFlight* flight{};
     std::vector<std::shared_ptr<Storage>> retained;
     std::vector<ImageUse> images;
-    u64 image_mask{};
+    std::array<u32, 64> image_heads{};
     std::vector<RangeUse> ranges;
+    size_t first_write{};
+    size_t write_end{};
+
+    [[nodiscard]] auto WriteSpan() const {
+        return std::span{ranges}.subspan(first_write, write_end - first_write);
+    }
+
+    [[nodiscard]] auto WriteSpan() {
+        return std::span{ranges}.subspan(first_write, write_end - first_write);
+    }
+
     std::vector<ImageBinding> bindings;
     std::vector<ImageDiagnostic> diagnostics;
     std::vector<FeedbackCopy> feedback;
     std::vector<UniformCopy> uniform_copies;
+    std::vector<std::pair<u64, u64>> gpu_written;
     VkDescriptorSet set{VK_NULL_HANDLE};
     bool graphics{true};
     bool read_only_depth{};
@@ -110,12 +164,14 @@ struct DrawPlan {
         flight = nullptr;
         retained.clear();
         images.clear();
-        image_mask = 0;
+        image_heads.fill(0);
         ranges.clear();
+        first_write = write_end = 0;
         bindings.clear();
         diagnostics.clear();
         feedback.clear();
         uniform_copies.clear();
+        gpu_written.clear();
         set = VK_NULL_HANDLE;
         read_only_depth = false;
         raw_global_writes = false;
@@ -130,67 +186,91 @@ struct DrawPlan {
         images_resolved = false;
         rescale_words.Clear();
     }
+    void BindImage(u32 index, u32 use_index, Texture* texture, const ViewKey& key,
+                   VkImageViewType dummy_type, bool is_image, bool scratch) {
+        ImageBinding& binding = bindings.emplace_back();
+        binding.index = index;
+        binding.use_index = use_index;
+        binding.texture = texture;
+        binding.key = key;
+        binding.dummy_type = dummy_type;
+        binding.is_image = is_image;
+        binding.scratch = scratch;
+    }
     u32 UseImage(const std::shared_ptr<Storage>& storage, VkImageLayout layout,
                   bool sample_only = false, bool write = false, bool write_only_image = false,
                   bool is_storage_img = false, VkFormat view_fmt = VK_FORMAT_UNDEFINED,
                   bool layout_only = false, bool from_bindless_prime = false) {
         image_writes |= write;
         tracked_images |= is_storage_img || layout == VK_IMAGE_LAYOUT_GENERAL;
-        const u64 bit = u64{1} << ((reinterpret_cast<uintptr_t>(storage.get()) >> 6) & 63);
-        if (image_mask & bit) {
-            for (u32 i = 0; i < images.size(); ++i) {
-                ImageUse& use = images[i];
-                if (use.storage == storage.get()) {
-                    if (use.layout != layout) {
-                        images_resolved = false;
-                        use.layout = VK_IMAGE_LAYOUT_GENERAL;
-                        tracked_images = true;
-                    }
-                    use.sample_only = use.sample_only && sample_only;
-                    use.write |= write;
-                    use.write_only = use.write_only && write_only_image;
-                    use.is_storage_image |= is_storage_img;
-                    use.layout_only &= layout_only;
-                    use.from_bindless_prime &= from_bindless_prime;
-                    if (view_fmt != VK_FORMAT_UNDEFINED) {
-                        if (use.view_format == VK_FORMAT_UNDEFINED) {
-                            use.view_format = view_fmt;
-                        } else if (view_fmt != use.view_format &&
-                                   !storage->FormatListAllows(view_fmt)) {
-                            use.view_format_needs_unrestricted = true;
-                        }
-                    }
-                    return i;
+        const auto address = reinterpret_cast<uintptr_t>(storage.get());
+        u32& head = image_heads[((address >> 6) ^ (address >> 13)) & 63];
+        for (u32 link = head; link != 0; link = images[link - 1].next_image) {
+            const u32 i = link - 1;
+            ImageUse& use = images[i];
+            if (use.storage == storage.get()) {
+                if (use.layout != layout) {
+                    images_resolved = false;
+                    use.layout = VK_IMAGE_LAYOUT_GENERAL;
+                    tracked_images = true;
                 }
+                use.sample_only = use.sample_only && sample_only;
+                use.write |= write;
+                use.write_only = use.write_only && write_only_image;
+                use.is_storage_image |= is_storage_img;
+                use.layout_only &= layout_only;
+                use.from_bindless_prime &= from_bindless_prime;
+                if (view_fmt != VK_FORMAT_UNDEFINED) {
+                    if (use.view_format == VK_FORMAT_UNDEFINED) {
+                        use.view_format = view_fmt;
+                    } else if (view_fmt != use.view_format &&
+                               !storage->FormatListAllows(view_fmt)) {
+                        use.view_format_needs_unrestricted = true;
+                    }
+                }
+                return i;
             }
         }
-        image_mask |= bit;
         if (flight) {
             flight->RetainStorage(storage);
         } else {
             retained.push_back(storage);
         }
-        images.push_back({
-            .storage = storage.get(),
-            .layout = layout,
-            .sample_only = sample_only,
-            .write = write,
-            .write_only = write_only_image,
-            .is_storage_image = is_storage_img,
-            .view_format = view_fmt,
-            .layout_only = layout_only,
-            .from_bindless_prime = from_bindless_prime,
-        });
-        return static_cast<u32>(images.size() - 1);
+        ImageUse& use = images.emplace_back();
+        use.storage = storage.get();
+        use.next_image = head;
+        use.layout = layout;
+        use.sample_only = sample_only;
+        use.write = write;
+        use.write_only = write_only_image;
+        use.is_storage_image = is_storage_img;
+        use.view_format = view_fmt;
+        use.layout_only = layout_only;
+        use.from_bindless_prime = from_bindless_prime;
+        head = static_cast<u32>(images.size());
+        return head - 1;
     }
     void UseRange(Pool* pool, u64 offset, u64 size, bool write, u32 info_index = RangeUse::NO_INFO,
                   bool shadowable = false, bool creates_mirror = false,
                   bool direct_imported = false) {
         if (pool != nullptr) {
-            buffer_writes |= write;
+            if (write) {
+                if (!buffer_writes) {
+                    first_write = ranges.size();
+                    buffer_writes = true;
+                }
+                write_end = ranges.size() + 1;
+            }
             mirror_ranges |= !direct_imported && pool->backing == Pool::Backing::Mirror;
-            ranges.push_back({pool, offset, size, write, shadowable, info_index, false,
-                              creates_mirror, direct_imported});
+            RangeUse& use = ranges.emplace_back();
+            use.pool = pool;
+            use.offset = offset;
+            use.size = size;
+            use.info_index = info_index;
+            use.write = write;
+            use.shadowable = shadowable;
+            use.creates_mirror = creates_mirror;
+            use.direct_imported = direct_imported;
         }
     }
 };
