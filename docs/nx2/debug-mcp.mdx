@@ -36,6 +36,7 @@ The Qt app binary is `eglantine`; the CLI build is `eden-cli`. The server accept
 | `EDEN_NX2_REJECT_HASH=<key-or-hash>,...` | Rejects native shader programs at startup by native program key or shader hash. |
 | `EDEN_NX2_DMA_FALLBACK_TRACE=1` | Logs pitch-to-block-linear DMA fallback reads and texture readback batches taking at least 10 ms, including copy sizes, image formats and GPU wait times. Intended for diagnostic runs; logs can contain guest addresses and add overhead. |
 | `EDEN_NX2_READBACK_SPLIT_TRACE=1` | Adds a GPU wait immediately before each texture readback batch, reporting its duration separately from the copy wait and logging a few host call stacks on Linux. This changes submission timing and can slow the game; use only for diagnosis. |
+| `EDEN_NX2_ADDRESS_LOG=1` | Records the GPU addresses that the Vulkan driver reports for every buffer, image, memory block and driver object, with the thread, the submission and the code offsets that bound and released them. After a lost device, the log lists every object that covers or covered the fault address. Needs `VK_EXT_device_address_binding_report`. It costs time and memory for each object; use only for diagnosis. |
 | `EDEN_NX2_HOSTTIMING_STATS=1` | Logs one `HostTiming wait` line per second from the multicore timing thread: waits, events that woke it, OS sleep and precise hardware wait ms/s, the current one-shot wait margin, late wake and event percentiles, and thread CPU. |
 
 :::warning[Keep the server trusted]

@@ -22,6 +22,7 @@ The `ci` workflow builds Linux, Windows, macOS, and Android packages, optionally
 - The `ci` workflow only runs on `nx2` pushes that change `VERSION` or `CHANGELOG.md`; ordinary source pushes do not trigger it.
 - A version-triggered push fails in preflight if the matching changelog section is absent or empty.
 - `daily` must exist on the default branch for GitHub's schedule to run. Scheduled runs can be delayed, and GitHub may disable schedules after 60 days without activity on a public repository.
+- The scheduled daily on 29 December 2026 is intentionally skipped. Manual dispatch is unchanged, and the normal schedule resumes on 30 December.
 - The `ci:build` label authorizes a write-enabled publishing path for same-repository PR code. Add it only after reviewing that code as trusted. Fork PRs are intentionally excluded.
 - Build artifacts are retained for seven days. Only published releases persist beyond that.
 

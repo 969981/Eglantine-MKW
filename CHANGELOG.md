@@ -6,6 +6,33 @@ New entries go under `## [Unreleased]`; `tools/ci/bump-version.sh` turns them in
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-28
+
+### Fixes and improvements
+
+- Added a hardware target warning when a game launches on a system with less than 16 GB of RAM,
+  less than 8 GB of VRAM, integrated graphics or software rendering. It compares the detected GPU
+  and memory with the provisional target, offers **Continue** or **Cancel**, and can be skipped
+  permanently.
+- Added 120 Hz display mode support for Switch 2 titles.
+- Improved NVN (VTX-HLE) compatibility and performance. Lies of P receives fixes for sparse
+  layouts, texture handles, texel buffers and raw-memory lookups. Xenoblade Chronicles 2 no
+  longer shows a bright rectangle across shaded scenery, and FSR 3.1 motion-vector and history
+  handling is fixed. Replay now reuses texture descriptors, raw-memory tables and shared guest
+  memory imports more efficiently.
+- Improved audio under load: Switch 2 voices are kept alive, sound lists and output spacing were
+  fixed, multi-tap biquad filters now feed each stage from the previous one, and a failed cubeb
+  latency probe falls back cleanly.
+- Compressed NUP files can be read while they load, including zstd blocks that cross chunk
+  borders. H.264 movie decoding now handles CPU frame threading correctly.
+- Crash reports gained fault categories, memory and context details, other thread stacks on
+  freezes, a captured log snapshot and symbolized frames. Automatic reports can now include an
+  optional description; manual bug reports remain unchanged. Senders can also read and reply to
+  maintainer messages in the app, with unread alerts on startup and in the status bar.
+- Fixed crashes in core, HID, mouse and camera handling and when a game fails to load. PC mouse
+  movement now follows games that re-center the pointer, and the title bar corners no longer
+  show a corner artifact.
+
 ## [1.2.0] - 2026-12-28
 
 ### Highlights

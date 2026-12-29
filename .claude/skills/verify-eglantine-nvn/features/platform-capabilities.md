@@ -8,6 +8,7 @@
 - NVN test sources and headless Vulkan helpers: `src/tests/nvn/*.cpp`,
   `src/tests/nvn/ampere_exec.h`
 - Device/feature decisions used by tests and replay:
+  `src/video_core/vulkan_common/vulkan_address_log.cpp`, `vulkan_address_log.h`,
   `src/video_core/vulkan_common/vulkan_device.cpp`,
   `src/video_core/renderer_vulkan/nvn/nvn_features.h`,
   `src/common/settings.cpp` (`ResolveNvnHle`), `src/core/hle/nvn/config.h`

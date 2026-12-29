@@ -303,7 +303,7 @@ PoolMirror* Context::Impl::VramMirror(Pool& pool, bool create, bool storage) {
         }
         if (storage && !pool.vram_mirror->storage && create) {
             AttachStorageState(pool, *pool.vram_mirror);
-            pool_generation.fetch_add(1, std::memory_order_release);
+            RawMemoryChanged();
             ++ro_alias_generation;
             stats.vram_mirrors_promoted.fetch_add(1, std::memory_order_relaxed);
         }
@@ -381,7 +381,7 @@ PoolMirror* Context::Impl::VramMirror(Pool& pool, bool create, bool storage) {
     vram_mirrored.push_back(&pool);
     vram_mirror_bytes += pool.size;
     if (storage) {
-        pool_generation.fetch_add(1, std::memory_order_release);
+        RawMemoryChanged();
     }
     stats.vram_mirrors.fetch_add(1, std::memory_order_relaxed);
     if (!storage) {

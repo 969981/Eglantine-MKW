@@ -194,6 +194,7 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkGetBufferDeviceAddress);
     X(vkGetMemoryHostPointerPropertiesEXT);
     X(vkGetDescriptorSetLayoutSizeEXT);
+    X(vkGetDeviceFaultInfoEXT);
     X(vkGetDescriptorSetLayoutBindingOffsetEXT);
     X(vkGetDescriptorEXT);
     X(vkWaitForFences);

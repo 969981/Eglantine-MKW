@@ -7,7 +7,7 @@
   `nvn_upload.h`, `nvn_host_import.cpp`, `nvn_host_import.h`,
   `nvn_pool_mirror.cpp`, `nvn_pool_mirror.h`, `nvn_write_back.cpp`,
   `nvn_write_back.h`, `nvn_alias_gpu.cpp`, `nvn_gpu_writes.h`,
-  `nvn_backing_log.h`, `nvn_line_guard.cpp`, `nvn_line_guard.h`
+  `nvn_backing_log.h`, `nvn_fault_ranges.h`, `nvn_line_guard.cpp`, `nvn_line_guard.h`
 - Texture formats and layouts: `nvn_texture_layout.cpp`,
   `nvn_texture_layout.h`, `nvn_format.cpp`, `nvn_format.h`, `nvn_scaled_copy.cpp`,
   `nvn_scaled_copy.h`, `nvn_untile_gpu.cpp`, `nvn_untile_gpu.h`, `nvn_untile_staging.h`,
