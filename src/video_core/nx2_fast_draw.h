@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "common/switches.h"
 
 namespace Tegra {
 class MemoryManager;
@@ -44,10 +45,13 @@ inline constexpr std::array<const char*, static_cast<size_t>(Reason::Count)> rea
 
 inline std::atomic<bool> g_enabled{true};
 
-inline const bool g_env_enabled = [] {
-    const char* const value = std::getenv("EDEN_NX2_FAST_DRAW");
-    return value == nullptr || value[0] != '0';
-}();
+inline bool g_env_enabled{};
+inline const Common::Switch::Latch g_env_enabled_latch{[] {
+    g_env_enabled = [] {
+        const char* const value = Common::Switch::Get("EDEN_NX2_FAST_DRAW");
+        return value == nullptr || value[0] != '0';
+    }();
+}};
 
 [[nodiscard]] inline bool Enabled() {
     return g_env_enabled && g_enabled.load(std::memory_order_relaxed);
@@ -58,9 +62,18 @@ inline void SetEnabledForTest(bool on) {
 }
 
 inline std::atomic<bool> g_dynamic_vertex_input{false};
+inline std::atomic<u32> g_fast_draw_loaded_generics{~0U};
 
 [[nodiscard]] inline bool DynamicVertexInput() {
     return g_dynamic_vertex_input.load(std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline u32 LoadedGenerics() {
+    return g_fast_draw_loaded_generics.load(std::memory_order_relaxed);
+}
+
+inline void SetLoadedGenerics(u32 mask) {
+    g_fast_draw_loaded_generics.store(mask, std::memory_order_relaxed);
 }
 
 enum class DynamicStateFeature : u32 {
@@ -87,6 +100,10 @@ inline void SetDynamicStateFeaturesForTest(u32 features) {
     g_dynamic_state_features.store(features, std::memory_order_relaxed);
 }
 
+inline void SetLoadedGenericsForTest(u32 mask) {
+    g_fast_draw_loaded_generics.store(mask, std::memory_order_relaxed);
+}
+
 inline void SetDynamicVertexInputForTest(bool on) {
     g_dynamic_vertex_input.store(on, std::memory_order_relaxed);
     constexpr u32 bit = u32{1} << static_cast<u32>(DynamicStateFeature::DynamicVertexInput);
@@ -107,10 +124,13 @@ inline void SetDynamicVertexInputForTest(bool on) {
            DynamicStateEnabled(DynamicStateFeature::DynamicVertexInput);
 }
 
-inline const bool g_verify_enabled = [] {
-    const char* const value = std::getenv("EDEN_NX2_FAST_DRAW_VERIFY");
-    return value != nullptr && value[0] == '1';
-}();
+inline bool g_verify_enabled{};
+inline const Common::Switch::Latch g_verify_enabled_latch{[] {
+    g_verify_enabled = [] {
+        const char* const value = Common::Switch::Get("EDEN_NX2_FAST_DRAW_VERIFY");
+        return value != nullptr && value[0] == '1';
+    }();
+}};
 
 [[nodiscard]] inline bool VerifyEnabled() {
     return g_verify_enabled;
@@ -155,6 +175,12 @@ struct Delta {
     std::array<DAddr, MaxWrites> device_end{};
     u32 num_device_writes{};
 
+    void Clear() noexcept {
+        binds = {};
+        num_writes = 0;
+        num_device_writes = 0;
+    }
+
     [[nodiscard]] bool Empty() const {
         return num_writes == 0 && (binds[0] | binds[1] | binds[2] | binds[3] | binds[4]) == 0;
     }
@@ -175,6 +201,12 @@ struct Delta {
 };
 
 inline Delta g_delta;
+
+inline void ResetDelta() noexcept {
+    g_delta.num_writes = 0;
+    g_delta.num_device_writes = 0;
+    g_delta.binds.fill(0);
+}
 
 inline bool AppendRange(std::array<u64, Delta::MaxWrites>& begins,
                         std::array<u64, Delta::MaxWrites>& ends, u32& count, u64 begin, u64 end) {

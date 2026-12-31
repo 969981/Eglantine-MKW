@@ -20,6 +20,7 @@
 #include "shader_recompiler/frontend/maxwell/control_flow.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/object_pool.h"
+#include "video_core/nvn/acceleration_structure.h"
 #include "video_core/nvn/shader/nvn_compute_bank.h"
 #include "video_core/nvn/shader/nvn_program_map.h"
 
@@ -130,10 +131,6 @@ std::unique_ptr<Translated> Translate(ComputeEnvironment& env) {
 
 std::vector<u32> Emit(Translated& translated) {
     static const bool logging = [] {
-        const std::filesystem::path log_dir =
-            std::filesystem::temp_directory_path() / "eden-nvn-compute-test-log";
-        std::filesystem::create_directories(log_dir);
-        Common::FS::SetEdenPath(Common::FS::EdenPath::LogDir, log_dir);
         Common::Log::Initialize();
         Common::Log::SetGlobalFilter(Common::Log::Filter{Common::Log::Level::Error});
         Common::Log::SetColorConsoleBackendEnabled(true);
@@ -256,6 +253,59 @@ TEST_CASE("NVN compute window with the legacy values sees the same buffers", "[n
     CHECK(b.storage_buffers_descriptors == a.storage_buffers_descriptors);
     CHECK(Emit(*legacy).size() > 5);
     CHECK(Emit(*windowed).size() > 5);
+}
+
+TEST_CASE("NVN compute: acceleration addresses follow the image table",
+          "[nvn][compute][acceleration]") {
+    std::vector<u8> control(ComputeControlBytes, 0);
+    const u32 magic = ControlMagic;
+    const u32 version = ControlVersion;
+    std::memcpy(control.data(), &magic, sizeof(magic));
+    std::memcpy(control.data() + 4, &version, sizeof(version));
+    control[0x56] = static_cast<u8>(ShaderStage::Compute);
+    control[0xb1] = 3;
+    control[0xb2] = 1;
+    control[0xb4] = 115;
+    control[0xb5] = 4;
+    control[0xb7] = 13;
+    control[0xba] = 0x70;
+    control[0xbb] = 4;
+    std::string error;
+    const auto parsed = ParseControl(control, error);
+    INFO(error);
+    REQUIRE(parsed);
+    const auto& layout = parsed->compute;
+    REQUIRE(layout.total_matches);
+    REQUIRE(layout.acceleration_count == 13);
+    REQUIRE(layout.acceleration_offset == 0x408);
+    std::array<u64, 13> addresses{};
+    addresses[12] = 0x15'1234'5000ULL;
+    const auto bank = BuildComputeDriverBank(layout, {.acceleration_structures = addresses});
+    REQUIRE(bank.size() == 0x470);
+    u64 address{};
+    std::memcpy(&address, bank.data() + 0x468, sizeof(address));
+    CHECK(address == addresses.back());
+}
+
+TEST_CASE("NVN acceleration layout bounds indexed and unindexed geometry",
+          "[nvn][compute][acceleration]") {
+    const auto triangles = MakeAccelerationInput(
+        {.type = 1, .address = 0x1000, .count = 7, .index_address = 0x2000, .index_count = 15});
+    CHECK(AccelerationTriangleCount(triangles) == 5);
+    const auto vertices =
+        MakeAccelerationInput({.type = 1, .address = 0x3000, .count = 6, .index_type = 3});
+    CHECK(AccelerationTriangleCount(vertices) == 2);
+    const auto layout = MakeTriangleStructureLayout(2, 7);
+    CHECK(AccelerationStructureSize(std::array{vertices, triangles}) == layout.size);
+    CHECK((layout.size % AccelerationSizeAlignment) == 0);
+    CHECK(layout.blocks + 3 * AccelerationBlockBytes <= layout.size);
+    const auto instances = MakeAccelerationInput({.type = 3, .address = 0x4000, .count = 1024});
+    CHECK(AccelerationStructureSize(std::array{instances}) == InstanceStructureSize(1024));
+    CHECK_FALSE(AccelerationStructureSize(std::array{instances, triangles}));
+    CHECK_FALSE(AccelerationStructureSize(
+        std::array{MakeAccelerationInput({.type = 3, .count = MaxAccelerationPrimitives + 1})}));
+    CHECK_FALSE(AccelerationStructureSize(
+        std::array{MakeAccelerationInput({.type = 1, .count = 3 * MaxAccelerationPrimitives + 3})}));
 }
 
 TEST_CASE("NVN compute driver bank holds separate textures and samplers", "[nvn][compute]") {

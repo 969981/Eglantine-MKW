@@ -458,6 +458,18 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::WriteLocal:
         info.uses_local_memory = true;
         break;
+    case IR::Opcode::SetRayTraversalWord:
+    case IR::Opcode::GetRayTraversalWord:
+        info.uses_ray_traversal = true;
+        break;
+    case IR::Opcode::RunRayTraversal:
+        info.uses_int64 = true;
+        info.uses_ray_traversal = true;
+        info.used_constant_buffer_types |= IR::Type::U32 | IR::Type::U32x2;
+        AddConstantBufferDescriptor(info, 0, 1);
+        info.constant_buffer_used_sizes[0] =
+            (std::max)(info.constant_buffer_used_sizes[0], 0x1000u);
+        break;
     default:
         break;
     }
@@ -601,7 +613,6 @@ void VisitUsages(Info& info, IR::Inst& inst) {
         const auto flags{inst.Flags<IR::TextureInstInfo>()};
         const TextureType type{flags.type};
         info.uses_sampled_1d |= type == TextureType::Color1D || type == TextureType::ColorArray1D;
-        info.uses_shadow_lod |= flags.is_depth != 0;
         info.uses_sparse_residency |=
             inst.GetAssociatedPseudoOperation(IR::Opcode::GetSparseFromOp) != nullptr;
         break;
@@ -967,9 +978,6 @@ void GatherInfoFromHeader(Environment& env, Info& info) {
             const u16 mask{header.vtg.omap_systemc.clip_distances};
             const bool used{((mask >> index) & 1) != 0};
             info.stores.Set(IR::Attribute::ClipDistance0 + index, used);
-            if (used) {
-                info.used_clip_distances = static_cast<u32>(index) + 1;
-            }
         }
         info.stores.Set(IR::Attribute::PrimitiveId,
                         header.vtg.omap_systemb.primitive_array_id != 0);

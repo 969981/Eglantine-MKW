@@ -18,7 +18,7 @@ using VideoCore::Surface::PixelFormat;
 
 struct ImageViewInfo {
     explicit ImageViewInfo() noexcept = default;
-    explicit ImageViewInfo(const TICEntry& config, s32 base_layer) noexcept;
+    explicit ImageViewInfo(const TICEntry& config, SubresourceBase base) noexcept;
     explicit ImageViewInfo(ImageViewType type, PixelFormat format,
                            SubresourceRange range = {}) noexcept;
 

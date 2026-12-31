@@ -35,6 +35,7 @@ public:
 
     struct Member {
         std::string nickname;
+        std::string avatar_data;
         GameInfo game_info;
         IPv4Address fake_ip;
         VerifyUser::UserData user_data;
@@ -193,6 +194,14 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
     std::string token;
     packet.Read(token);
 
+    std::string avatar_data;
+    if (!packet.EndOfPacket()) {
+        packet.Read(avatar_data);
+        if (!packet || avatar_data.size() > MaxAvatarSize) {
+            avatar_data.clear();
+        }
+    }
+
     if (pass != password) {
         SendWrongPassword(event->peer);
         return;
@@ -220,6 +229,7 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
     Member member{};
     member.fake_ip = preferred_fake_ip;
     member.nickname = nickname;
+    member.avatar_data = std::move(avatar_data);
     member.peer = event->peer;
 
     std::string uid;
@@ -644,9 +654,9 @@ void Room::RoomImpl::BroadcastRoomInformation() {
     packet.Write(room_information.preferred_game.name);
     packet.Write(room_information.host_username);
 
-    packet.Write(static_cast<u32>(members.size()));
     {
         std::lock_guard lock(member_mutex);
+        packet.Write(static_cast<u32>(members.size()));
         for (const auto& member : members) {
             packet.Write(member.nickname);
             packet.Write(member.fake_ip);
@@ -656,6 +666,10 @@ void Room::RoomImpl::BroadcastRoomInformation() {
             packet.Write(member.user_data.username);
             packet.Write(member.user_data.display_name);
             packet.Write(member.user_data.avatar_url);
+        }
+        packet.Write(AvatarExtensionMagic);
+        for (const auto& member : members) {
+            packet.Write(member.avatar_data);
         }
     }
 

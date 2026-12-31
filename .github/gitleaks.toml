@@ -27,3 +27,44 @@ paths = [
 regexes = [
     '''constexpr u64 reset_key = 0x[0-9a-fA-F]+ULL;''',
 ]
+
+[[allowlists]]
+description = "Placeholder OpenSSH key header in the cloud profile save test (measured false positive)"
+targetRules = ["private-key"]
+paths = [
+    '''src/tests/cloud/profiles\.cpp''',
+]
+regexes = [
+    '''-----BEGIN OPENSSH PRIVATE KEY-----''',
+]
+
+[[allowlists]]
+description = "Fake shader catalogue key passed by the git hooks tests (measured false positive)"
+targetRules = ["generic-api-key"]
+paths = [
+    '''tools/tests/test_git_hooks\.py''',
+    '''tools/test_git_hooks\.py''',
+]
+regexes = [
+    '''"--key",\s*"0123456789abcdef"''',
+]
+
+[[allowlists]]
+description = "Shader program key constants that match the generic API key rule (measured false positive)"
+targetRules = ["generic-api-key"]
+paths = [
+    '''src/video_core/legends_za_upscale\.h''',
+]
+regexes = [
+    '''constexpr u64 OutputKey = 0x[0-9a-fA-F]+ULL;''',
+]
+
+[[allowlists]]
+description = "Mario Kart World native program key on one shader path (measured false positive)"
+targetRules = ["generic-api-key"]
+paths = [
+    '''src/shader_recompiler/frontend/ampere/translate_program\.cpp''',
+]
+regexes = [
+    '''code\.size_bytes\(\) == 0x3b0 && native_key == 0x[0-9a-fA-F]+ULL;''',
+]

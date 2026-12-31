@@ -6,7 +6,6 @@
 #include "dynarmic/ir/type.h"
 
 #include <array>
-#include <ostream>
 #include <string>
 
 namespace Dynarmic::IR {

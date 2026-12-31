@@ -21,6 +21,7 @@
 #include "common/loading_signal.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
+#include "common/switches.h"
 #include "video_core/renderer_vulkan/nvn/nvn_debug.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_impl.h"
 
@@ -28,20 +29,27 @@ namespace Vulkan::Nvn {
 
 namespace {
 bool AllowLiveGplOptimization(u64 title_id, const Device& device) {
-    if (title_id != Settings::MarioKartWorldProgramId ||
-        (!device.IsNvidia() && device.GetDriverID() != VK_DRIVER_ID_AMD_PROPRIETARY)) {
+    const char* value = Common::Switch::Get("EDEN_NX2_NVN_GPL_OPTIMIZE");
+    if (value && std::string_view{value} == "0") {
+        return false;
+    }
+    if (title_id != Settings::MarioKartWorldProgramId &&
+        title_id != Settings::OcarinaOfTimeProgramId) {
         return true;
     }
-    static const bool enabled = [] {
-        const char* value = std::getenv("EDEN_NX2_NVN_GPL_OPTIMIZE");
-        if (value && std::string_view{value} == "1") {
-            return true;
-        }
-        LOG_INFO(Render_Vulkan, "[nvn] Mario Kart World: keeping fast-linked graphics pipelines "
-                                "during play to avoid competing whole-pipeline builds");
-        return false;
+    if (!device.IsNvidia() && device.GetDriverID() != VK_DRIVER_ID_AMD_PROPRIETARY) {
+        return true;
+    }
+    if (value && std::string_view{value} == "1") {
+        return true;
+    }
+    static const bool logged = [] {
+        LOG_INFO(Render_Vulkan, "[nvn] keeping fast-linked graphics pipelines during play to "
+                                "avoid competing whole-pipeline builds");
+        return true;
     }();
-    return enabled;
+    (void)logged;
+    return false;
 }
 
 }
@@ -202,8 +210,11 @@ bool PipelineCache::Impl::MayOptimize(std::chrono::steady_clock::time_point requ
     constexpr std::chrono::seconds LONGEST_HOLD{60};
     constexpr float BUSY_GPU = 0.6f;
     if (Common::Loading::GpuLoad() < BUSY_GPU && MayWarmPrograms() && warmup_ready.load() &&
-        warmup_backlog.load() != 0 &&
+        warmup_backlog.load() != 0 && WarmWorkerLimit() != 0 &&
         std::chrono::steady_clock::now() - requested < LONGEST_HOLD) {
+        return false;
+    }
+    if (!Common::Loading::Active() && Common::Loading::GpuLoad() >= BUSY_GPU) {
         return false;
     }
     return async_outstanding == 0 &&
@@ -430,6 +441,9 @@ void PipelineCache::Impl::QueueWarmShaderParts(
     size_t count = 0;
     for (auto it = records.rbegin(); it != records.rend() && count < MAX_WARMED_SHADER_SETS;
          ++it) {
+        if (it->emulated_mesh) {
+            continue;
+        }
         Item item;
         bool complete = true;
         std::string identity;

@@ -13,6 +13,12 @@ add_executable(tests
     audio_core/multi_tap_biquad.cpp
     audio_core/opus_mailbox.cpp
     audio_core/output_underrun.cpp
+    cloud/hosts.cpp
+    cloud/lock.cpp
+    cloud/profiles.cpp
+    cloud/sync.cpp
+    audio_core/xspe_dsp.cpp
+    cloud/webdav.cpp
     audio_core/renderer_hold.cpp
     audio_core/sink_restore.cpp
     common/test_shader_cache_isolation.cpp
@@ -25,18 +31,23 @@ add_executable(tests
     core/nx2_frame_interval.cpp
     core/nx2_video_ready.cpp
     core/failed_gpu_start.cpp
+    core/nvmap_pins.cpp
     core/kernel_event_owner.cpp
     core/kernel_finish_termination.cpp
     core/kernel_light_lock.cpp
     core/kernel_object_list.cpp
+    core/kernel_page_table.cpp
+    core/kernel_shared_memory.cpp
     core/vfs_real_read.cpp
     core/vfs_vector.cpp
     video_core/upload_batch.cpp
+    video_core/readback_batch.cpp
     video_core/free_frame_queue.cpp
     video_core/end_renderpass_barriers.cpp
     video_core/download_coalesce.cpp
     video_core/astc_decode_pool.cpp
     video_core/texture_swizzle.cpp
+    video_core/vk_staging_buffer_pool.cpp
     video_core/disabled_color_aliases.cpp
     core/nx2_oot_time.cpp
     core/address_space.cpp
@@ -46,13 +57,20 @@ add_executable(tests
     video_core/macro_dma_forward.cpp
     video_core/gpu_timestamp.cpp
     video_core/maxwell_fast_method.cpp
+    video_core/null_rasterizer.cpp
+    video_core/null_rasterizer.h
     video_core/semaphore_waiters.cpp
     video_core/engine_upload.cpp
+    video_core/kepler_upload_batch.cpp
     video_core/split_write_tracker.cpp
     video_core/list_writer_trace.cpp
     video_core/list_copy_demand.cpp
+    video_core/list_page_copy.cpp
     video_core/buffer_dependency_trace.cpp
+    video_core/buffer_hash.cpp
     video_core/nx2_written_pages.cpp
+    video_core/clean_inval_table.cpp
+    video_core/nx2_compute_writes.cpp
     video_core/frame_dump_schedule.cpp
     video_core/resource_trace.cpp
     video_core/raiders_ink_bake.cpp
@@ -67,6 +85,7 @@ add_executable(tests
     video_core/spirv_atomic_retry.cpp
     video_core/spirv_storage_alignment.cpp
     video_core/spirv_ssbo_aliasing.cpp
+    video_core/spirv_inline_control.cpp
     video_core/spirv_fragment_shuffle.cpp
     video_core/mesh_fallback.cpp
     video_core/spirv_software_matrix.cpp
@@ -76,13 +95,17 @@ add_executable(tests
     common/savestate_archive.cpp
     common/cityhash.cpp
     common/container_hash.cpp
+    common/core_pinning.cpp
+    common/crash_diagnostics.cpp
     common/cpu_backend_settings.cpp
     common/cpu_layout.cpp
+    common/renderer_backend_settings.cpp
     common/event.cpp
     common/fibers.cpp
     common/frame_stats.cpp
     common/loading_signal.cpp
     common/game_presets.cpp
+    common/settings_enums.cpp
     common/settings_restart.cpp
     common/background_writer.cpp
     common/host_memory.cpp
@@ -98,18 +121,23 @@ add_executable(tests
     common/ring_buffer.cpp
     common/scratch_buffer.cpp
     common/slot_vector.cpp
+    common/symlink.cpp
     common/undefined_fix.cpp
     common/thread_worker.cpp
     common/unique_function.cpp
+    common/lz4_compression.cpp
+    common/zbic_compression.cpp
     common/zstd_compression.cpp
     input_common/switch2_native.cpp
     input_common/synced_pointer.cpp
     core/core_timing.cpp
+    core/crypto_primitives.cpp
     core/host_wait_margin.cpp
     core/font_merge.cpp
     core/ldn.cpp
     core/internal_network/socket_proxy.cpp
     core/nup_writer.cpp
+    core/partition_filesystem.cpp
     core/ncz_decompressor.cpp
     core/savedata_path.cpp
     core/savestate_result.cpp
@@ -124,12 +152,18 @@ add_executable(tests
     core/nx2_movie_pacing.cpp
     core/nx2_gpu_memory_registry.cpp
     core/page_tracker.cpp
+    core/memory_page_watch.cpp
     core/priority_queue.cpp
+    core/internal_network/bounded_query.cpp
     core/internal_network/network.cpp
+    network/room_avatar.cpp
     video_core/frame_dump_schedule.cpp
     video_core/resource_trace.cpp
     video_core/framebuffer_limits.cpp
     video_core/texture_alias_ticks.cpp
+    video_core/buffer_lru_tick.cpp
+    video_core/join_whole_copy.cpp
+    video_core/fermi_2d_blit.cpp
     video_core/padded_square.cpp
     video_core/blit_dither.cpp
     video_core/texture_handles.cpp
@@ -139,6 +173,7 @@ add_executable(tests
     video_core/nx2_perf.cpp
     video_core/nx2_perf_draw_binds.cpp
     video_core/nx2_perf_texture_writes.cpp
+    video_core/native_qmd.cpp
     video_core/nx2_perf_native_qmd.cpp
     video_core/nx2_perf_query_callback.cpp
     video_core/nx2_perf_switches.cpp
@@ -147,6 +182,7 @@ add_executable(tests
     video_core/nx2_sparse_residency.cpp
     video_core/spirv_storage_alignment.cpp
     video_core/spirv_ssbo_aliasing.cpp
+    video_core/spirv_inline_control.cpp
     video_core/pipeline_cache_dir.cpp
     video_core/pipeline_optimization.cpp
     video_core/spirv_atomic_retry.cpp
@@ -162,6 +198,8 @@ add_executable(tests
     video_core/vertex_repack.cpp
     video_core/virtual_range_cache.cpp
     video_core/query_copy.cpp
+    video_core/query_stream.cpp
+    video_core/query_flush_race.cpp
     video_core/texture_readback.cpp
     video_core/ampere_lowering.cpp
     video_core/ampere_direct.cpp
@@ -172,6 +210,7 @@ add_executable(tests
     video_core/ampere_returns.cpp
     video_core/ampere_guarded_ulea.cpp
     video_core/ampere_compute_lowering.cpp
+    video_core/shared_memory_order.cpp
     video_core/native_macro_fifo.cpp
     video_core/native_image_matching.cpp
     video_core/texture_cache_budget.cpp
@@ -185,20 +224,28 @@ add_executable(tests
     video_core/pipeline_layout_cache.cpp
     video_core/nx2_backx.cpp
     video_core/descriptor_table.cpp
+    video_core/texture_cache_churn.cpp
     video_core/vp9_range_encoder.cpp
+    video_core/vulkan_probe.cpp
     video_core/vulkan_surface.cpp
     video_core/vk_timeline_waits.cpp
+    video_core/submission_policy.cpp
     video_core/global_address_tracking.cpp
     video_core/global_atomic_routing.cpp
     video_core/nvn_storage_descriptor.cpp
     video_core/ampere_f2i.cpp
+    video_core/nvsass_ir_equivalence.cpp
     video_core/ampere_ldc.cpp
     video_core/ampere_vote.cpp
     video_core/shader_attributes.cpp
+    video_core/shader_notify.cpp
     video_core/nx2_present.cpp
     video_core/indirect_reset.cpp
     video_core/object_pool.cpp
     video_core/ocarina_upscale.cpp
+    video_core/front_sleep.cpp
+    video_core/nx2_render_follower.cpp
+    video_core/nx2_render_view.cpp
     input_common/calibration_configuration_job.cpp
     input_common/input_engine.cpp
     common/vtx_hle_settings.cpp
@@ -230,6 +277,7 @@ add_executable(tests
     nvn/handle_storage_memo.cpp
     nvn/hle_cmdbuf.cpp
     nvn/hle_cmdbuf_bind.cpp
+    nvn/guest_wait_deadline.cpp
     nvn/hle_core.cpp
     nvn/hle_device.cpp
     nvn/hle_dlss.cpp
@@ -293,11 +341,8 @@ if (ENABLE_UPDATE_CHECKER)
         common/update_checker.cpp
         common/net_heads.cpp
         common/update_installer.cpp
-        common/tester_build.cpp
-        ../frontend_common/update_checker.cpp
-        ../frontend_common/update_installer.cpp
-        ../frontend_common/tester_build.cpp
-        ${CMAKE_BINARY_DIR}/src/frontend_common/tester_recipe.cpp)
+        common/tester_build.cpp)
+    target_link_libraries(tests PRIVATE nlohmann_json::nlohmann_json)
 endif()
 
 target_link_libraries(tests PRIVATE common core input_common video_core frontend_common Opus::opus)
@@ -364,11 +409,17 @@ endif()
 if (ENABLE_SW2_NATIVE_CONTROLLERS)
     add_executable(sw2_native_tests
         input_common/switch2_native.cpp
+        ../common/galaxy_mouse.cpp
+        ../input_common/drivers/raw_mouse_win.cpp
         ../input_common/drivers/switch2_dsp.cpp
+        ../input_common/drivers/switch2_finder.cpp
     )
     target_include_directories(sw2_native_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
     target_link_libraries(sw2_native_tests PRIVATE sw2_input_bridge Catch2::Catch2WithMain Threads::Threads)
-    target_compile_definitions(sw2_native_tests PRIVATE ENABLE_SW2_NATIVE_CONTROLLERS)
+    if (WIN32)
+        target_link_libraries(sw2_native_tests PRIVATE user32 advapi32)
+    endif()
+    target_compile_definitions(sw2_native_tests PRIVATE ENABLE_SW2_NATIVE_CONTROLLERS SW2_RAW_MOUSE_NO_LOGGING)
     add_dependencies(tests sw2_native_tests)
     add_test(NAME sw2_native_tests COMMAND sw2_native_tests)
 endif()

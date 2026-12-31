@@ -20,6 +20,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <source_location>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -49,8 +50,10 @@
 #include "video_core/renderer_vulkan/nvn/nvn_depth_resample.h"
 #include "video_core/renderer_vulkan/nvn/nvn_scaled_copy.h"
 #include "video_core/renderer_vulkan/nvn/nvn_mesh_indirect.h"
+#include "video_core/renderer_vulkan/nvn/nvn_acceleration.h"
 #include "video_core/renderer_vulkan/nvn/nvn_quad_indirect.h"
 #include "video_core/renderer_vulkan/nvn/nvn_untile_gpu.h"
+#include "video_core/renderer_vulkan/nvn/nvn_vertex_stage.h"
 #include "video_core/renderer_vulkan/nvn/nvn_vertex_stage_gpu.h"
 #include "video_core/renderer_vulkan/nvn/nvn_diag_textures.h"
 #include "video_core/renderer_vulkan/nvn/nvn_context.h"
@@ -148,6 +151,7 @@ struct Pool {
     std::atomic<bool> pending{false};
     std::atomic<bool> released{false};
     bool upload_pending{false};
+    HostImportReservation import_reservation;
     std::shared_ptr<ImportedChunk> chunk;
     ImportedBuffer imported;
     vk::Buffer buffer;
@@ -169,6 +173,9 @@ struct Pool {
         u64 raw_epoch{};
     };
     static constexpr u64 MIRROR_PAGE = 4096;
+    std::vector<MirrorPageHeat> mirror_heat;
+    bool buffer_in_vram{false};
+    std::pair<u64, u64> split_checked{};
     std::vector<MirrorPage> mirror_pages;
     std::vector<u64> mirror_trusted_bits;
     u64 mirror_trusted_count{};
@@ -247,7 +254,22 @@ struct Pool {
     std::shared_ptr<const std::atomic<u64>> mirror_write_epoch;
     u64 mirror_epoch_clean{};
     std::vector<u32> page_write_gen;
+    std::vector<u32> page_write_block_gen;
+    u32 max_page_write_gen{};
     u32 cpu_write_gen{1};
+    void NotePageWrite(size_t index) noexcept {
+        if (index >= page_write_gen.size()) {
+            return;
+        }
+        page_write_gen[index] = cpu_write_gen;
+        if (max_page_write_gen < cpu_write_gen) {
+            max_page_write_gen = cpu_write_gen;
+        }
+        const size_t block = index >> 4;
+        if (block < page_write_block_gen.size() && page_write_block_gen[block] < cpu_write_gen) {
+            page_write_block_gen[block] = cpu_write_gen;
+        }
+    }
     u32 raw_write_gen{0};
     std::unique_ptr<PoolMirror> vram_mirror;
     bool vram_mirror_refused{false};
@@ -260,16 +282,10 @@ struct Pool {
         std::shared_ptr<ImportedChunk> window;
         ImportedBuffer imported;
         u64 device_address{};
-        Common::HostMemory* pin_memory{};
-        const void* pin_host{};
-        u64 pin_size{};
     };
     std::vector<SplitRun> split_runs;
     std::vector<SplitRun> warm_runs;
     u64 warm_offset{};
-    Common::HostMemory* pin_memory{};
-    const void* pin_host{};
-    u64 pin_size{};
     [[nodiscard]] const SplitRun* FindSplitRun(u64 offset, u64 range_size) const noexcept {
         if (range_size == 0) {
             return nullptr;
@@ -284,6 +300,10 @@ struct Pool {
             }
         }
         return nullptr;
+    }
+    [[nodiscard]] const SplitRun* FindReadableSplitRun(u64 offset, u64 range_size) {
+        const SplitRun* const run = FindSplitRun(offset, range_size);
+        return run && !HasPendingMirrorWrite(offset, range_size) ? run : nullptr;
     }
     [[nodiscard]] bool SharesGuestMemory() const noexcept {
         return backing == Backing::Imported ||
@@ -417,6 +437,7 @@ struct Storage : std::enable_shared_from_this<Storage> {
     }
     u64 gpu_write_gen{0};
     u64 sync_gen{0};
+    u64 content_gen{1};
     u64 feedback_epoch{0};
     u64 touched_seq{~u64{0}};
 
@@ -426,6 +447,7 @@ struct Storage : std::enable_shared_from_this<Storage> {
     u64 guest_hash{0};
     u64 sample_hash{0};
     bool coherency_unhashed{false};
+    bool baseline_pending{false};
     u64 gpu_guest_sig{0};
     bool gpu_guest_sig_valid{false};
     bool gpu_takeover_armed{false};
@@ -450,6 +472,7 @@ struct Storage : std::enable_shared_from_this<Storage> {
     bool redrawn_view{false};
     u64 last_full_clear_frame{0};
     u64 trim_checked_gen{~u64{0}};
+    u64 trim_covered_sweep{0};
     u64 superseded_gen{~u64{0}};
     u64 superseded_seq{0};
     const u8* guest_pointer{};
@@ -470,6 +493,14 @@ struct Storage : std::enable_shared_from_this<Storage> {
     u64 standin_upload_gen{0};
     std::optional<AstcStandin> pending_standin;
     Tegra::Texture::ASTC::Channels standin_class{Tegra::Texture::ASTC::Channels::Rgba};
+
+    void PinSmartStandin() {
+        pending_standin.reset();
+        standin_pinned = true;
+        standin_empty = false;
+        standin_fresh = false;
+        standin_class = Tegra::Texture::ASTC::Channels::Rgba;
+    }
 };
 
 inline AstcStandin SmartFilterFor(const Storage& s, AstcStandin standin, const SmartBc& smart) {
@@ -586,6 +617,7 @@ struct InFlight {
     bool raw_writes{false};
     bool raw_writes_unaliased{false};
     std::vector<std::shared_ptr<ArenaChunk>> arena;
+    u64 gathered_input_budget_used{};
     std::vector<std::shared_ptr<ShadowChunk>> shadow;
     std::vector<std::shared_ptr<ShadowChunk>> scratch_shadows;
     std::vector<std::shared_ptr<vk::DescriptorPool>> descriptor_pools;
@@ -705,6 +737,7 @@ struct CmdSetTitle {
     u64 title_id;
     std::array<u8, 32> build_id{};
 };
+struct CmdProbeHostImport {};
 struct CmdMapVirtual {
     u64 pool_serial;
     std::vector<VC::VirtualMapping> mappings;
@@ -716,9 +749,11 @@ struct CmdCpuWrite {
 };
 struct CmdTextureWritten {
     u64 serial;
+    u32 replacement_mask;
 };
 struct CmdFlushTexture {
     u64 serial;
+    u32 replacement_mask;
     std::shared_ptr<std::promise<bool>> done;
 };
 struct CmdEventCpu {
@@ -746,7 +781,8 @@ struct CmdSaveStateJob {
 using Command = std::variant<CmdCreatePool, CmdCreateTexture, CmdCreateSampler, CmdCreateProgram,
                              CmdDestroy, CmdSubmit, CmdPresent, CmdSetTitle, CmdMapVirtual,
                              CmdCpuWrite, CmdTextureWritten, CmdFlushTexture, CmdEventCpu,
-                             CmdTextureHolders, CmdRestoreCompletedSync, CmdSaveStateJob>;
+                             CmdTextureHolders, CmdRestoreCompletedSync, CmdSaveStateJob,
+                             CmdProbeHostImport>;
 
 struct QueueState {
     vk::Semaphore timeline;
@@ -780,10 +816,31 @@ struct RawGlobalSource {
     u32 priority;
 };
 
+struct RawGlobalDirectory {
+    std::array<u32, 2> shifts{};
+    u32 mask{};
+    u32 split_bit{};
+    u32 split_index{};
+    u64 upper_base{};
+
+    [[nodiscard]] u32 Header() const {
+        return (mask << 18) | (split_bit << 12) | (shifts[1] << 6) | shifts[0];
+    }
+
+    [[nodiscard]] size_t SizeBytes() const {
+        return mask != 0 ? 2 * (mask + 1) * sizeof(u32) : 0;
+    }
+
+    void Write(std::span<const RawGlobalRange> entries, std::span<u8> destination) const;
+};
+
+[[nodiscard]] RawGlobalDirectory MakeRawGlobalDirectory(std::span<const RawGlobalRange> entries);
+
 struct RawTableBuffer {
     vk::Buffer buffer;
     u64 address{};
     u32 count{};
+    u32 directory{};
 };
 
 void AppendRawGlobalRange(std::vector<RawGlobalRange>& ranges, u64 guest, u64 device, u64 size);
@@ -822,10 +879,14 @@ struct Context::Impl {
     std::optional<VkExtent2D> upscaler_fsr_extent;
     std::optional<VkExtent2D> final_fsr_extent;
     std::optional<HostImporter> importer;
+    std::shared_ptr<HostImportBudget> import_budget;
     std::atomic<bool> host_import_disabled{false};
     [[nodiscard]] bool HostImportEnabled() const noexcept {
         return options.allow_host_import && importer && importer->Available() &&
                !host_import_disabled.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool CanPreloadImports() const noexcept {
+        return !import_budget && HostImportEnabled();
     }
     bool dlss_depth_missing_logged{};
     struct GameDlssTarget {
@@ -837,6 +898,7 @@ struct Context::Impl {
         VkExtent2D render{};
         VkExtent2D output{};
         u32 last_evaluation{};
+        bool history_valid{};
     };
     std::unordered_map<u32, GameDlssViewport> game_dlss;
     u32 game_dlss_evaluations{};
@@ -919,6 +981,7 @@ struct Context::Impl {
         std::atomic<u64> overlaps_skipped_cpu_rewrite{};
         std::atomic<u64> storages_created{};
         std::atomic<u64> storages_recycled{};
+        std::atomic<u64> images_zeroed{};
         std::atomic<u64> storages_reused{};
         std::atomic<u64> storages_evicted{};
         std::atomic<u64> storages_superseded_evicted{};
@@ -932,6 +995,7 @@ struct Context::Impl {
         std::atomic<u64> images_allocated{};
         std::atomic<u64> spare_images_freed{};
         std::atomic<u64> images_too_large_to_spare{};
+        std::atomic<u64> images_kept_after_retire{};
         std::atomic<u64> spare_image_bytes{};
         std::atomic<u64> targets_new_shape{};
         std::atomic<u64> targets_new_place{};
@@ -1148,12 +1212,14 @@ struct Context::Impl {
     [[nodiscard]] vk::Buffer AcquireStaging(u64 size);
     std::mutex download_cache_mutex;
     std::array<vk::Buffer, 6> download_cache;
+    LargeStagingCache<vk::Buffer> large_download_cache;
     [[nodiscard]] vk::Buffer AcquireDownload(u64 size);
 
     VkBufferUsageFlags pool_usage{POOL_BUFFER_USAGE};
 
     bool mario_kart_world{};
     bool replay_core_reserved{};
+    bool threads_pinned{};
     std::atomic<bool> limited_vram{};
     std::atomic<u64> pool_mirror_budget{~u64{0}};
     bool storage_cache_budget_auto{};
@@ -1231,7 +1297,7 @@ struct Context::Impl {
     u64 raw_write_through_table_generation{0};
     [[nodiscard]] const RawWriteThroughTable& RawStoreAliasTable();
     [[nodiscard]] std::shared_ptr<RawTableBuffer> UploadRawTable(
-        std::span<const RawGlobalRange> entries);
+        std::span<const RawGlobalRange> entries, RawGlobalDirectory directory = {});
     [[nodiscard]] const RawGlobalTable& RawGlobalMemoryTable();
     void RawMemoryChanged() noexcept {
         raw_generation.fetch_add(1, std::memory_order_release);
@@ -1334,7 +1400,9 @@ struct Context::Impl {
         u64 offset{};
     };
     static constexpr unsigned ResolveSetBits = 11;
-    mutable std::array<std::array<ResolveSlot, 2>, 1U << ResolveSetBits> resolve_cache{};
+    static constexpr unsigned ResolveWays = 4;
+    mutable std::array<std::array<ResolveSlot, ResolveWays>, 1U << ResolveSetBits>
+        resolve_cache{};
     u64 mkw_mapping_generation{};
     mutable u64 mkw_resolve_hits{};
     mutable u64 mkw_resolve_misses{};
@@ -1418,6 +1486,7 @@ struct Context::Impl {
     RecycledImages recycled_images;
     std::map<ImageRecycleKey, std::deque<RecycledImages::iterator>> image_recycle_pool;
     u64 image_recycle_bytes{};
+    u64 retired_spare_capacity{StorageTrimPlan::FULL_RECYCLE_BUDGET};
     static constexpr VkImageUsageFlags TARGET_USAGE =
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     std::map<ImageRecycleKey, std::vector<std::weak_ptr<Storage>>> superseded_images;
@@ -1433,6 +1502,8 @@ struct Context::Impl {
     u64 trim_superseded_next_present{0};
     u64 trim_unnamed_cursor{0};
     u64 trim_named_cursor{0};
+    u64 trim_created_targets{0};
+    u64 trim_sweep{0};
     bool trim_superseded_pending{};
     u64 allocation_reclaim_present{~u64{0}};
     u32 allocation_reclaim_passes{};
@@ -1479,6 +1550,8 @@ struct Context::Impl {
     u64 poll_tick_at_change{0};
     std::chrono::steady_clock::time_point poll_last_change{};
     u64 poll_frame_ticks_x8{0};
+    u64 poll_tick_for_seq{~u64{0}};
+    u64 poll_tick_seq_value{0};
     u64 full_hash_tick{~u64{0}};
     u64 full_hash_bytes{0};
     [[nodiscard]] u64 PollTick();
@@ -1521,6 +1594,9 @@ struct Context::Impl {
     std::unique_ptr<QuadIndirectGpu> quad_indirect;
     bool quad_indirect_failed{false};
     [[nodiscard]] QuadIndirectGpu* QuadIndirect();
+    std::unique_ptr<AccelerationStructures> acceleration;
+    bool acceleration_failed{false};
+    [[nodiscard]] AccelerationStructures* Acceleration();
     std::unique_ptr<VertexStageGpu> vertex_stage;
     bool vertex_stage_failed{false};
     [[nodiscard]] VertexStageGpu* VertexStage();
@@ -1589,6 +1665,9 @@ struct Context::Impl {
     std::atomic<bool> raw_split_import{true};
     std::atomic<u64> split_raw_epoch{0};
     std::atomic<u64> split_raw_epoch_unaliased{0};
+    u64 split_raw_seq{0};
+    u64 split_raw_unaliased_seq{0};
+    u64 split_mirror_pass{1};
     u32 barrier_merge{0};
     bool flush_tracked{false};
     bool mirror_hash_tracked{false};
@@ -1756,7 +1835,8 @@ struct Context::Impl {
     void FailSubmitJob(SubmitJob& job);
     void RestoreLastSubmit(const SubmitJob& job);
     [[nodiscard]] VkResult SettleDeferredSubmits();
-    void NoteDeviceLost(const char* where);
+    void NoteDeviceLost(const char* where, u64 failed_submit_seq = 0,
+                        std::source_location location = std::source_location::current());
     void NoteIfDeviceLost(const char* where);
     void DescribeDeviceFault();
     void DescribePendingFault();
@@ -1786,9 +1866,7 @@ struct Context::Impl {
     };
     bool UploadPoolRanges(std::span<const PoolUpload> ranges, bool in_use);
     VkResult ImportPoolBuffer(Pool& pool, u8* host, std::string& error);
-    void PinImportedHost(Common::HostMemory*& memory, const void*& host, u64& size,
-                         const void* range_host, u64 range_size);
-    void UnpinImportedHost(Common::HostMemory*& memory, const void*& host, u64& size);
+    void PinImportedHost(std::optional<ImportedHostPin>& pin, const void* host, u64 size);
     void CreateTextureNow(const VC::TextureDesc& desc);
     [[nodiscard]] std::shared_ptr<Texture> BuildTexture(const VC::TextureDesc& desc);
     [[nodiscard]] std::shared_ptr<Texture> TargetAlias(const Texture& texture,
@@ -1832,8 +1910,16 @@ struct Context::Impl {
         }
     }
 
+    [[nodiscard]] bool VirtualRangeHiddenFromCpu(const Pool& virtual_pool, u64 offset,
+                                                 u64 size) const;
     bool ResolveVirtualRange(const Pool& virtual_pool, u64 offset, u64 size, Pool*& physical,
                              u64& physical_offset) const;
+
+    struct VirtualPiece {
+        u64 size;
+        bool mapped;
+    };
+    [[nodiscard]] VirtualPiece FirstVirtualPiece(u64 address, u64 size) const;
 
     [[nodiscard]] bool StorageCurrent(const Storage& s, u64 seq, bool scaled_ok = false) const {
         return !s.sparse && s.contents_valid && !s.force_upload &&
@@ -1849,7 +1935,14 @@ struct Context::Impl {
     [[nodiscard]] ImageRecycleKey RecycleKeyOf(const Storage& s) const;
     void RemoveStorageSpan(const Storage& s);
     void NoteNewTarget(const Storage& s);
+    [[nodiscard]] static constexpr u64 SpareImageLimit(bool target, u64 capacity) {
+        return capacity >= StorageTrimPlan::FULL_RECYCLE_BUDGET ? capacity / 2
+               : target                                         ? capacity / 4
+                                                                : capacity / 32;
+    }
     void RecycleImage(Storage& s, u64 capacity);
+    void KeepRetiredImage(const ImageRecycleKey& key, vk::Image image);
+    void KeepSpareImage(const ImageRecycleKey& key, vk::Image image, u64 bytes, u64 capacity);
     void TrimRecycledImages(u64 capacity, u64 presents);
     void ClearRecycledImages();
     bool EnsureImage(Storage& s);
@@ -1863,7 +1956,7 @@ struct Context::Impl {
     void NotifyCpuWriteNow(u64 address, u64 size, bool host_write = false);
     void FlushedRuns(Pool& pool, u64 begin, u64 size, std::vector<std::pair<u64, u64>>& runs);
     void NotifyHostWriteNow(u64 address, u64 size);
-    void NotifyTextureWrittenNow(u64 texture_serial);
+    void NotifyTextureWrittenNow(u64 texture_serial, u32 replacement_mask);
     bool SettleLinearWriteback(Storage& s);
     void DetectGuestChange(Storage& s, u64 seq);
     bool TakePoolCpuWrites(Pool& pool);

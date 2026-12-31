@@ -1,6 +1,6 @@
 ---
 name: verify-eglantine-nvn
-description: "Verify Eglantine NVN HLE IPC, recorder, and Vulkan replay backends with targeted Catch2 tests, feature maps, skip accounting, platform notes, and evidence. Use when changing or triaging src/core/hle/nvn, src/video_core/nvn, src/video_core/renderer_vulkan/nvn, or src/tests/nvn."
+description: "Verify Eglantine NVN HLE IPC, recorder, and Vulkan replay backends with targeted Catch2 tests, feature maps, skip accounting, platform notes, and evidence; also maps the emulated GPU path beside NVN for wrong or black frames, device loss, sync, present and VRAM symptoms. Use when changing or triaging src/core/hle/nvn, src/video_core/nvn, src/video_core/renderer_vulkan/nvn, src/tests/nvn, or comparing the emulated GPU with NVN."
 version: 1.0.0
 author: Eglantine contributors
 license: MIT
@@ -28,6 +28,7 @@ is:
   profiling. `src/video_core/renderer_vulkan/nvn/DESIGN.md` is the architecture
   record for this layer.
 - `src/tests/nvn/`: Catch2 tests compiled into the `tests` target.
+- `.claude/skills/verify-eglantine-nvn/features/emulated-gpu.md`: symptom map that places each emulated GPU feature beside its NVN counterpart, with source paths, contract, debug tools and tests. Read its section for the symptom before searching; compare both paths first when the emulated GPU is black and NVN is right.
 
 ## Build
 
@@ -65,7 +66,7 @@ package.
 `Vulkan::Device` enables buffer device address and host memory import only
 when NVN HLE resolves on. The shared fixture's `HeadlessVulkanOptions` lets a
 test choose `nvn_hle`, `graphics_path` and `nvn_pipeline_library` without the
-environment variable; the fixture saves and restores those settings and
+switch; the fixture saves and restores those settings and
 `EDEN_NX2_NVN_HLE` around the device lifetime. Tests that need raw-global,
 buffer device address or host import pass `.nvn_hle = true`, so a plain run
 covers them; the GPL emulated-path test pins `.graphics_path = Emulated`.
@@ -74,7 +75,7 @@ Run both modes and report each:
 
 ```sh
 ./build/bin/tests "[nvn]"
-EDEN_NX2_NVN_HLE=1 ./build/bin/tests "[nvn]"
+./build/bin/tests --set EDEN_NX2_NVN_HLE=1 "[nvn]"
 ```
 
 ## Linux and Windows
@@ -252,7 +253,7 @@ GPU and vendor notes:
 | Sparse-capable hardware | Sparse tests require sparse residency images and may require a sparse graphics queue or native BC6H sparse residency |
 | Device without native BCn | Some block-view tests skip when native BC4 images or BCn encoders are unavailable |
 
-Settings and environment variables that change what is exercised:
+Settings and switches that change what is exercised (`EDEN_TEST_*` and `EDEN_NVN_*` harness inputs are environment variables; the emulator's own switches go to `tests` as `--set NAME=value`):
 
 - `EDEN_NX2_NVN_HLE`: overrides `graphics_path`; any value except `0` enables HLE.
   The shared fixture saves, clears and restores it for tests that pass an
@@ -280,7 +281,8 @@ Settings and environment variables that change what is exercised:
 
 ## Keep the map current
 
-The feature map lives in `features/README.md`. Each feature file records source
+The feature map lives in `features/README.md`, with the emulated GPU map in
+`.claude/skills/verify-eglantine-nvn/features/emulated-gpu.md`. Each feature file records source
 paths, behavior and risk, tests and tags, runnable commands, prerequisites,
 platform notes, GPU capability notes, a coverage status table, known gaps and
 evidence. Status values are defined in `features/README.md`.

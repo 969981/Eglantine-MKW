@@ -1,0 +1,148 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words {
+    uint word[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer WordsOut {
+    uint word[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Matrix {
+    float value[12];
+};
+
+layout(push_constant) uniform Constants {
+    uint64_t vertices;
+    uint64_t indices;
+    uint64_t transform;
+    uint64_t host_vertices;
+    uint64_t blocks;
+    uint64_t primitive_map;
+    uint first_primitive;
+    uint first_triangle;
+    uint triangles;
+    uint vertex_count;
+    uint stride;
+    uint format;
+    uint index_type;
+};
+
+const uint INDEX_NONE = 3;
+const uint INVALID = 0xffffffffu;
+
+uint LoadWord(uint64_t address) {
+    return Words(address & ~uint64_t(3)).word[0];
+}
+
+uint LoadByte(uint64_t address) {
+    return bitfieldExtract(LoadWord(address), int(uint(address) & 3u) * 8, 8);
+}
+
+uint LoadHalf(uint64_t address) {
+    const uint offset = uint(address) & 3u;
+    if (offset == 3u) {
+        return LoadByte(address) | (LoadByte(address + 1) << 8);
+    }
+    return bitfieldExtract(LoadWord(address), int(offset) * 8, 16);
+}
+
+uint LoadUnaligned(uint64_t address) {
+    const uint shift = (uint(address) & 3u) * 8u;
+    const uint low = LoadWord(address);
+    if (shift == 0u) {
+        return low;
+    }
+    return (low >> shift) | (LoadWord(address + 4) << (32u - shift));
+}
+
+uint VertexIndex(uint corner) {
+    uint index = corner;
+    if (index_type == 0) {
+        index = LoadByte(indices + corner);
+    } else if (index_type == 1) {
+        index = LoadHalf(indices + uint64_t(corner) * 2);
+    } else if (index_type == 2) {
+        index = LoadUnaligned(indices + uint64_t(corner) * 4);
+    }
+    return index < vertex_count ? index : INVALID;
+}
+
+vec3 Position(uint index) {
+    const uint64_t at = vertices + uint64_t(index) * stride;
+    switch (format) {
+    case 0x16:
+        return vec3(uintBitsToFloat(uvec2(LoadUnaligned(at), LoadUnaligned(at + 4))), 0.0);
+    case 0x22:
+    case 0x2e:
+        return uintBitsToFloat(
+            uvec3(LoadUnaligned(at), LoadUnaligned(at + 4), LoadUnaligned(at + 8)));
+    case 0x11:
+        return vec3(unpackHalf2x16(LoadUnaligned(at)), 0.0);
+    case 0x12:
+        return vec3(unpackUnorm2x16(LoadUnaligned(at)), 0.0);
+    case 0x13:
+        return vec3(unpackSnorm2x16(LoadUnaligned(at)), 0.0);
+    case 0x1d:
+    case 0x29:
+        return vec3(unpackHalf2x16(LoadUnaligned(at)), unpackHalf2x16(LoadHalf(at + 4)).x);
+    case 0x1e:
+    case 0x2a:
+        return vec3(unpackUnorm2x16(LoadUnaligned(at)), unpackUnorm2x16(LoadHalf(at + 4)).x);
+    case 0x1f:
+    case 0x2b:
+        return vec3(unpackSnorm2x16(LoadUnaligned(at)), unpackSnorm2x16(LoadHalf(at + 4)).x);
+    case 0x25:
+        return unpackUnorm4x8(LoadUnaligned(at)).xyz;
+    case 0x26:
+        return unpackSnorm4x8(LoadUnaligned(at)).xyz;
+    case 0x3d: {
+        const uint value = LoadUnaligned(at);
+        return vec3(value & 0x3ffu, value >> 10 & 0x3ffu, value >> 20 & 0x3ffu) / 1023.0;
+    }
+    }
+    return uintBitsToFloat(uvec3(0x7fc00000u));
+}
+
+void main() {
+    const uint triangle = first_triangle + gl_GlobalInvocationID.x;
+    if (triangle >= triangles) {
+        return;
+    }
+    const uint primitive = first_primitive + triangle;
+    const uint block = primitive / 3;
+    const uint slot = primitive - block * 3;
+    WordsOut host = WordsOut(host_vertices + uint64_t(primitive) * 36);
+    WordsOut guest = WordsOut(blocks + uint64_t(block) * 0x80 + slot * 36);
+    bool inactive = false;
+    for (uint corner = 0; corner < 3; ++corner) {
+        const uint index = VertexIndex(triangle * 3 + corner);
+        uvec3 bits = uvec3(0x7fc00000u);
+        if (index != INVALID) {
+            vec3 position = Position(index);
+            if (transform != 0) {
+                Matrix m = Matrix(transform);
+                const vec4 p = vec4(position, 1.0);
+                position = vec3(dot(vec4(m.value[0], m.value[1], m.value[2], m.value[3]), p),
+                                dot(vec4(m.value[4], m.value[5], m.value[6], m.value[7]), p),
+                                dot(vec4(m.value[8], m.value[9], m.value[10], m.value[11]), p));
+            }
+            bits = floatBitsToUint(position);
+        }
+        inactive = inactive || any(greaterThanEqual(bits & uvec3(0x7fffffffu), uvec3(0x7f800000u)));
+        for (uint axis = 0; axis < 3; ++axis) {
+            host.word[corner * 3 + axis] = bits[axis];
+            guest.word[corner * 3 + axis] = bits[axis];
+        }
+    }
+    if (inactive) {
+        host.word[0] = 0x7fc00000u;
+        guest.word[0] = 0x7fc00000u;
+    }
+    WordsOut(primitive_map + uint64_t(primitive) * 4).word[0] = block << 4 | slot;
+}

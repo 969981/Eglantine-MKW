@@ -24,15 +24,17 @@
 
 namespace Common {
 
+struct HostPageLayout {
+    u64 size;
+    int shift = std::countr_zero(size);
+    u64 mask = ~(size - 1);
+};
+
 #ifdef _WIN32
-constexpr u64 HostPageSize = 0x1000;
-constexpr u64 HostPageBits = 12;
-constexpr u64 HostPageMask = ~(HostPageSize - 1);
+inline constexpr HostPageLayout HostPage{0x1000};
 bool CommitVectorPage(uintptr_t addr, bool write) noexcept;
 #else
-inline const u64 HostPageSize = sysconf(_SC_PAGESIZE);
-inline const u64 HostPageBits = std::countr_zero(HostPageSize);
-inline const u64 HostPageMask = ~(HostPageSize - 1);
+inline const HostPageLayout HostPage{static_cast<u64>(sysconf(_SC_PAGESIZE))};
 #endif
 
 void* AllocateMemoryPages(std::size_t size) noexcept;
@@ -48,7 +50,7 @@ public:
     {
         base_ptr = static_cast<T*>(AllocateMemoryPages(alloc_size));
 
-        auto denom = HostPageSize * 64;
+        auto denom = HostPage.size * 64;
         committed_pages = std::vector<std::atomic<u64>>((alloc_size + denom - 1) / denom);
     }
 
@@ -67,7 +69,7 @@ public:
             alloc_size = new_size;
             base_ptr = static_cast<T*>(AllocateMemoryPages(alloc_size));
 
-            auto denom = HostPageSize * 64;
+            auto denom = HostPage.size * 64;
             committed_pages = std::vector<std::atomic<u64>>((alloc_size + denom - 1) / denom);
         }
     }
@@ -105,7 +107,7 @@ public:
         u64 base = reinterpret_cast<u64>(&base_ptr[start]);
         const u64 end = reinterpret_cast<u64>(&base_ptr[end_]);
 
-        const u64 end_page = AlignUp(base, HostPageSize);
+        const u64 end_page = AlignUp(base, HostPage.size);
         const u64 first_size = (std::min)(end_page, end) - base;
 
         if (IsCommittedPage(start)) {
@@ -117,12 +119,12 @@ public:
 
         base = end_page;
 
-        for (u64 page = base; page < end; page += HostPageSize) {
+        for (u64 page = base; page < end; page += HostPage.size) {
             if (!IsCommittedPage((page - reinterpret_cast<u64>(base_ptr)) / sizeof(T))) {
                 continue;
             }
 
-            std::memset(reinterpret_cast<void*>(page), 0, (std::min)(HostPageSize, end - page));
+            std::memset(reinterpret_cast<void*>(page), 0, (std::min)(HostPage.size, end - page));
         }
     }
 
@@ -130,7 +132,7 @@ public:
         const u64 base = static_cast<u64>(index) * sizeof(T);
         const u64 end = static_cast<u64>(end_) * sizeof(T);
 
-        for (u64 page = AlignDown(base, HostPageSize); page < end; page += HostPageSize) {
+        for (u64 page = AlignDown(base, HostPage.size); page < end; page += HostPage.size) {
             if (!IsCommittedPage(page / sizeof(T))) {
                 CommitPage(page / sizeof(T));
             }
@@ -160,20 +162,20 @@ private:
             return false;
         }
 
-        auto page = (index * sizeof(T)) >> HostPageBits;
+        auto page = (index * sizeof(T)) >> HostPage.shift;
         auto val = committed_pages[page >> 6].load(std::memory_order_acquire);
         return (val >> (page & 63)) & 1;
     }
 
     constexpr bool CommitPage(std::size_t index) noexcept {
-        auto page_index = (index * sizeof(T)) >> HostPageBits;
-        auto page = reinterpret_cast<uintptr_t>(base_ptr + index) & HostPageMask;
+        auto page_index = (index * sizeof(T)) >> HostPage.shift;
+        auto page = reinterpret_cast<uintptr_t>(base_ptr + index) & HostPage.mask;
 #if defined(_WIN32)
         if (!CommitVectorPage(page, true)) {
             return false;
         }
 #else
-        if (mprotect(reinterpret_cast<void*>(page), HostPageSize, PROT_READ | PROT_WRITE) != 0) {
+        if (mprotect(reinterpret_cast<void*>(page), HostPage.size, PROT_READ | PROT_WRITE) != 0) {
             LOG_ERROR(Common_Memory, "Failed to commit large buffer region at index {}, error {}", index, strerror(errno));
             return false;
         }

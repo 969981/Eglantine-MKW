@@ -6,9 +6,9 @@
 
 #pragma once
 
+#include "common/alignment.h"
 #include "common/div_ceil.h"
 
-#include "core/det_mode.h"
 #include "core/hle/service/cmif_types.h"
 #include "core/hle/service/ipc_helpers.h"
 #include "core/hle/service/service.h"
@@ -342,9 +342,6 @@ void ReadInArgument(bool is_domain, CallArguments& args, const u8* raw_data, HLE
             auto& buffer = temp[OutBufferIndex];
             if (ctx.CanWriteBuffer(OutBufferIndex)) {
                 buffer.resize_destructive(ctx.GetWriteBufferSize(OutBufferIndex));
-                if (Core::Det::ModeActive()) {
-                    std::memset(buffer.data(), 0, buffer.size());
-                }
             } else {
                 buffer.resize_destructive(0);
             }

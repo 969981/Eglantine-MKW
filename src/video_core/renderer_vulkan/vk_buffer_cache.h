@@ -9,14 +9,19 @@
 
 #pragma once
 
+#include <atomic>
 #include <limits>
+#include <memory>
+#include <unordered_map>
 
 #include <boost/container/small_vector.hpp>
 
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/buffer_cache/memory_tracker_base.h"
+#include "video_core/buffer_cache/uniform_stream_reuse.h"
 #include "video_core/buffer_cache/usage_tracker.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/renderer_vulkan/vk_buffer_arena.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_host_import.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
@@ -26,6 +31,10 @@
 #include "video_core/surface.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
+
+namespace Tegra {
+class MemoryManager;
+}
 
 namespace Vulkan {
 
@@ -64,12 +73,19 @@ public:
 
     [[nodiscard]] bool IsRegionUsedInPass(u64 offset, u64 size) const noexcept;
 
+    void NoteUpload() noexcept;
+
     void MarkUsage(u64 offset, u64 size) noexcept;
 
-    void ResetUsageTracking() noexcept {
-        tracker.Reset();
-        last_mark_tick = ~u64{0};
-        ++usage_serial;
+    void ResetUsageTracking() noexcept;
+
+    void ResetPrevUsageTracking() noexcept {
+        if (prev_tracker_dirty) {
+            prev_tracker.Reset();
+            prev_tracker_dirty = false;
+        }
+        prev_whole_used = false;
+        prev_usage_tick = 0;
     }
 
     [[nodiscard]] u64 LastUsageTick() const noexcept {
@@ -90,20 +106,35 @@ private:
 
     const Device* device{};
     Scheduler* scheduler{};
+    const BufferArena* arena{};
     vk::Buffer buffer;
     std::vector<BufferView> views;
+    void RollUsageTick(u64 now) noexcept;
+    void MarkUsageWhole(u64 now) noexcept;
+    void MarkUsageSlow(u64 offset, u64 size, u64 now) noexcept;
+
     VideoCommon::UsageTracker tracker;
+    VideoCommon::UsageTracker prev_tracker;
     VideoCommon::UsageTracker pass_tracker;
     VkDeviceAddress device_address{};
     u64 last_usage_tick{};
+    u64 prev_usage_tick{};
     u64 pass_epoch{};
     u64 last_mark_tick{~u64{0}};
     u64 last_mark_epoch{};
     u64 last_mark_offset{};
     u64 last_mark_size{};
+    u64 last_upload_tick{};
+    std::array<u64, 2> last_tracked_offset{~u64{0}, ~u64{0}};
+    std::array<u64, 2> last_tracked_size{};
     u32 usage_serial{};
     bool is_null{};
     bool sparse_compatible{};
+    bool has_usage_tracking{};
+    bool curr_whole_used{};
+    bool prev_whole_used{};
+    bool tracker_dirty{};
+    bool prev_tracker_dirty{};
 };
 
 class QuadIndexBuffer;
@@ -123,7 +154,32 @@ public:
 
     void TickFrame(Common::SlotVector<Buffer>& slot_buffers) noexcept;
 
-    u32 SetVertexRepackLayout(const Tegra::Engines::Maxwell3D::Regs& regs, bool dynamic_input);
+    u32 SetVertexRepackLayout(const Tegra::Engines::Maxwell3D::Regs& regs, bool dynamic_input,
+                              bool state_dirty = true);
+    [[nodiscard]] BufferArena& Arena() noexcept {
+        return arena;
+    }
+
+    [[nodiscard]] const BufferArena& Arena() const noexcept {
+        return arena;
+    }
+
+    [[nodiscard]] static bool Collecting() noexcept {
+        return BufferArena::Collecting();
+    }
+
+    [[nodiscard]] u64 UsageStamp() const noexcept {
+        return arena.Now();
+    }
+
+    [[nodiscard]] u64 WriteStamp() const noexcept {
+        return arena.Now();
+    }
+
+    void WaitForWrite(u64 stamp) {
+        arena.WaitForWrite(stamp);
+    }
+
 
     [[nodiscard]] u32 VertexRepackBindings() const noexcept {
         return vertex_repack_mask;
@@ -139,6 +195,12 @@ public:
 
     bool AnyVertexRepacked() const {
         return vertex_repack_mask != 0;
+    }
+
+    GuestDescriptorQueue* SwapDescriptorQueue(GuestDescriptorQueue* queue) noexcept {
+        GuestDescriptorQueue* const old = guest_descriptor_queue;
+        guest_descriptor_queue = queue;
+        return old;
     }
 
     bool IsFree(u64 tick);
@@ -175,6 +237,10 @@ public:
                     std::span<const VideoCommon::BufferCopy> copies, bool barrier,
                     bool can_reorder_upload = false);
 
+    [[nodiscard]] bool CanBatchListPageCopies() const noexcept;
+
+    u64 CopyListPageBatch(std::vector<VideoCommon::Nx2ListPageCopy<VkBuffer>> copies);
+
     void PostCopyBarrier();
 
     void ClearBuffer(VkBuffer dest_buffer, u32 offset, size_t size, u32 value);
@@ -183,6 +249,8 @@ public:
                          u32 num_indices, VkBuffer buffer, u32 offset, u32 size, bool provoke_last);
 
     void BindQuadIndexBuffer(PrimitiveTopology topology, u32 first, u32 count, bool provoke_last);
+    [[nodiscard]] bool HasQuadIndexCapacity(PrimitiveTopology topology, u32 required_indices,
+                                            bool provoke_last) const noexcept;
     void BindGeneratedIndexBuffer(const StagingBufferRef& indices);
 
     void BindVertexBuffer(u32 index, VkBuffer buffer, u32 offset, u32 size, u32 stride);
@@ -197,17 +265,23 @@ public:
         VkBuffer buffer;
         VkDeviceAddress device_address;
         u32 offset;
+        u32 alloc_size{};
+        u64 stream_epoch0{};
+        u64 stream_epoch1{};
         const u8* mapped{};
     };
 
     std::span<u8> BindMappedUniformBuffer([[maybe_unused]] size_t stage,
                                           [[maybe_unused]] u32 binding_index,
                                           u32 size) {
-        const StagingBufferRef ref = staging_pool.Request(size, MemoryUsage::Upload);
+        const StagingBufferRef ref = UploadPool().Request(size, MemoryUsage::Upload);
         last_stream_uniform = StreamUniformRef{
             .buffer = ref.buffer,
             .device_address = ref.device_address,
             .offset = static_cast<u32>(ref.offset),
+            .alloc_size = size,
+            .stream_epoch0 = ref.stream_epoch0,
+            .stream_epoch1 = ref.stream_epoch1,
             .mapped = ref.mapped_span.data(),
         };
         RebindStreamUniform(last_stream_uniform, size);
@@ -224,7 +298,7 @@ public:
     }
 
     [[nodiscard]] bool CanImportHostMemory() const noexcept {
-        return host_importer.Usable();
+        return host_importer.CanImport();
     }
 
     [[nodiscard]] uintptr_t HostImportChunkSize() const {
@@ -234,15 +308,16 @@ public:
     bool TryBindImportedUniformBuffer(const u8* host_ptr, u32 size,
                                       std::span<const u8> chunk = {}) {
         const u64 alignment = device.GetUniformBufferAlignment();
-        if (alignment > 1 && (reinterpret_cast<uintptr_t>(host_ptr) & 0xfff) % alignment != 0) {
+        if (alignment > 1 &&
+            ((reinterpret_cast<uintptr_t>(host_ptr) & 0xfff) & (alignment - 1)) != 0) {
             return false;
         }
         HostImporter::Ref ref;
         if (!host_importer.Get(host_ptr, size, ref, chunk)) {
             return false;
         }
-        guest_descriptor_queue.AddBuffer(ref.buffer, ref.address, ref.offset, size);
-        guest_descriptor_queue.TraceMappedBuffer({host_ptr, size});
+        guest_descriptor_queue->AddBuffer(ref.buffer, ref.address, ref.offset, size);
+        guest_descriptor_queue->TraceMappedBuffer({host_ptr, size});
         return true;
     }
 
@@ -251,9 +326,86 @@ public:
     }
 
     void RebindStreamUniform(const StreamUniformRef& ref, u32 size) {
-        guest_descriptor_queue.AddBuffer(ref.buffer, ref.device_address, ref.offset, size);
-        if (ref.mapped) guest_descriptor_queue.TraceMappedBuffer({ref.mapped, size});
+        if (ref.stream_epoch0 != 0) [[likely]] {
+            UploadPool().TouchStreamRange(ref.offset, ref.alloc_size);
+        }
+        guest_descriptor_queue->AddBuffer(ref.buffer, ref.device_address, ref.offset, size);
+        if (ref.mapped) guest_descriptor_queue->TraceMappedBuffer({ref.mapped, size});
     }
+
+    [[nodiscard]] bool IsStreamUniformAlive(const StreamUniformRef& ref) const noexcept {
+        if (ref.stream_epoch0 != 0) [[likely]] {
+            return UploadPool().IsStreamRangeReusable(ref.offset, ref.alloc_size, ref.stream_epoch0,
+                                                      ref.stream_epoch1);
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool HasRenderUniformPool() const noexcept {
+        return render_uniform_pool != nullptr;
+    }
+
+    [[nodiscard]] u16 ReserveDeferredUniformEntry() noexcept {
+        return guest_descriptor_queue->ReserveDeferredEntry();
+    }
+
+    void TickFrameRender();
+
+    void ExtendRenderUniformsTick(u64 from_tick) noexcept;
+
+    static constexpr size_t RenderInlineRingBytes = 16 * 1024 * 1024;
+    static_assert((RenderInlineRingBytes & (RenderInlineRingBytes - 1)) == 0);
+
+    [[nodiscard]] std::pair<u8*, u32> AllocRenderInline(u32 bytes) noexcept {
+        if (!render_inline_ring || bytes == 0 || bytes > 65536) [[unlikely]] {
+            return {nullptr, 0};
+        }
+        const u32 alloc = (bytes + 7u) & ~7u;
+        const u32 off = static_cast<u32>(inline_ring_write & (RenderInlineRingBytes - 1));
+        const u64 pad =
+            (u64{off} + alloc > RenderInlineRingBytes) ? (RenderInlineRingBytes - off) : 0;
+        const u64 needed = pad + alloc;
+        if (inline_ring_write + needed - inline_ring_freed_cache > RenderInlineRingBytes)
+            [[unlikely]] {
+            inline_ring_freed_cache = inline_ring_freed.load(std::memory_order_acquire);
+            if (inline_ring_write + needed - inline_ring_freed_cache > RenderInlineRingBytes) {
+                return {nullptr, 0};
+            }
+        }
+        const u32 res_off = pad != 0 ? 0u : off;
+        inline_ring_write += needed;
+        return {render_inline_ring.get() + res_off, res_off};
+    }
+
+    [[nodiscard]] u64 InlineRingWritePos() const noexcept {
+        return inline_ring_write;
+    }
+
+    void ReleaseRenderInline(u64 end_pos) noexcept {
+        if (end_pos != 0) {
+            inline_ring_freed.store(end_pos, std::memory_order_release);
+        }
+    }
+
+    [[nodiscard]] const u8* RenderInlineBase() const noexcept {
+        return render_inline_ring.get();
+    }
+
+    [[nodiscard]] std::span<const u8> RenderInlineSpan() const noexcept {
+        return render_inline_ring
+                   ? std::span<const u8>{render_inline_ring.get(), RenderInlineRingBytes}
+                   : std::span<const u8>{};
+    }
+
+    void ResolveDeferredUniforms(size_t channel_id,
+                                 std::span<const VideoCommon::DeferredStreamUniform> uniforms,
+                                 std::span<DescriptorUpdateEntry> entries,
+                                 bool use_descriptor_buffer,
+                                 Tegra::MaxwellDeviceMemoryManager& device_memory,
+                                 std::span<const u8> inline_data = {});
+
+    [[nodiscard]] const u8* LookupRenderGpuPageHost(const Tegra::MemoryManager& mem,
+                                                    GPUVAddr gpu_page) noexcept;
 
     [[nodiscard]] VkDeviceSize SparseAlignmentFor(bool sparse_compatible) const noexcept {
         if (!sparse_compatible || !multi_range_buffers.use_sparse) {
@@ -309,7 +461,7 @@ public:
         if (format == VideoCore::Surface::PixelFormat::Invalid) {
             format = VideoCore::Surface::PixelFormat::R8_UNORM;
         }
-        guest_descriptor_queue.AddTexelBuffer(buffer.View(offset, size, format),
+        guest_descriptor_queue->AddTexelBuffer(buffer.View(offset, size, format),
                                               buffer.DeviceAddress(), offset, size,
                                               TexelBufferFormat(format));
     }
@@ -328,13 +480,20 @@ private:
     void BindBuffer(const Buffer& buffer, u32 offset, u32 size) {
         const VkBuffer handle = buffer.Handle();
         if (handle == VK_NULL_HANDLE) {
-            guest_descriptor_queue.AddBuffer(handle, 0, 0, VK_WHOLE_SIZE);
+            guest_descriptor_queue->AddBuffer(handle, 0, 0, VK_WHOLE_SIZE);
         } else {
-            guest_descriptor_queue.AddBuffer(handle, buffer.DeviceAddress(), offset, size);
+            guest_descriptor_queue->AddBuffer(handle, buffer.DeviceAddress(), offset, size);
         }
     }
 
     VkFormat TexelBufferFormat(VideoCore::Surface::PixelFormat format) const;
+
+    [[nodiscard]] StagingBufferPool& UploadPool() noexcept {
+        return upload_pool ? *upload_pool : staging_pool;
+    }
+    [[nodiscard]] const StagingBufferPool& UploadPool() const noexcept {
+        return upload_pool ? *upload_pool : staging_pool;
+    }
 
     void ReserveNullBuffer();
     vk::Buffer CreateNullBuffer();
@@ -345,7 +504,30 @@ private:
     const MasterSemaphore& master_semaphore;
     StagingBufferPool& staging_pool;
     HostImporter host_importer;
-    GuestDescriptorQueue& guest_descriptor_queue;
+    GuestDescriptorQueue* guest_descriptor_queue;
+    BufferArena arena;
+    std::unique_ptr<StagingBufferPool> upload_pool;
+    std::unique_ptr<StagingBufferPool> render_uniform_pool;
+    std::unique_ptr<u8[]> render_inline_ring;
+    u64 inline_ring_write{};
+    u64 inline_ring_freed_cache{};
+    alignas(64) std::atomic<u64> inline_ring_freed{};
+    using RenderUniformReuse = VideoCommon::UniformStreamReuse<StreamUniformRef>;
+    std::unordered_map<size_t, std::unique_ptr<RenderUniformReuse>> render_uniform_reuse;
+    size_t last_render_reuse_channel{~size_t{0}};
+    RenderUniformReuse* last_render_reuse{};
+    std::vector<u8> render_large_scratch;
+    struct RenderPageMemo {
+        static constexpr size_t Slots = 8;
+        const Tegra::MemoryManager* memory{};
+        u64 serial{};
+        std::array<GPUVAddr, Slots> gpu_pages{~GPUVAddr{0}, ~GPUVAddr{0}, ~GPUVAddr{0},
+                                              ~GPUVAddr{0}, ~GPUVAddr{0}, ~GPUVAddr{0},
+                                              ~GPUVAddr{0}, ~GPUVAddr{0}};
+        std::array<const u8*, Slots> host_ptrs{};
+        u32 cursor{};
+    };
+    RenderPageMemo render_page_memo{};
 
     std::array<std::shared_ptr<QuadIndexBuffer>, 2> quad_array_index_buffers;
     std::array<std::shared_ptr<QuadIndexBuffer>, 2> quad_strip_index_buffers;
@@ -356,6 +538,8 @@ private:
     std::unique_ptr<VertexRepackPass> vertex_repack_pass;
     u32 vertex_repack_mask{};
     bool static_vertex_repack{};
+    bool vertex_repack_layout_valid{};
+    bool vertex_repack_dynamic_input{};
     QuadIndexedPass quad_index_pass;
 
     MultiRangeBufferCache multi_range_buffers;
@@ -371,6 +555,13 @@ private:
     VkDeviceSize bound_index_offset = 0;
     VkIndexType bound_index_type = VK_INDEX_TYPE_UINT32;
     u64 bound_index_epoch = 0;
+    PrimitiveTopology bound_index_topology{};
+    IndexFormat bound_index_format{};
+    u32 bound_index_first = 0;
+    u32 bound_index_num = 0;
+    VkBuffer bound_index_source = VK_NULL_HANDLE;
+    u32 bound_index_source_offset = 0;
+    bool bound_index_provoke_last = false;
     bool bound_index_valid = false;
 };
 
@@ -379,15 +570,6 @@ struct BufferCacheParams {
     using Buffer = Vulkan::Buffer;
     using Async_Buffer = Vulkan::StagingBufferRef;
     using MemoryTracker = VideoCommon::MemoryTrackerBase<Tegra::MaxwellDeviceMemoryManager>;
-
-    static constexpr bool IS_OPENGL = false;
-    static constexpr bool HAS_PERSISTENT_UNIFORM_BUFFER_BINDINGS = false;
-    static constexpr bool HAS_FULL_INDEX_AND_PRIMITIVE_SUPPORT = false;
-    static constexpr bool NEEDS_BIND_UNIFORM_INDEX = false;
-    static constexpr bool NEEDS_BIND_STORAGE_INDEX = false;
-    static constexpr bool USE_MEMORY_MAPS = true;
-    static constexpr bool SEPARATE_IMAGE_BUFFER_BINDINGS = false;
-    static constexpr bool USE_MEMORY_MAPS_FOR_UPLOADS = true;
 };
 
 using BufferCache = VideoCommon::BufferCache<BufferCacheParams>;

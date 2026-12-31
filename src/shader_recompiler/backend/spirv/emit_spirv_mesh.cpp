@@ -38,6 +38,14 @@ Id SharedWord(EmitContext& ctx, Id array, Id index) {
     return ctx.OpAccessChain(ctx.mesh_shared_u32, array, index);
 }
 
+Id AttributeWord(EmitContext& ctx, Id address) {
+    const Id index{ctx.OpShiftRightLogical(ctx.U32[1], address, ctx.Const(2U))};
+    if (ctx.stage == Stage::Task) {
+        return PayloadWord(ctx, index);
+    }
+    return SharedWord(ctx, ctx.mesh_attributes, Clamped(ctx, index, ctx.mesh_attribute_words));
+}
+
 template <typename Func>
 void If(EmitContext& ctx, Id condition, Func&& body) {
     const Id then_label{ctx.OpLabel()};
@@ -240,8 +248,14 @@ void MeshEpilogue(EmitContext& ctx) {
         return;
     }
     Barrier(ctx);
-    const Id count{ctx.OpUMin(ctx.U32[1], ctx.OpLoad(ctx.U32[1], ctx.mesh_primitive_count),
-                              ctx.Const(mesh.max_primitives))};
+    Id count{ctx.OpUMin(ctx.U32[1], ctx.OpLoad(ctx.U32[1], ctx.mesh_primitive_count),
+                        ctx.Const(mesh.max_primitives))};
+    if (Sirit::ValidId(ctx.mesh_num_workgroups)) {
+        const Id groups{ctx.OpCompositeExtract(
+            ctx.U32[1], ctx.OpLoad(ctx.U32[3], ctx.mesh_num_workgroups), 0U)};
+        count = ctx.OpSelect(ctx.U32[1], ctx.OpIEqual(ctx.U1, groups, ctx.u32_zero_value),
+                             ctx.u32_zero_value, count);
+    }
     const Id max_vertices{ctx.Const(mesh.max_vertices)};
     ctx.OpStore(max_vertices, count);
     ctx.mesh_outputs_marker = {max_vertices, count};
@@ -324,23 +338,62 @@ Id EmitIsbeRead(EmitContext& ctx, Id address) {
                         word);
 }
 
-Id EmitIsbeReadOutput(EmitContext& ctx, Id address) {
-    const Id index{ctx.OpShiftRightLogical(ctx.U32[1], address, ctx.Const(2U))};
-    if (ctx.stage == Stage::Task) {
-        return ctx.OpLoad(ctx.U32[1], PayloadWord(ctx, index));
-    }
-    return ctx.OpLoad(ctx.U32[1],
-                      SharedWord(ctx, ctx.mesh_attributes, Clamped(ctx, index, ctx.mesh_attribute_words)));
-}
-
-void EmitIsbeWriteAttribute(EmitContext& ctx, Id address, Id value) {
-    const Id index{ctx.OpShiftRightLogical(ctx.U32[1], address, ctx.Const(2U))};
-    if (ctx.stage == Stage::Task) {
-        ctx.OpStore(PayloadWord(ctx, index), value);
+void DefineIsbeStoreU16(EmitContext& ctx, const IR::Program& program) {
+    if (ctx.stage != Stage::Task && ctx.stage != Stage::Mesh) {
         return;
     }
-    ctx.OpStore(SharedWord(ctx, ctx.mesh_attributes, Clamped(ctx, index, ctx.mesh_attribute_words)),
-                value);
+    const bool needed{std::ranges::any_of(program.blocks, [](const IR::Block* block) {
+        return std::ranges::any_of(block->Instructions(), [](const IR::Inst& inst) {
+            return inst.GetOpcode() == IR::Opcode::IsbeWriteAttribute && inst.Flags<bool>();
+        });
+    })};
+    if (!needed) {
+        return;
+    }
+    const Id type{ctx.TypeFunction(ctx.void_id, ctx.U32[1], ctx.U32[1])};
+    ctx.isbe_store_u16_func = ctx.OpFunction(ctx.void_id, spv::FunctionControlMask::MaskNone, type);
+    const Id address{ctx.OpFunctionParameter(ctx.U32[1])};
+    const Id value{ctx.OpFunctionParameter(ctx.U32[1])};
+    ctx.AddLabel();
+    const Id pointer{AttributeWord(ctx, address)};
+    const Id scope{ctx.Const(static_cast<u32>(spv::Scope::Workgroup))};
+    const Id relaxed{ctx.u32_zero_value};
+    const Id half{ctx.OpBitwiseAnd(ctx.U32[1], address, ctx.Const(2U))};
+    const Id shift{ctx.OpShiftLeftLogical(ctx.U32[1], half, ctx.Const(3U))};
+    const Id header{ctx.OpLabel()};
+    const Id retry{ctx.OpLabel()};
+    const Id merge{ctx.OpLabel()};
+    ctx.OpBranch(header);
+    ctx.AddLabel(header);
+    const Id expected{ctx.OpAtomicLoad(ctx.U32[1], pointer, scope, relaxed)};
+    const Id desired{ctx.OpBitFieldInsert(ctx.U32[1], expected, value, shift, ctx.Const(16U))};
+    const Id previous{ctx.OpAtomicCompareExchange(ctx.U32[1], pointer, scope, relaxed, relaxed,
+                                                  desired, expected)};
+    const Id success{ctx.OpIEqual(ctx.U1, previous, expected)};
+    ctx.OpLoopMerge(merge, retry, spv::LoopControlMask::MaskNone);
+    ctx.OpBranchConditional(success, merge, retry);
+    ctx.AddLabel(retry);
+    ctx.OpBranch(header);
+    ctx.AddLabel(merge);
+    ctx.OpReturn();
+    ctx.OpFunctionEnd();
+}
+
+Id EmitIsbeReadOutput(EmitContext& ctx, Id address) {
+    const Id pointer{AttributeWord(ctx, address)};
+    if (Sirit::ValidId(ctx.isbe_store_u16_func)) {
+        const Id scope{ctx.Const(static_cast<u32>(spv::Scope::Workgroup))};
+        return ctx.OpAtomicLoad(ctx.U32[1], pointer, scope, ctx.u32_zero_value);
+    }
+    return ctx.OpLoad(ctx.U32[1], pointer);
+}
+
+void EmitIsbeWriteAttribute(EmitContext& ctx, IR::Inst* inst, Id address, Id value) {
+    if (inst->Flags<bool>()) {
+        ctx.OpFunctionCall(ctx.void_id, ctx.isbe_store_u16_func, address, value);
+        return;
+    }
+    ctx.OpStore(AttributeWord(ctx, address), value);
 }
 
 void EmitIsbeWriteMapU8(EmitContext& ctx, Id address, Id value) {
@@ -444,6 +497,7 @@ void EmitMeshPrologue(EmitContext& ctx) {
 }
 
 void EmitMeshEpilogue(EmitContext& ctx) {
+    ctx.ReportSampledRawMiss();
     if (ctx.stage == Stage::Task) {
         TaskEpilogue(ctx);
     } else if (ctx.stage == Stage::Mesh) {
@@ -641,7 +695,9 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
     return module.Assemble();
 }
 
-std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
+std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile, MeshDistribution mode) {
+    const bool shared_arena = mode == MeshDistribution::SharedArena;
+    const bool indirect_tasks = mode == MeshDistribution::DedicatedOutputIndirect;
     Sirit::Module module{profile.supported_spirv};
     module.AddCapability(spv::Capability::Shader);
     module.SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
@@ -671,7 +727,8 @@ std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
     const Id payload{define_buffer(0, "payload")};
     const Id offsets{define_buffer(1, "offsets")};
     const Id args{define_buffer(2, "args")};
-    const Id counter{define_buffer(3, "arena_counter")};
+    const Id counter{shared_arena ? define_buffer(3, "arena_counter") : Id{}};
+    const Id indirect_args{indirect_tasks ? define_buffer(3, "indirect_args") : Id{}};
 
     constexpr u32 num_constants{sizeof(MeshEmulationDistributionConstants) / sizeof(u32)};
     std::array<Id, num_constants> members;
@@ -703,7 +760,12 @@ std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
         return module.OpLoad(u32_type, module.OpAccessChain(constant_u32, constants,
                                                             constant(member)));
     };
-    const Id tasks{push(0)};
+    const Id max_tasks{push(0)};
+    const Id tasks{
+        indirect_tasks
+            ? module.OpUMin(u32_type, module.OpLoad(u32_type, word(indirect_args, constant(0))),
+                            max_tasks)
+            : max_tasks};
     const Id payload_words{push(1)};
     const Id capacity_words{push(2)};
     const Id block_words{push(3)};
@@ -732,7 +794,11 @@ std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
                                                   module.OpIMul(u32_type, task, payload_words),
                                                   constant(1))))};
         module.OpStore(word(offsets, task), total);
-        module.OpStore(total_var, module.OpIAdd(u32_type, total, requested));
+        const Id increment{shared_arena
+                               ? requested
+                               : module.OpUMin(u32_type, requested,
+                                   module.OpISub(u32_type, constant(~0U), total))};
+        module.OpStore(total_var, module.OpIAdd(u32_type, total, increment));
     }
     module.OpBranch(continue_label);
     module.AddLabel(continue_label);
@@ -741,11 +807,15 @@ std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
     module.AddLabel(merge);
 
     const Id total{module.OpLoad(u32_type, total_var)};
-    const Id base{module.OpAtomicIAdd(u32_type, word(counter, constant(0)),
-                                      constant(static_cast<u32>(spv::Scope::Device)), constant(0),
-                                      module.OpIMul(u32_type, total, block_words))};
-    const Id room{module.OpSelect(u32_type, module.OpULessThan(bool_type, base, capacity_words),
-                                  module.OpISub(u32_type, capacity_words, base), constant(0))};
+    Id base{constant(0)};
+    Id room{capacity_words};
+    if (shared_arena) {
+        base = module.OpAtomicIAdd(u32_type, word(counter, constant(0)),
+                                  constant(static_cast<u32>(spv::Scope::Device)), constant(0),
+                                  module.OpIMul(u32_type, total, block_words));
+        room = module.OpSelect(u32_type, module.OpULessThan(bool_type, base, capacity_words),
+                               module.OpISub(u32_type, capacity_words, base), constant(0));
+    }
     const Id dispatched{module.OpUMin(
         u32_type, module.OpUMin(u32_type, total, module.OpUDiv(u32_type, room, block_words)),
         max_groups)};
@@ -760,6 +830,96 @@ std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
     module.OpStore(word(args, constant(draw + 3)), constant(0));
     module.OpStore(word(args, constant(MESH_EMULATION_ARGS_BASE)), base);
     module.OpStore(word(args, constant(MESH_EMULATION_ARGS_TASKS)), tasks);
+    module.OpReturn();
+    module.OpFunctionEnd();
+    module.AddEntryPoint(spv::ExecutionModel::GLCompute, main, "main", interfaces);
+    module.AddExecutionMode(main, spv::ExecutionMode::LocalSize, 1U, 1U, 1U);
+    return module.Assemble();
+}
+
+std::vector<u32> EmitMeshEmulationIndirectClamp(const Profile& profile) {
+    Sirit::Module module{profile.supported_spirv};
+    module.AddCapability(spv::Capability::Shader);
+    module.SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
+    module.AddExtension("SPV_KHR_storage_buffer_storage_class");
+
+    const Id void_type{module.TypeVoid()};
+    const Id bool_type{module.TypeBool()};
+    const Id u32_type{module.TypeInt(32, false)};
+    const auto constant = [&](u32 value) { return module.Constant(u32_type, value); };
+
+    const Id array_type{module.TypeRuntimeArray(u32_type)};
+    module.Decorate(array_type, spv::Decoration::ArrayStride, 4U);
+    const Id struct_type{module.TypeStruct(array_type)};
+    module.Decorate(struct_type, spv::Decoration::Block);
+    module.MemberDecorate(struct_type, 0, spv::Decoration::Offset, 0U);
+    const Id buffer_pointer{module.TypePointer(spv::StorageClass::StorageBuffer, struct_type)};
+    const Id buffer_u32{module.TypePointer(spv::StorageClass::StorageBuffer, u32_type)};
+    std::vector<Id> interfaces;
+    const auto define_buffer = [&](u32 binding, std::string_view name) {
+        const Id buffer{module.AddGlobalVariable(buffer_pointer, spv::StorageClass::StorageBuffer)};
+        module.Decorate(buffer, spv::Decoration::Binding, binding);
+        module.Decorate(buffer, spv::Decoration::DescriptorSet, 0U);
+        module.Name(buffer, name);
+        interfaces.push_back(buffer);
+        return buffer;
+    };
+    const Id in_args{define_buffer(0, "in_args")};
+    const Id out_args{define_buffer(1, "out_args")};
+
+    const Id draw_count{define_buffer(2, "draw_count")};
+    const Id driver_bank{define_buffer(3, "driver_bank")};
+    constexpr u32 num_constants{sizeof(MeshEmulationIndirectConstants) / sizeof(u32)};
+    std::array<Id, num_constants> members;
+    members.fill(u32_type);
+    const Id constants_type{module.TypeStruct(std::span<const Id>(members))};
+    module.Decorate(constants_type, spv::Decoration::Block);
+    for (u32 i = 0; i < num_constants; ++i) {
+        module.MemberDecorate(constants_type, i, spv::Decoration::Offset, i * 4);
+    }
+    const Id constants{module.AddGlobalVariable(
+        module.TypePointer(spv::StorageClass::PushConstant, constants_type),
+        spv::StorageClass::PushConstant)};
+    interfaces.push_back(constants);
+    const Id constant_u32{module.TypePointer(spv::StorageClass::PushConstant, u32_type)};
+    if (profile.supported_spirv < 0x00010400) {
+        interfaces.clear();
+    }
+
+    const auto word = [&](Id buffer, Id index) {
+        return module.OpAccessChain(buffer_u32, buffer, constant(0), index);
+    };
+    const auto push = [&](u32 member) {
+        return module.OpLoad(u32_type,
+                             module.OpAccessChain(constant_u32, constants, constant(member)));
+    };
+    const Id main{module.OpFunction(void_type, spv::FunctionControlMask::MaskNone,
+                                    module.TypeFunction(void_type))};
+    module.AddLabel();
+    const Id max_groups{push(0)};
+    const Id vertices_per_group{push(1)};
+    const Id argument_word{push(2)};
+    const Id count_word{push(3)};
+    const Id draw_index{push(4)};
+    const Id counted{push(5)};
+    const Id first_word{push(6)};
+    const Id groups{module.OpLoad(u32_type, word(in_args, argument_word))};
+    const Id first{module.OpLoad(
+        u32_type, word(in_args, module.OpIAdd(u32_type, argument_word, constant(1))))};
+    const Id count{module.OpLoad(u32_type, word(draw_count, count_word))};
+    const Id enabled{module.OpLogicalOr(bool_type, module.OpIEqual(bool_type, counted, constant(0)),
+                                        module.OpULessThan(bool_type, draw_index, count))};
+    const Id clamped{module.OpSelect(u32_type, enabled,
+                                     module.OpUMin(u32_type, groups, max_groups), constant(0))};
+    module.OpStore(word(out_args, constant(0)), clamped);
+    module.OpStore(word(out_args, constant(1)), constant(1));
+    module.OpStore(word(out_args, constant(2)), constant(1));
+    module.OpStore(word(out_args, constant(3)),
+                   module.OpIMul(u32_type, clamped, vertices_per_group));
+    module.OpStore(word(out_args, constant(4)), constant(1));
+    module.OpStore(word(out_args, constant(5)), constant(0));
+    module.OpStore(word(out_args, constant(6)), constant(0));
+    module.OpStore(word(driver_bank, first_word), first);
     module.OpReturn();
     module.OpFunctionEnd();
     module.AddEntryPoint(spv::ExecutionModel::GLCompute, main, "main", interfaces);

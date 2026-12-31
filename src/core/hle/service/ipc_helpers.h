@@ -13,17 +13,12 @@
 #include "common/assert.h"
 #include "common/common_types.h"
 #include "core/hle/ipc.h"
-#include "core/hle/kernel/k_process.h"
-#include "core/hle/kernel/k_resource_limit.h"
-#include "core/hle/kernel/k_session.h"
 #include "core/hle/result.h"
 #include "core/hle/service/hle_ipc.h"
-#include "core/hle/service/server_manager.h"
 
 namespace IPC {
 
-constexpr Result ResultNotSupported{ErrorModule::HIPC, 1};
-constexpr Result ResultSessionClosed{ErrorModule::HIPC, 301};
+#include "core/hle/results/ipc_helpers.inc"
 
 struct ResponseBuilder {
     enum class Flags : u32 {
@@ -106,23 +101,9 @@ struct ResponseBuilder {
     inline u32 GetCurrentOffset() const { return index; }
     inline void SetCurrentOffset(u32 offset) { index = offset; }
 
-    template <class T> inline void PushIpcInterface(Service::HLERequestContext& ctx, std::shared_ptr<T> iface) {
-        auto manager = ctx.GetManager();
-        if (manager->IsDomain()) {
-            ctx.AddDomainObject(std::move(iface));
-        } else {
-            ASSERT(Kernel::GetCurrentProcess(ctx.kernel).GetResourceLimit()->Reserve(ctx.kernel, Kernel::LimitableResource::SessionCountMax, 1));
-
-            auto* session = Kernel::KSession::Create(ctx.kernel);
-            session->Initialize(ctx.kernel, nullptr, 0);
-            Kernel::KSession::Register(ctx.kernel, session);
-
-            auto next_manager = std::make_shared<Service::SessionRequestManager>(ctx.kernel, manager->GetServerManager());
-            next_manager->SetSessionHandler(iface);
-            manager->GetServerManager().RegisterSession(&session->GetServerSession(), next_manager);
-
-            ctx.AddMoveObject(&session->GetClientSession());
-        }
+    template <class T>
+    void PushIpcInterface(Service::HLERequestContext& ctx, std::shared_ptr<T> iface) {
+        PushInterface(ctx, std::move(iface));
     }
 
     template <class T, class... Args> inline void PushIpcInterface(Service::HLERequestContext& ctx, Args&&... args) {
@@ -167,6 +148,10 @@ struct ResponseBuilder {
     u32 num_handles_to_copy{};
     u32 num_objects_to_move{};
     u32 data_payload_index{};
+
+private:
+    static void PushInterface(Service::HLERequestContext& ctx,
+                              Service::SessionRequestHandlerPtr iface);
 };
 
 

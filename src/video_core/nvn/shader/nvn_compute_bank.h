@@ -23,6 +23,7 @@ struct ComputeBankInputs {
     std::array<u32, 3> group_counts{};
     std::span<const u64> separate_textures;
     std::span<const u64> separate_samplers;
+    std::span<const u64> acceleration_structures;
 };
 
 [[nodiscard]] u32 ComputeBankSize(const ComputeDriverLayout& layout) noexcept;

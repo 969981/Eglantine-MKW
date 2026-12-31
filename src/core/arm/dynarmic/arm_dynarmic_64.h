@@ -87,7 +87,7 @@ class ArmDynarmic64 final : public ArmInterface {
 public:
     ArmDynarmic64(System& system, bool uses_wall_clock, Kernel::KProcess* process,
                   DynarmicExclusiveMonitor& exclusive_monitor, std::size_t core_index,
-                  std::shared_ptr<JitBlockJournal> journal = {});
+                  std::shared_ptr<JitBlockJournal> journal);
     ~ArmDynarmic64() override;
 
     [[nodiscard]] bool IsInitialized() const { return m_jit.has_value(); }

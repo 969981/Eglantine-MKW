@@ -35,7 +35,7 @@ RUNTIME = re.compile(
     r"""(?:^\s*|[;&|`$(\[]\s*|["'])(java|javac|npx|npm|yarn|pnpm|cargo|rustc|dotnet|ruby)"""
     r"""(?:["']\s*,|\s+-|(?<=npx)\s+[\w@]|\s+(?:run|install|exec|build|test|i)\b)"""
     r"""|\b(\w[\w-]*\.jar)\b""", re.MULTILINE)
-EXCLUDED = {"tools/stack-lint.py", "tools/test_stack_lint.py"}
+EXCLUDED = {"tools/stack-lint.py", "tools/tests/test_stack_lint.py"}
 IN_USE = {
     (".github/workflows/build-linux.yml", "cargo"),
     (".github/workflows/build-macos.yml", "cargo"),

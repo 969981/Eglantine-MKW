@@ -17,6 +17,7 @@
 
 #include "common/frame_stats.h"
 #include "common/scope_exit.h"
+#include "common/switches.h"
 #include "video_core/nvn/recorder_impl.h"
 #include "video_core/nvn/submit_hashes.h"
 #include "video_core/nvn_draw_probe.h"
@@ -117,6 +118,7 @@ u32 DescriptorTable::ReplaceSerial(u64 old_serial, u64 new_serial) {
 IdSnapshot DescriptorTable::Snapshot() {
     std::lock_guard lock{mutex};
     if (dirty || !snapshot) {
+        ++snapshot_revision;
         size_t size = entries.size();
         while (size > 0 && entries[size - 1] == 0) {
             --size;
@@ -163,13 +165,13 @@ IdSnapshot DescriptorTable::Snapshot() {
                     }};
         dirty = false;
     }
-    return IdSnapshot{snapshot};
+    return IdSnapshot{snapshot, snapshot_revision};
 }
 
 
 Recorder::Impl::Impl(GuestMemory& memory_, Sink& sink_)
     : memory{memory_}, sink{sink_}, recorded_word_pool{[] {
-          const char* value = std::getenv("EDEN_NX2_NVN_RECYCLE_RECORDED_WORDS");
+          const char* value = Common::Switch::Get("EDEN_NX2_NVN_RECYCLE_RECORDED_WORDS");
           return value == nullptr || std::string_view{value} != "0"
                      ? std::make_shared<RecordedWordPool>()
                      : nullptr;
@@ -196,6 +198,14 @@ bool Recorder::Impl::GuestWrite(u64 va, const void* src, size_t size) {
         return false;
     }
     return true;
+}
+
+bool Recorder::ScalarReadGuest(u64 address, void* destination, size_t size) {
+    return impl->memory.Read(address, destination, size);
+}
+
+bool Recorder::ScalarWriteGuest(u64 address, const void* source, size_t size) {
+    return impl->memory.Write(address, source, size);
 }
 
 bool Recorder::Impl::ReadTag(u64 va, GuestTag& tag) {
@@ -819,7 +829,7 @@ void Recorder::Impl::ResolveDeferred(u64* record) {
 }
 
 u32 Recorder::Impl::DefaultExpandHelpers() {
-    if (const char* const value = std::getenv("EDEN_NX2_NVN_EXPAND_HELPERS")) {
+    if (const char* const value = Common::Switch::Get("EDEN_NX2_NVN_EXPAND_HELPERS")) {
         return static_cast<u32>(std::clamp(std::atoi(value), 0, 8));
     }
     return (std::min)(std::thread::hardware_concurrency() / 4, 3U);
@@ -1871,24 +1881,24 @@ GpuWriteState Recorder::PollGpuWrites(u64 marker, u64 address, u64 size, u64 max
     return impl->sink.PollGpuWrites(marker, address, size, max_seq);
 }
 
-void Recorder::NotifyTextureWritten(u64 texture_va) {
+void Recorder::NotifyTextureWritten(u64 texture_va, u32 replacement_mask) {
     const TextureObject* texture =
         impl->Lookup(impl->textures, ObjectKind::Texture, texture_va, __func__);
     if (!texture) {
         return;
     }
     std::lock_guard lock{impl->sink_mutex};
-    impl->sink.NotifyTextureWritten(texture->serial);
+    impl->sink.NotifyTextureWritten(texture->serial, replacement_mask);
 }
 
-bool Recorder::FlushTextureToGuest(u64 texture_va) {
+bool Recorder::FlushTextureToGuest(u64 texture_va, u32 replacement_mask) {
     const TextureObject* texture =
         impl->Lookup(impl->textures, ObjectKind::Texture, texture_va, __func__);
     if (!texture) {
         return false;
     }
     const u64 serial = texture->serial;
-    return impl->sink.FlushTextureToGuest(serial);
+    return impl->sink.FlushTextureToGuest(serial, replacement_mask);
 }
 
 void Recorder::MemoryPoolFinalize(u64 pool_va) {
@@ -2349,7 +2359,15 @@ void Recorder::Impl::AddBufferSpan(u64 begin, u64 end, u64 serial) {
         const u64 first_chunk = begin >> BUFFER_SPAN_CHUNK_SHIFT;
         const u64 last_chunk = (end - 1) >> BUFFER_SPAN_CHUNK_SHIFT;
         for (u64 chunk = first_chunk; chunk <= last_chunk; ++chunk) {
-            shard.chunks[chunk].push_back(BufferSpan{begin, end, serial});
+            auto& spans = shard.chunks[chunk];
+            if (chunk == first_chunk) {
+                const size_t slot = SpanSlot(serial);
+                if (slot >= shard.first_positions.size()) {
+                    shard.first_positions.resize(slot + 1);
+                }
+                shard.first_positions[slot] = spans.size();
+            }
+            spans.push_back(BufferSpan{begin, end, serial});
         }
     }
 }
@@ -2371,12 +2389,22 @@ void Recorder::Impl::RemoveBufferSpan(u64 begin, u64 end, u64 serial) {
                 continue;
             }
             std::vector<BufferSpan>& spans = it->second;
-            const auto span = std::ranges::find(spans.rbegin(), spans.rend(), serial,
-                                                &BufferSpan::serial);
-            if (span != spans.rend()) {
-                *span = spans.back();
-                spans.pop_back();
+            const size_t slot = SpanSlot(serial);
+            size_t position = slot < shard.first_positions.size() ? shard.first_positions[slot]
+                                                                 : spans.size();
+            if (position >= spans.size() || spans[position].serial != serial) {
+                const auto found = std::ranges::find(spans.rbegin(), spans.rend(), serial,
+                                                     &BufferSpan::serial);
+                if (found == spans.rend()) {
+                    continue;
+                }
+                position = static_cast<size_t>(std::prev(found.base()) - spans.begin());
             }
+            spans[position] = spans.back();
+            if ((spans[position].begin >> BUFFER_SPAN_CHUNK_SHIFT) == chunk) {
+                shard.first_positions[SpanSlot(spans[position].serial)] = position;
+            }
+            spans.pop_back();
         }
     }
 }
@@ -2693,7 +2721,10 @@ void Recorder::EventSignal(u64 event_va, u32 mode, u32 value) {
     if (!event) {
         return;
     }
-    static const bool timeline = std::getenv("EDEN_NX2_NVN_TIMELINE") != nullptr;
+    static const bool timeline = [] {
+        const char* const setting = Common::Switch::Get("EDEN_NX2_NVN_TIMELINE");
+        return setting != nullptr && setting[0] != '\0' && setting[0] != '0';
+    }();
     using Clock = std::chrono::steady_clock;
     std::array<Clock::time_point, 5> times{};
     const auto mark = [&](size_t index) {

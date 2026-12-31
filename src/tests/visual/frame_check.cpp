@@ -99,6 +99,7 @@ float TileError(const Frame& frame, const Frame& reference, std::size_t left, st
 Frame Shrink(const unsigned char* rgb, std::size_t width, std::size_t height,
              const Region& region) {
     Frame frame;
+    std::array<double, 3> total{};
     const auto edge = [](float from, float to, std::size_t size, std::size_t index,
                          std::size_t count) {
         const float at = from + (to - from) * static_cast<float>(index) / static_cast<float>(count);
@@ -112,15 +113,25 @@ Frame Shrink(const unsigned char* rgb, std::size_t width, std::size_t height,
             const std::size_t left = edge(region.left, region.right, width, x, FrameWidth);
             const std::size_t right =
                 std::max(left + 1, edge(region.left, region.right, width, x + 1, FrameWidth));
-            float sum = 0.0f;
+            std::array<float, 3> sum{};
             for (std::size_t row = top; row < bottom; ++row) {
                 for (std::size_t column = left; column < right; ++column) {
                     const unsigned char* const pixel = rgb + (row * width + column) * 3;
-                    sum += 0.2126f * pixel[0] + 0.7152f * pixel[1] + 0.0722f * pixel[2];
+                    for (std::size_t channel = 0; channel < sum.size(); ++channel) {
+                        sum[channel] += pixel[channel];
+                    }
                 }
             }
-            frame.At(x, y) = sum / (255.0f * static_cast<float>((bottom - top) * (right - left)));
+            const float scale = 255.0f * static_cast<float>((bottom - top) * (right - left));
+            frame.At(x, y) = (0.2126f * sum[0] + 0.7152f * sum[1] + 0.0722f * sum[2]) / scale;
+            for (std::size_t channel = 0; channel < sum.size(); ++channel) {
+                total[channel] += sum[channel] / scale;
+            }
         }
+    }
+    for (std::size_t channel = 0; channel < total.size(); ++channel) {
+        frame.color[channel] =
+            static_cast<float>(total[channel] / static_cast<double>(frame.luma.size()));
     }
     return frame;
 }
@@ -172,6 +183,14 @@ float Difference(const Frame& frame, const Frame& reference) {
         }
     }
     return Share(changed, (FrameWidth / Tile) * (FrameHeight / Tile));
+}
+
+float Tint(const Frame& frame, const Frame& reference) {
+    float largest = 0.0f;
+    for (std::size_t channel = 0; channel < frame.color.size(); ++channel) {
+        largest = std::max(largest, std::abs(frame.color[channel] - reference.color[channel]));
+    }
+    return largest;
 }
 
 std::vector<float> Flicker(const std::vector<Frame>& frames) {

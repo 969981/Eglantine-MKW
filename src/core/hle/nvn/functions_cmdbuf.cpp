@@ -2,9 +2,14 @@
 // SPDX-FileCopyrightText: Copyright 2026 Vortex727 (FUKKO)
 // SPDX-License-Identifier: GPL-3.0-or-later AND MIT
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstddef>
+#include <vector>
 
 #include "common/boot_counter.h"
+#include "common/div_ceil.h"
 #include "common/logging.h"
 #include "core/hle/nvn/hle_call.h"
 #include "video_core/nvn/record.h"
@@ -102,6 +107,121 @@ void nvnCommandBufferIsRecording(Call& c) {
     c.ret.SetBool(c.rec.IsRecording(c.args.NextPointer()));
 }
 
+bool TryCommandBufferInitialize(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                                const std::array<u64, 6>&) {
+    x0 = rec.CommandBufferInitialize(x0) ? 1 : 0;
+    return true;
+}
+
+bool TryCommandBufferFinalize(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                              const std::array<u64, 6>&) {
+    rec.CommandBufferFinalize(x0);
+    return true;
+}
+
+bool TrySetMemoryCallback(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.SetMemoryCallback(x0, args[0]);
+    return true;
+}
+
+bool TrySetMemoryCallbackData(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                              const std::array<u64, 6>& args) {
+    rec.SetMemoryCallbackData(x0, args[0]);
+    return true;
+}
+
+bool TryGetMemoryCallback(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>&) {
+    x0 = rec.GetMemoryCallback(x0);
+    return true;
+}
+
+bool TryGetMemoryCallbackData(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                              const std::array<u64, 6>&) {
+    x0 = rec.GetMemoryCallbackData(x0);
+    return true;
+}
+
+bool TryAddCommandMemory(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.AddCommandMemory(x0, args[0], static_cast<s64>(args[1]), args[2]);
+    return true;
+}
+
+bool TryAddControlMemory(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.AddControlMemory(x0, args[1]);
+    return true;
+}
+
+bool TryGetCommandMemorySize(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                             const std::array<u64, 6>&) {
+    x0 = rec.GetCommandMemorySize(x0);
+    return true;
+}
+
+bool TryGetCommandMemoryUsed(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                             const std::array<u64, 6>&) {
+    x0 = rec.GetCommandMemoryUsed(x0);
+    return true;
+}
+
+bool TryGetCommandMemoryFree(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                             const std::array<u64, 6>&) {
+    x0 = rec.GetCommandMemoryFree(x0);
+    return true;
+}
+
+bool TryGetControlMemorySize(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                             const std::array<u64, 6>&) {
+    x0 = rec.GetControlMemorySize(x0);
+    return true;
+}
+
+bool TryGetControlMemoryUsed(VideoCommon::Nvn::Recorder&, u64& x0, const std::array<u64, 6>&) {
+    x0 = 0;
+    return true;
+}
+
+bool TryGetControlMemoryFree(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                             const std::array<u64, 6>&) {
+    x0 = rec.GetControlMemoryFree(x0);
+    return true;
+}
+
+bool TryBeginRecording(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>&) {
+    rec.BeginRecording(x0);
+    return true;
+}
+
+bool TryEndRecording(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>&) {
+    x0 = rec.EndRecording(x0);
+    return true;
+}
+
+bool TryIsRecording(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>&) {
+    x0 = rec.IsRecording(x0) ? 1 : 0;
+    return true;
+}
+
+bool TrySetCopyRowStride(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.SetCopyRowStride(x0, static_cast<s64>(args[0]));
+    return true;
+}
+
+bool TrySetCopyImageStride(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                           const std::array<u64, 6>& args) {
+    rec.SetCopyImageStride(x0, static_cast<s64>(args[0]));
+    return true;
+}
+
+bool TryGetCopyRowStride(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>&) {
+    x0 = static_cast<u64>(rec.GetCopyRowStride(x0));
+    return true;
+}
+
+bool TryGetCopyImageStride(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>&) {
+    x0 = static_cast<u64>(rec.GetCopyImageStride(x0));
+    return true;
+}
+
 void nvnCommandBufferCallCommands(Call& c) {
     const u64 cmd = c.args.NextPointer();
     const s32 count = c.args.NextS32();
@@ -132,6 +252,224 @@ void nvnCommandBufferClearBuffer(Call& c) {
     const u64 address = c.args.NextU64();
     const u64 size = c.args.NextU64();
     c.rec.ClearBuffer(cmd, address, size, c.args.NextU32());
+}
+
+struct GuestDirtyTileMapParameters {
+    u64 texture;
+    u64 view;
+    VC::CopyRegion region;
+    u32 clear_index_mask;
+    u32 color_count;
+    u64 address;
+    u32 row_stride;
+    u32 slice_stride;
+    u64 counter_address;
+    u64 color_table;
+    u64 color_result;
+    u32 color_stride;
+    u32 tile_width;
+    u32 tile_height;
+    u32 flags;
+    u32 depth_mask;
+    u32 stencil_mask;
+    std::array<u8, 4> expand;
+    u32 reserved;
+};
+static_assert(offsetof(GuestDirtyTileMapParameters, clear_index_mask) == 0x28);
+static_assert(offsetof(GuestDirtyTileMapParameters, address) == 0x30);
+static_assert(offsetof(GuestDirtyTileMapParameters, color_table) == 0x48);
+static_assert(offsetof(GuestDirtyTileMapParameters, color_stride) == 0x58);
+static_assert(offsetof(GuestDirtyTileMapParameters, flags) == 0x64);
+static_assert(offsetof(GuestDirtyTileMapParameters, expand) == 0x70);
+static_assert(sizeof(GuestDirtyTileMapParameters) == 0x78);
+
+constexpr u32 DirtyTileMapBitmask = 1;
+constexpr u32 DefaultDirtyTileSize = 16;
+constexpr u64 MaxDirtyTileMapBytes = 1 << 20;
+
+#define DIRTY_TILE_FIELD(member) offsetof(GuestDirtyTileMapParameters, member)
+
+template <typename T>
+void SetDirtyTileField(Call& c, u64 params, size_t offset, T value) {
+    c.Store<T>(params + offset, value);
+}
+
+template <typename T>
+void GetDirtyTileField(Call& c, u64 params, size_t offset) {
+    if (const u64 out = c.args.NextPointer(); out != 0) {
+        c.Store<T>(out, c.Load<T>(params + offset));
+    }
+}
+
+void nvnDirtyTileMapParametersSetDefaults(Call& c) {
+    GuestDirtyTileMapParameters params{};
+    params.color_stride = 1;
+    params.tile_width = DefaultDirtyTileSize;
+    params.tile_height = DefaultDirtyTileSize;
+    c.Store(c.args.NextPointer(), params);
+}
+
+void nvnDirtyTileMapParametersSetTexture(Call& c) {
+    const u64 params = c.args.NextPointer();
+    SetDirtyTileField(c, params, DIRTY_TILE_FIELD(texture), c.args.NextPointer());
+    SetDirtyTileField(c, params, DIRTY_TILE_FIELD(view), c.args.NextPointer());
+    if (const u64 region = c.args.NextPointer(); region != 0) {
+        SetDirtyTileField(c, params, DIRTY_TILE_FIELD(region), c.Load<VC::CopyRegion>(region));
+    }
+}
+
+void nvnDirtyTileMapParametersSetInputs(Call& c) {
+    const u64 params = c.args.NextPointer();
+    SetDirtyTileField(c, params, DIRTY_TILE_FIELD(flags), c.args.NextU32());
+    SetDirtyTileField(c, params, DIRTY_TILE_FIELD(clear_index_mask), c.args.NextU32());
+    SetDirtyTileField(c, params, DIRTY_TILE_FIELD(tile_width), c.args.NextU32());
+    SetDirtyTileField(c, params, DIRTY_TILE_FIELD(tile_height), c.args.NextU32());
+}
+
+void nvnDirtyTileMapParametersSetOutputs(Call& c) {
+    const u64 params = c.args.NextPointer();
+    SetDirtyTileField(c, params, DIRTY_TILE_FIELD(address), c.args.NextU64());
+    SetDirtyTileField(c, params, DIRTY_TILE_FIELD(row_stride), c.args.NextU32());
+    SetDirtyTileField(c, params, DIRTY_TILE_FIELD(slice_stride), c.args.NextU32());
+    SetDirtyTileField(c, params, DIRTY_TILE_FIELD(counter_address), c.args.NextU64());
+}
+
+void nvnDirtyTileMapParametersSetConstantColorTable(Call& c) {
+    const u64 params = c.args.NextPointer();
+    SetDirtyTileField(c, params, DIRTY_TILE_FIELD(color_table), c.args.NextU64());
+    SetDirtyTileField(c, params, DIRTY_TILE_FIELD(color_count), c.args.NextU32());
+    SetDirtyTileField(c, params, DIRTY_TILE_FIELD(color_stride), c.args.NextU32());
+    SetDirtyTileField(c, params, DIRTY_TILE_FIELD(color_result), c.args.NextU64());
+}
+
+void nvnDirtyTileMapParametersSetDepthStencilMask(Call& c) {
+    const u64 params = c.args.NextPointer();
+    SetDirtyTileField(c, params, DIRTY_TILE_FIELD(depth_mask), c.args.NextU32());
+    SetDirtyTileField(c, params, DIRTY_TILE_FIELD(stencil_mask), c.args.NextU32());
+}
+
+void nvnDirtyTileMapParametersSetExpandFootprint(Call& c) {
+    const u64 params = c.args.NextPointer();
+    for (size_t i = 0; i < 4; ++i) {
+        SetDirtyTileField(c, params, DIRTY_TILE_FIELD(expand) + i,
+                          static_cast<u8>(c.args.NextU32()));
+    }
+}
+
+void nvnDirtyTileMapParametersGetTexture(Call& c) {
+    const u64 params = c.args.NextPointer();
+    GetDirtyTileField<u64>(c, params, DIRTY_TILE_FIELD(texture));
+    GetDirtyTileField<u64>(c, params, DIRTY_TILE_FIELD(view));
+    GetDirtyTileField<VC::CopyRegion>(c, params, DIRTY_TILE_FIELD(region));
+}
+
+void nvnDirtyTileMapParametersGetInputs(Call& c) {
+    const u64 params = c.args.NextPointer();
+    GetDirtyTileField<u32>(c, params, DIRTY_TILE_FIELD(flags));
+    GetDirtyTileField<u32>(c, params, DIRTY_TILE_FIELD(clear_index_mask));
+    GetDirtyTileField<u32>(c, params, DIRTY_TILE_FIELD(tile_width));
+    GetDirtyTileField<u32>(c, params, DIRTY_TILE_FIELD(tile_height));
+}
+
+void nvnDirtyTileMapParametersGetOutputs(Call& c) {
+    const u64 params = c.args.NextPointer();
+    GetDirtyTileField<u64>(c, params, DIRTY_TILE_FIELD(address));
+    GetDirtyTileField<u32>(c, params, DIRTY_TILE_FIELD(row_stride));
+    GetDirtyTileField<u32>(c, params, DIRTY_TILE_FIELD(slice_stride));
+    GetDirtyTileField<u64>(c, params, DIRTY_TILE_FIELD(counter_address));
+}
+
+void nvnDirtyTileMapParametersGetConstantColorTable(Call& c) {
+    const u64 params = c.args.NextPointer();
+    GetDirtyTileField<u64>(c, params, DIRTY_TILE_FIELD(color_table));
+    GetDirtyTileField<u32>(c, params, DIRTY_TILE_FIELD(color_count));
+    GetDirtyTileField<u32>(c, params, DIRTY_TILE_FIELD(color_stride));
+    GetDirtyTileField<u64>(c, params, DIRTY_TILE_FIELD(color_result));
+}
+
+void nvnDirtyTileMapParametersGetDepthStencilMask(Call& c) {
+    const u64 params = c.args.NextPointer();
+    GetDirtyTileField<u32>(c, params, DIRTY_TILE_FIELD(depth_mask));
+    GetDirtyTileField<u32>(c, params, DIRTY_TILE_FIELD(stencil_mask));
+}
+
+void nvnDirtyTileMapParametersGetExpandFootprint(Call& c) {
+    const u64 params = c.args.NextPointer();
+    for (size_t i = 0; i < 4; ++i) {
+        GetDirtyTileField<u8>(c, params, DIRTY_TILE_FIELD(expand) + i);
+    }
+}
+
+#undef DIRTY_TILE_FIELD
+
+void RecordDirtyTileMap(Call& c, u64 cmd, const GuestDirtyTileMapParameters& p) {
+    if (p.region.width <= 0 || p.region.height <= 0 || p.tile_width == 0 || p.tile_height == 0) {
+        return;
+    }
+    if ((p.flags & DirtyTileMapBitmask) == 0) {
+        NVN_LOG_ONCE(once, "[nvn] a dirty tile map with flags {:#x} is not supported, not written",
+                     p.flags);
+        return;
+    }
+    const u64 tiles = Common::DivCeil<u64>(static_cast<u32>(p.region.width), p.tile_width);
+    const u64 rows = Common::DivCeil<u64>(static_cast<u32>(p.region.height), p.tile_height);
+    const u64 slices = p.region.depth >= 2 ? static_cast<u32>(p.region.depth) : 1;
+    const u64 row_bytes = Common::DivCeil<u64>(tiles, 8U);
+    const u64 row_stride = p.row_stride != 0 ? p.row_stride : row_bytes;
+    const u64 slice_stride = p.slice_stride != 0 ? p.slice_stride : row_stride * rows;
+    if (row_stride < row_bytes || rows * slices > MaxDirtyTileMapBytes ||
+        row_stride * rows > MaxDirtyTileMapBytes) {
+        NVN_LOG_ONCE(once, "[nvn] a dirty tile map of {}x{}x{} tiles with stride {} is not written",
+                     tiles, rows, slices, row_stride);
+        return;
+    }
+    std::vector<u8> row(row_bytes, 0xFF);
+    if (tiles % 8 != 0) {
+        row.back() = static_cast<u8>((1U << (tiles % 8)) - 1);
+    }
+    const bool packed = row_stride - row_bytes < sizeof(u32);
+    std::vector<u8> map;
+    if (packed) {
+        map.resize(row_stride * (rows - 1) + row_bytes);
+        for (u64 y = 0; y < rows; ++y) {
+            std::ranges::copy(row, map.begin() + static_cast<std::ptrdiff_t>(y * row_stride));
+        }
+    }
+    for (u64 z = 0; p.address != 0 && z < slices; ++z) {
+        const u64 slice = p.address + z * slice_stride;
+        if (packed) {
+            c.rec.WriteBuffer(cmd, slice, map);
+            continue;
+        }
+        for (u64 y = 0; y < rows; ++y) {
+            c.rec.WriteBuffer(cmd, slice + y * row_stride, row);
+        }
+    }
+    if (p.counter_address != 0) {
+        constexpr std::array<u8, sizeof(u32)> AnyDirty{1, 0, 0, 0};
+        c.rec.WriteBuffer(cmd, p.counter_address, AnyDirty);
+    }
+}
+
+void nvnCommandBufferComputeDirtyTileMapEx(Call& c) {
+    const u64 cmd = c.args.NextPointer();
+    RecordDirtyTileMap(c, cmd, c.Load<GuestDirtyTileMapParameters>(c.args.NextPointer()));
+}
+
+void nvnCommandBufferComputeDirtyTileMap(Call& c) {
+    const u64 cmd = c.args.NextPointer();
+    GuestDirtyTileMapParameters params{};
+    params.texture = c.args.NextPointer();
+    params.view = c.args.NextPointer();
+    params.region = c.Load<VC::CopyRegion>(c.args.NextPointer());
+    params.clear_index_mask = c.args.NextU32();
+    params.address = c.args.NextU64();
+    params.row_stride = c.args.NextU32();
+    params.slice_stride = c.args.NextU32();
+    params.tile_width = DefaultDirtyTileSize;
+    params.tile_height = DefaultDirtyTileSize;
+    params.flags = DirtyTileMapBitmask;
+    RecordDirtyTileMap(c, cmd, params);
 }
 
 void nvnCommandBufferCopyBufferToBuffer(Call& c) {
@@ -261,6 +599,41 @@ void nvnCommandBufferWaitEvent(Call& c) {
     const u64 event = c.args.NextPointer();
     const u32 mode = c.args.NextU32();
     c.rec.WaitEvent(cmd, event, mode, c.args.NextU32());
+}
+
+void nvnCommandBufferBuildAccelerationStructures(Call& c) {
+    const u64 cmd = c.args.NextPointer();
+    const u32 count = c.args.NextU32();
+    const u64 builds = c.args.NextPointer();
+    const u32 counter_count = c.args.NextU32();
+    c.rec.BuildAccelerationStructures(cmd, count, builds, counter_count, c.args.NextPointer());
+}
+
+void nvnCommandBufferCompactAccelerationStructure(Call& c) {
+    const u64 cmd = c.args.NextPointer();
+    const u64 src = c.args.NextU64();
+    c.rec.CopyAccelerationStructure(cmd, src, c.args.NextU64());
+}
+
+void nvnCommandBufferCopyAccelerationStructure(Call& c) {
+    const u64 cmd = c.args.NextPointer();
+    const u64 src = c.args.NextU64();
+    c.rec.CopyAccelerationStructure(cmd, src, c.args.NextU64());
+}
+
+void nvnCommandBufferBindAccelerationStructure(Call& c) {
+    const u64 cmd = c.args.NextPointer();
+    const u32 stage = c.args.NextU32();
+    const s32 index = c.args.NextS32();
+    c.rec.BindAccelerationStructure(cmd, stage, index, c.args.NextU64());
+}
+
+void nvnCommandBufferBindAccelerationStructures(Call& c) {
+    const u64 cmd = c.args.NextPointer();
+    const u32 stage = c.args.NextU32();
+    const s32 first = c.args.NextS32();
+    const s32 count = c.args.NextS32();
+    c.rec.BindAccelerationStructures(cmd, stage, first, count, c.args.NextPointer());
 }
 
 void nvnCommandBufferReportValue(Call& c) {
@@ -525,24 +898,121 @@ void nvnCommandBufferSetSubpixelPrecisionBias(Call& c) {
 
 }
 
+namespace {
+
+bool TryUpdateUniformBuffer(VC::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.UpdateUniformBuffer(x0, args[0], static_cast<u32>(args[2]),
+                            static_cast<u32>(args[3]) & ~3U, args[4]);
+    return true;
+}
+
+bool TryDrawArraysInstanced(VC::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.DrawArrays(x0, static_cast<u32>(args[0]), static_cast<s32>(static_cast<u32>(args[1])),
+                   static_cast<u32>(args[2]), static_cast<u32>(args[4]),
+                   static_cast<u32>(args[3]));
+    return true;
+}
+
+bool TryDrawElementsBaseVertex(VC::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.DrawElements(x0, static_cast<u32>(args[0]), static_cast<u32>(args[1]),
+                     static_cast<u32>(args[2]), args[3],
+                     static_cast<s32>(static_cast<u32>(args[4])), 0, 1);
+    return true;
+}
+
+bool TryClearBuffer(VC::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.ClearBuffer(x0, args[0], args[1], static_cast<u32>(args[2]));
+    return true;
+}
+
+bool TryReportValue(VC::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.ReportValue(x0, static_cast<u32>(args[0]), args[1]);
+    return true;
+}
+
+bool TryReportCounter(VC::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.ReportCounter(x0, static_cast<u32>(args[0]), args[1]);
+    return true;
+}
+
+bool TryResetCounter(VC::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.ResetCounter(x0, static_cast<u32>(args[0]));
+    return true;
+}
+
+bool TryBarrier(VC::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.Barrier(x0, static_cast<u32>(args[0]));
+    return true;
+}
+
+bool TryDrawArrays(VC::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.DrawArrays(x0, static_cast<u32>(args[0]), static_cast<s32>(static_cast<u32>(args[1])),
+                   static_cast<u32>(args[2]), 1, 0);
+    return true;
+}
+
+bool TryDrawElements(VC::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.DrawElements(x0, static_cast<u32>(args[0]), static_cast<u32>(args[1]),
+                     static_cast<u32>(args[2]), args[3], 0, 0, 1);
+    return true;
+}
+
+bool TryDrawMeshTasks(VC::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.DrawMeshTasks(x0, 1, static_cast<u32>(args[0]), static_cast<u32>(args[1]), 1, 1);
+    return true;
+}
+
+bool TryDrawMeshTasks3D(VC::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.DrawMeshTasks(x0, 3, 0, static_cast<u32>(args[0]), static_cast<u32>(args[1]),
+                      static_cast<u32>(args[2]));
+    return true;
+}
+
+bool TryDrawMeshTasksIndirect(VC::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.DrawMeshTasksIndirect(x0, 1, args[0], 0, 1, 0);
+    return true;
+}
+
+bool TryDrawMeshTasks3DIndirect(VC::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.DrawMeshTasksIndirect(x0, 3, args[0], 0, 1, 0);
+    return true;
+}
+
+}
+
 void RegisterCommandBufferFunctions(Registry& registry) {
-    NVN_HLE(registry, nvnCommandBufferInitialize);
-    NVN_HLE(registry, nvnCommandBufferFinalize);
-    NVN_HLE(registry, nvnCommandBufferSetMemoryCallback);
-    NVN_HLE(registry, nvnCommandBufferSetMemoryCallbackData);
-    NVN_HLE(registry, nvnCommandBufferGetMemoryCallback);
-    NVN_HLE(registry, nvnCommandBufferGetMemoryCallbackData);
-    NVN_HLE(registry, nvnCommandBufferAddCommandMemory);
-    NVN_HLE(registry, nvnCommandBufferAddControlMemory);
-    NVN_HLE(registry, nvnCommandBufferGetCommandMemorySize);
-    NVN_HLE(registry, nvnCommandBufferGetCommandMemoryUsed);
-    NVN_HLE(registry, nvnCommandBufferGetCommandMemoryFree);
-    NVN_HLE(registry, nvnCommandBufferGetControlMemorySize);
-    NVN_HLE(registry, nvnCommandBufferGetControlMemoryUsed);
-    NVN_HLE(registry, nvnCommandBufferGetControlMemoryFree);
-    NVN_HLE(registry, nvnCommandBufferBeginRecording);
-    NVN_HLE(registry, nvnCommandBufferEndRecording);
-    NVN_HLE(registry, nvnCommandBufferIsRecording);
+    registry.Add<&nvnCommandBufferInitialize>("nvnCommandBufferInitialize",
+                                              &TryCommandBufferInitialize);
+    registry.Add<&nvnCommandBufferFinalize>("nvnCommandBufferFinalize",
+                                            &TryCommandBufferFinalize);
+    registry.Add<&nvnCommandBufferSetMemoryCallback>("nvnCommandBufferSetMemoryCallback",
+                                                     &TrySetMemoryCallback);
+    registry.Add<&nvnCommandBufferSetMemoryCallbackData>(
+        "nvnCommandBufferSetMemoryCallbackData", &TrySetMemoryCallbackData);
+    registry.Add<&nvnCommandBufferGetMemoryCallback>("nvnCommandBufferGetMemoryCallback",
+                                                     &TryGetMemoryCallback);
+    registry.Add<&nvnCommandBufferGetMemoryCallbackData>("nvnCommandBufferGetMemoryCallbackData",
+                                                         &TryGetMemoryCallbackData);
+    registry.Add<&nvnCommandBufferAddCommandMemory>("nvnCommandBufferAddCommandMemory",
+                                                    &TryAddCommandMemory);
+    registry.Add<&nvnCommandBufferAddControlMemory>("nvnCommandBufferAddControlMemory",
+                                                    &TryAddControlMemory);
+    registry.Add<&nvnCommandBufferGetCommandMemorySize>("nvnCommandBufferGetCommandMemorySize",
+                                                        &TryGetCommandMemorySize);
+    registry.Add<&nvnCommandBufferGetCommandMemoryUsed>("nvnCommandBufferGetCommandMemoryUsed",
+                                                        &TryGetCommandMemoryUsed);
+    registry.Add<&nvnCommandBufferGetCommandMemoryFree>("nvnCommandBufferGetCommandMemoryFree",
+                                                        &TryGetCommandMemoryFree);
+    registry.Add<&nvnCommandBufferGetControlMemorySize>("nvnCommandBufferGetControlMemorySize",
+                                                        &TryGetControlMemorySize);
+    registry.Add<&nvnCommandBufferGetControlMemoryUsed>("nvnCommandBufferGetControlMemoryUsed",
+                                                        &TryGetControlMemoryUsed);
+    registry.Add<&nvnCommandBufferGetControlMemoryFree>("nvnCommandBufferGetControlMemoryFree",
+                                                        &TryGetControlMemoryFree);
+    registry.Add<&nvnCommandBufferBeginRecording>("nvnCommandBufferBeginRecording",
+                                                  &TryBeginRecording);
+    registry.Add<&nvnCommandBufferEndRecording>("nvnCommandBufferEndRecording", &TryEndRecording);
+    registry.Add<&nvnCommandBufferIsRecording>("nvnCommandBufferIsRecording", &TryIsRecording);
     registry.Add<&nvnCommandBufferCallCommands>("nvnCommandBufferCallCommands",
         &Registry::Record<VideoCommon::Nvn::ScalarCommand::CallCommands>);
     registry.Add<&nvnCommandBufferCallCommands>("nvnCommandBufferCopyCommands");
@@ -550,8 +1020,28 @@ void RegisterCommandBufferFunctions(Registry& registry) {
     NVN_HLE(registry, nvnCommandBufferClearTexture);
     registry.Add<&nvnCommandBufferClearTextureInteger>("nvnCommandBufferClearTexturei");
     registry.Add<&nvnCommandBufferClearTextureInteger>("nvnCommandBufferClearTextureui");
-    NVN_HLE(registry, nvnCommandBufferClearBuffer);
+    registry.Add<&nvnCommandBufferClearBuffer>("nvnCommandBufferClearBuffer", &TryClearBuffer);
+    NVN_HLE(registry, nvnCommandBufferComputeDirtyTileMap);
+    NVN_HLE(registry, nvnCommandBufferComputeDirtyTileMapEx);
+    NVN_HLE(registry, nvnDirtyTileMapParametersGetConstantColorTable);
+    NVN_HLE(registry, nvnDirtyTileMapParametersGetDepthStencilMask);
+    NVN_HLE(registry, nvnDirtyTileMapParametersGetExpandFootprint);
+    NVN_HLE(registry, nvnDirtyTileMapParametersGetInputs);
+    NVN_HLE(registry, nvnDirtyTileMapParametersGetOutputs);
+    NVN_HLE(registry, nvnDirtyTileMapParametersGetTexture);
+    NVN_HLE(registry, nvnDirtyTileMapParametersSetConstantColorTable);
+    NVN_HLE(registry, nvnDirtyTileMapParametersSetDefaults);
+    NVN_HLE(registry, nvnDirtyTileMapParametersSetDepthStencilMask);
+    NVN_HLE(registry, nvnDirtyTileMapParametersSetExpandFootprint);
+    NVN_HLE(registry, nvnDirtyTileMapParametersSetInputs);
+    NVN_HLE(registry, nvnDirtyTileMapParametersSetOutputs);
+    NVN_HLE(registry, nvnDirtyTileMapParametersSetTexture);
     NVN_HLE(registry, nvnCommandBufferCopyBufferToBuffer);
+    NVN_HLE(registry, nvnCommandBufferBuildAccelerationStructures);
+    NVN_HLE(registry, nvnCommandBufferCompactAccelerationStructure);
+    NVN_HLE(registry, nvnCommandBufferCopyAccelerationStructure);
+    NVN_HLE(registry, nvnCommandBufferBindAccelerationStructure);
+    NVN_HLE(registry, nvnCommandBufferBindAccelerationStructures);
     NVN_HLE(registry, nvnCommandBufferCopyBufferToTexture);
     NVN_HLE(registry, nvnCommandBufferCopyTextureToBuffer);
     NVN_HLE(registry, nvnCommandBufferCopyTextureToTexture);
@@ -560,26 +1050,35 @@ void RegisterCommandBufferFunctions(Registry& registry) {
     NVN_HLE(registry, nvnCommandBufferDownsampleTextureView);
     registry.Add<&nvnCommandBufferDownsampleTextureView>(
         "nvnCommandBufferTiledDownsampleTextureView");
-    NVN_HLE(registry, nvnCommandBufferSetCopyRowStride);
-    NVN_HLE(registry, nvnCommandBufferSetCopyImageStride);
-    NVN_HLE(registry, nvnCommandBufferGetCopyRowStride);
-    NVN_HLE(registry, nvnCommandBufferGetCopyImageStride);
-    NVN_HLE(registry, nvnCommandBufferUpdateUniformBuffer);
+    registry.Add<&nvnCommandBufferSetCopyRowStride>("nvnCommandBufferSetCopyRowStride",
+                                                    &TrySetCopyRowStride);
+    registry.Add<&nvnCommandBufferSetCopyImageStride>("nvnCommandBufferSetCopyImageStride",
+                                                      &TrySetCopyImageStride);
+    registry.Add<&nvnCommandBufferGetCopyRowStride>("nvnCommandBufferGetCopyRowStride",
+                                                    &TryGetCopyRowStride);
+    registry.Add<&nvnCommandBufferGetCopyImageStride>("nvnCommandBufferGetCopyImageStride",
+                                                      &TryGetCopyImageStride);
+    registry.Add<&nvnCommandBufferUpdateUniformBuffer>("nvnCommandBufferUpdateUniformBuffer",
+                                                        &TryUpdateUniformBuffer);
 
     NVN_HLE(registry, nvnCommandBufferFenceSync);
     NVN_HLE(registry, nvnCommandBufferWaitSync);
     NVN_HLE(registry, nvnCommandBufferSignalEvent);
     NVN_HLE(registry, nvnCommandBufferWaitEvent);
-    NVN_HLE(registry, nvnCommandBufferReportValue);
-    NVN_HLE(registry, nvnCommandBufferReportCounter);
-    NVN_HLE(registry, nvnCommandBufferResetCounter);
-    NVN_HLE(registry, nvnCommandBufferBarrier);
+    registry.Add<&nvnCommandBufferReportValue>("nvnCommandBufferReportValue", &TryReportValue);
+    registry.Add<&nvnCommandBufferReportCounter>("nvnCommandBufferReportCounter",
+                                                  &TryReportCounter);
+    registry.Add<&nvnCommandBufferResetCounter>("nvnCommandBufferResetCounter",
+                                                 &TryResetCounter);
+    registry.Add<&nvnCommandBufferBarrier>("nvnCommandBufferBarrier", &TryBarrier);
 
-    NVN_HLE(registry, nvnCommandBufferDrawArrays);
-    NVN_HLE(registry, nvnCommandBufferDrawArraysInstanced);
+    registry.Add<&nvnCommandBufferDrawArrays>("nvnCommandBufferDrawArrays", &TryDrawArrays);
+    registry.Add<&nvnCommandBufferDrawArraysInstanced>("nvnCommandBufferDrawArraysInstanced",
+                                                       &TryDrawArraysInstanced);
     NVN_HLE(registry, nvnCommandBufferDrawArraysIndirect);
-    NVN_HLE(registry, nvnCommandBufferDrawElements);
-    NVN_HLE(registry, nvnCommandBufferDrawElementsBaseVertex);
+    registry.Add<&nvnCommandBufferDrawElements>("nvnCommandBufferDrawElements", &TryDrawElements);
+    registry.Add<&nvnCommandBufferDrawElementsBaseVertex>("nvnCommandBufferDrawElementsBaseVertex",
+                                                          &TryDrawElementsBaseVertex);
     NVN_HLE(registry, nvnCommandBufferDrawElementsInstanced);
     NVN_HLE(registry, nvnCommandBufferDrawElementsIndirect);
     NVN_HLE(registry, nvnCommandBufferMultiDrawArraysIndirectCount);
@@ -587,10 +1086,14 @@ void RegisterCommandBufferFunctions(Registry& registry) {
     NVN_HLE(registry, nvnCommandBufferDrawTexture);
     NVN_HLE(registry, nvnCommandBufferDispatchCompute);
     NVN_HLE(registry, nvnCommandBufferDispatchComputeIndirect);
-    NVN_HLE(registry, nvnCommandBufferDrawMeshTasks);
-    NVN_HLE(registry, nvnCommandBufferDrawMeshTasks3D);
-    NVN_HLE(registry, nvnCommandBufferDrawMeshTasksIndirect);
-    NVN_HLE(registry, nvnCommandBufferDrawMeshTasks3DIndirect);
+    registry.Add<&nvnCommandBufferDrawMeshTasks>("nvnCommandBufferDrawMeshTasks",
+                                                   &TryDrawMeshTasks);
+    registry.Add<&nvnCommandBufferDrawMeshTasks3D>("nvnCommandBufferDrawMeshTasks3D",
+                                                     &TryDrawMeshTasks3D);
+    registry.Add<&nvnCommandBufferDrawMeshTasksIndirect>("nvnCommandBufferDrawMeshTasksIndirect",
+                                                          &TryDrawMeshTasksIndirect);
+    registry.Add<&nvnCommandBufferDrawMeshTasks3DIndirect>(
+        "nvnCommandBufferDrawMeshTasks3DIndirect", &TryDrawMeshTasks3DIndirect);
     registry.Add<&MultiDrawMeshTasksImpl<1, false>>("nvnCommandBufferMultiDrawMeshTasksIndirect");
     registry.Add<&MultiDrawMeshTasksImpl<1, true>>(
         "nvnCommandBufferMultiDrawMeshTasksIndirectCount");

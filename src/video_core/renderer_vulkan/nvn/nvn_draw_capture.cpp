@@ -655,8 +655,10 @@ void DrawContext::CaptureNoteSampled() {
                                 note.texture_id),
             .tags = fmt::format(
                 R"("kind":"sampled","pass":{},"draw":{},"stage":{},"tic":{},"index":{},)"
-                R"("slot":{},"nvn_format":"{}"{})",
+                R"("slot":{},"binding":{},"element":{},"view_format":{},)"
+                R"("nvn_format":"{}"{})",
                 pass, frame->draws, note.stage, note.texture_id, index, note.slot,
+                note.shader_binding, note.element, static_cast<u32>(binding.key.format),
                 DiagTextures::NvnFormatName(game->storage->desc.format),
                 binding.scratch ? R"(,"source":"feedback_copy")" : ""),
         });
@@ -710,9 +712,11 @@ void DrawContext::CaptureOnDispatch(u64 hash) {
                                      note.texture_id),
                          fmt::format(R"("kind":"sampled","dispatch":{},"after_draws":{},)"
                                      R"("stage":{},"tic":{},"index":{},"slot":{},)"
+                                     R"("binding":{},"element":{},"view_format":{},)"
                                      R"("nvn_format":"{}",{})",
                                      dispatch, frame->draws, note.stage, note.texture_id, index,
-                                     note.slot,
+                                     note.slot, note.shader_binding, note.element,
+                                     static_cast<u32>(binding.key.format),
                                      DiagTextures::NvnFormatName(game->storage->desc.format),
                                      shaders));
             ++index;

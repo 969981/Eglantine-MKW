@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/host_memory.h"
 #include "common/loading_signal.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
@@ -126,13 +127,13 @@ void ReportFirstUses(std::mutex& mutex, Detail::ProgramWarmup& warmup,
              "within 5 s, {} within 20 s, {} later, {} not announced; prepared with the same "
              "recipe {}, with an alternate {}, with another recipe {}, not prepared {} ({} of them "
              "within 1 s, {} later); prepared {} recipes and {} alternates, {} vertex type guesses corrected from the program; {} deleted before they were "
-             "prepared; still to prepare: {} matched or new, {} guesses, {} alternates",
+             "prepared; still to prepare: {} matched or new, {} guesses, {} alternates, {} very large",
              uses.ages[0], uses.ages[1], uses.ages[2], uses.ages[3], uses.ages[4],
              uses.unannounced, uses.same_recipe, uses.alternate_recipe, uses.other_recipe,
              uses.unprepared, uses.unprepared_ages[0] + uses.unprepared_ages[1],
              uses.unprepared_ages[2] + uses.unprepared_ages[3] + uses.unprepared_ages[4],
              uses.recipes_prepared, uses.alternates_prepared, uses.corrected, uses.released, backlog.pending,
-             backlog.guesses, backlog.alternates);
+             backlog.guesses, backlog.alternates, backlog.large);
     for (const auto& late : late_uses) {
         LOG_INFO(Render_Vulkan,
                  "[nvn] program drawn before it was prepared: {:016x} {:016x}, {} ms after its "
@@ -168,9 +169,112 @@ void ReportFirstUses(std::mutex& mutex, Detail::ProgramWarmup& warmup,
 }
 }
 
+void PipelineCache::Impl::UpdateOldestPreparation() {
+    oldest_preparation.store(preparations.empty() ? 0 : preparations.front().present,
+                             std::memory_order_relaxed);
+}
+
+void PipelineCache::Impl::ForgetPreparation(Lowering& job) {
+    if (job.preparation) {
+        preparations.erase(*job.preparation);
+        job.preparation.reset();
+        UpdateOldestPreparation();
+    }
+}
+
+void PipelineCache::Impl::RefreshPreparation(Preparations::iterator position) {
+    position->present = present_counter.load(std::memory_order_relaxed);
+    preparations.splice(preparations.end(), preparations, position);
+    UpdateOldestPreparation();
+}
+
+bool PipelineCache::Impl::PreparationDue(u64 present) const {
+    constexpr u64 GRACE = 240;
+    const u64 oldest = oldest_preparation.load(std::memory_order_relaxed);
+    return oldest != 0 && present >= oldest && present - oldest >= GRACE;
+}
+
+void PipelineCache::Impl::TrimPreparations() {
+    std::array<std::shared_ptr<Lowering>, TRIM_BATCH> retired;
+    std::unique_lock pipelines{pipeline_mutex, std::try_to_lock};
+    if (!pipelines || !pending_graphics.empty() || !pending_compute.empty()) {
+        return;
+    }
+    std::unique_lock jobs{lowered_mutex, std::try_to_lock};
+    if (!jobs || stopping.load()) {
+        return;
+    }
+    const u64 present = present_counter.load(std::memory_order_relaxed);
+    for (auto& slot : retired) {
+        if (!PreparationDue(present)) {
+            break;
+        }
+        const auto it = lowered.find(preparations.front().hash);
+        if (it == lowered.end() || it->second->preparation != preparations.begin()) {
+            preparations.pop_front();
+            UpdateOldestPreparation();
+            continue;
+        }
+        auto& job = it->second;
+        const auto& result = job->result;
+        if (job->requested || !job->emitted.empty() || !result.program ||
+            !result.program->error.empty() || !result.c1) {
+            ForgetPreparation(*job);
+        } else if (job.use_count() != 1 || result.program.use_count() != 2) {
+            RefreshPreparation(preparations.begin());
+        } else {
+            ForgetPreparation(*job);
+            slot = std::move(job);
+            lowered.erase(it);
+        }
+    }
+}
+
+void PipelineCache::Impl::QueuePreparationTrim() {
+    {
+        std::unique_lock pipelines{pipeline_mutex, std::try_to_lock};
+        if (!pipelines || !pending_graphics.empty() || !pending_compute.empty()) {
+            return;
+        }
+        std::unique_lock lock{gpl_mutex, std::try_to_lock};
+        if (!lock || preparation_trim_pending || warmups_paused || stopping.load()) {
+            return;
+        }
+        preparation_trim_pending = true;
+        ++gpl_outstanding;
+    }
+    const auto done = [this] {
+        {
+            std::scoped_lock lock{gpl_mutex};
+            preparation_trim_pending = false;
+            --gpl_outstanding;
+        }
+        gpl_cv.notify_all();
+    };
+    try {
+        prepare_workers->QueueWork([this, done] {
+            SCOPE_EXIT { done(); };
+            try {
+                const u64 present = present_counter.load(std::memory_order_relaxed);
+                if (!stopping.load() && PreparationDue(present) && Common::MemoryIsLow()) {
+                    TrimPreparations();
+                }
+            } catch (const std::exception& e) {
+                LOG_WARNING(Render_Vulkan, "[nvn] shader preparation trim failed: {}", e.what());
+            }
+        });
+    } catch (const std::exception& e) {
+        done();
+        LOG_WARNING(Render_Vulkan, "[nvn] could not queue shader preparation trim: {}", e.what());
+    }
+}
+
 void PipelineCache::Impl::OnPresent() {
     constexpr u64 REPORT_INTERVAL = 600;
     const u64 present = present_counter.fetch_add(1, std::memory_order_relaxed);
+    if (prepare_workers && present % 15 == 0 && PreparationDue(present + 1)) {
+        QueuePreparationTrim();
+    }
     if (warm_workers && present % REPORT_INTERVAL == REPORT_INTERVAL - 1) {
         ReportFirstUses(warmup_mutex, program_warmup, warmup_inbox, warmup_activity,
                         *library_cache);
@@ -215,20 +319,30 @@ bool PipelineCache::Impl::DrawPipelinesMissing() const {
 
 bool PipelineCache::Impl::WarmupMustYield() const {
     return stopping.load() || DrawPipelinesMissing() ||
-           live_recipe_compiles.load() >= warm_worker_limit;
+           live_recipe_compiles.load() >= warm_limits.play;
+}
+
+bool PipelineCache::Impl::WarmupBudgetExhausted() const {
+    return warm_attempts.load(std::memory_order_relaxed) >= MAX_WARMED_PROGRAM_SETS;
 }
 
 size_t PipelineCache::Impl::WarmWorkerLimit() const {
-    if (!Common::Loading::Active()) {
-        if (Common::Loading::LightFrames()) {
-            return light_warm_worker_limit;
+    const bool loading = Common::Loading::Active();
+    const bool light = !loading && Common::Loading::LightFrames();
+    const size_t limit = warm_limits.ForFrame(loading, light,
+                                              stat_loaded.load() != 0 && stat_compiled.load() == 0);
+    if (limit == 0) {
+        return 0;
+    }
+    if (!loading) {
+        if (light) {
+            return limit;
         }
         const bool large = library_running != 0 || LargeLibraryProgramWaits();
-        return warm_worker_limit -
-               LiveLibraryWorkerShare(warm_worker_limit, large);
+        return limit - LiveLibraryWorkerShare(limit, large);
     }
     const bool shared = library_running != 0 || LibraryWorkReady();
-    return loading_warm_worker_limit - (shared ? library_share : 0);
+    return limit - (shared ? library_share : 0);
 }
 
 bool PipelineCache::Impl::MayWarmPrograms() const {
@@ -286,7 +400,7 @@ bool PipelineCache::Impl::WarmComputePromptly(const StageProgram& program,
 }
 
 void PipelineCache::Impl::QueueProgramWarmup() {
-    if (!MayWarmPrograms()) {
+    if (!MayWarmPrograms() || WarmupBudgetExhausted()) {
         return;
     }
     {
@@ -316,6 +430,9 @@ void PipelineCache::Impl::QueueProgramWarmup() {
             SCOPE_EXIT { warming_thread = false; };
             auto& activity = warmup_activity;
             while (!stopping.load()) {
+                if (WarmupBudgetExhausted()) {
+                    return;
+                }
                 {
                     std::scoped_lock lock{gpl_mutex};
                     if (warming_programs > WarmWorkerLimit()) {
@@ -361,6 +478,13 @@ void PipelineCache::Impl::QueueProgramWarmup() {
                     if (!work) {
                         return;
                     }
+                    SCOPE_EXIT {
+                        if (work->large) {
+                            std::scoped_lock lock{warmup_mutex};
+                            program_warmup.FinishLarge();
+                            warmup_ready = true;
+                        }
+                    };
                     const auto began = std::chrono::steady_clock::now();
                     const bool warmed = WarmProgram(*work);
                     const auto finished = std::chrono::steady_clock::now();
@@ -418,7 +542,7 @@ void PipelineCache::Impl::NoteSlowCompute(
 }
 
 std::optional<Disk::ContentId> PipelineCache::Impl::CompileComputeAhead(
-    const StageProgram& program) {
+    const StageProgram& program, bool from_library) {
     const ComputeKey key{.hash = program.hash, .try_switch_hash = TrySwitchesHash()};
     {
         std::scoped_lock lock{pipeline_mutex};
@@ -431,6 +555,11 @@ std::optional<Disk::ContentId> PipelineCache::Impl::CompileComputeAhead(
     input.purpose = TranslateInput::Purpose::ProgramHint;
     input.environment = &environment;
     input.programs[STAGE_COMPUTE] = &program;
+    LoweredEntry library_compute;
+    if (from_library) {
+        library_compute = LowerProgram(program, STAGE_COMPUTE);
+        input.library_compute = &library_compute;
+    }
     TranslateOutput translated;
     if (!TranslateWithGuessedTextures(
             input, translated,
@@ -447,15 +576,16 @@ std::optional<Disk::ContentId> PipelineCache::Impl::CompileComputeAhead(
 }
 
 void PipelineCache::Impl::StartLibraryPrograms() {
-    if (!options.library_programs || !options.prefetch_graphics) {
+    if (!options.library_programs || !options.prefetch_graphics ||
+        options.title_id == Settings::OcarinaOfTimeProgramId) {
         return;
     }
-    library_share = LibraryWorkerShare(loading_warm_worker_limit);
+    library_share = LibraryWorkerShare(warm_limits.loading);
     LOG_INFO(Render_Vulkan,
              "[nvn] compute programs of the game's shader libraries are compiled early; {} of {} "
              "workers are kept for them while loading",
-             library_share, loading_warm_worker_limit);
-    library_workers.reset(new Common::ThreadWorker(loading_warm_worker_limit, "NvnLibraryWarm", {},
+             library_share, warm_limits.loading);
+    library_workers.reset(new Common::ThreadWorker(warm_limits.loading, "NvnLibraryWarm", {},
                                                    Common::ThreadPlacement::Background));
     library_workers->QueueWork([this] { ReadLibraryPrograms(); });
 }
@@ -472,7 +602,7 @@ void PipelineCache::Impl::ReadLibraryPrograms() {
     if (library_queue.empty()) {
         return;
     }
-    for (size_t index = 0; index < loading_warm_worker_limit; ++index) {
+    for (size_t index = 0; index < warm_limits.loading; ++index) {
         library_workers->QueueWork([this, index] { CompileLibraryPrograms(index); });
     }
 }
@@ -492,20 +622,20 @@ bool PipelineCache::Impl::LibraryWorkReady() const {
 }
 
 bool PipelineCache::Impl::MayCompileLibraryProgram(size_t index) const {
-    if (warmups_paused || DrawPipelinesMissing() || !LibraryWorkReady() || !MayWarmPrograms()) {
+    if (warmups_paused || DrawPipelinesMissing() || !LibraryWorkReady() || !MayWarmPrograms() ||
+        WarmWorkerLimit() == 0) {
         return false;
     }
     const size_t running = library_running + warming_programs + prompt_running;
     if (Common::Loading::Active()) {
         return !WarmupMustYield() &&
-               (library_running < library_share || running < loading_warm_worker_limit);
+               (library_running < library_share || running < warm_limits.loading);
     }
     if (index != 0) {
         return false;
     }
-    const size_t share = LiveLibraryWorkerShare(warm_worker_limit,
-                                                LargeLibraryProgramWaits());
-    if (library_running < share && running < warm_worker_limit && !WarmupMustYield()) {
+    const size_t share = LiveLibraryWorkerShare(warm_limits.play, LargeLibraryProgramWaits());
+    if (library_running < share && running < warm_limits.play && !WarmupMustYield()) {
         return true;
     }
     return live_recipe_compiles.load() == 0 && running == 0;
@@ -587,12 +717,8 @@ void PipelineCache::Impl::CompileLibraryProgram(
         }
     }
     const auto start = std::chrono::steady_clock::now();
-    const auto shader = CompileComputeAhead({hash, &program.control, &program.code});
+    const auto shader = CompileComputeAhead({hash, &program.control, &program.code}, true);
     stat_library_ns += NanosecondsSince(start);
-    {
-        std::scoped_lock lock{lowered_mutex};
-        lowered.erase(hash);
-    }
     {
         std::scoped_lock lock{warmup_mutex};
         program_warmup.CountLibraryCompute();
@@ -643,6 +769,9 @@ void PipelineCache::Impl::LogDriverCacheSize(std::string_view moment) {
 }
 
 bool PipelineCache::Impl::WarmProgram(const ProgramWarmup::Work& work, bool may_correct) {
+    if (warm_attempts.fetch_add(1, std::memory_order_relaxed) >= MAX_WARMED_PROGRAM_SETS) {
+        return false;
+    }
     const auto& [state, targets] = work.recipe;
     auto translation =
         MakeTranslationState(state, targets, vertex_input_mode, must_emulate_scaled_formats);
@@ -734,7 +863,9 @@ void PipelineCache::Impl::PrepareProgram(const std::array<StageProgram, STAGE_CO
     if (!prepare_workers || !owner || stopping.load(std::memory_order_relaxed)) {
         return;
     }
-    if (GplEnabled() && options.prefetch_graphics) {
+    const bool emulate_mesh =
+        stages[STAGE_MESH].hash != 0 && !device.IsExtMeshShaderSupported();
+    if (GplEnabled() && options.prefetch_graphics && !emulate_mesh) {
         warmup_inbox.Enqueue(stages, owner);
         QueueProgramWarmup();
     }
@@ -748,18 +879,25 @@ void PipelineCache::Impl::PrepareProgram(const std::array<StageProgram, STAGE_CO
     }
     u32 mask = 0;
     {
-        std::scoped_lock lock{lowered_mutex};
-        if (preparation_stages >= MAX_STAGES || bytes > MAX_BYTES - preparation_bytes) {
+        std::scoped_lock lock{lowered_mutex, gpl_mutex};
+        if (warmups_paused || stopping.load()) {
             return;
         }
         for (u32 i = 0; i < stages.size(); ++i) {
             const auto& stage = stages[i];
-            if (stage.hash && stage.code && stage.control && !lowered.contains(stage.hash)) {
+            if (!stage.hash || !stage.code || !stage.control) {
+                continue;
+            }
+            if (const auto it = lowered.find(stage.hash); it != lowered.end()) {
+                if (it->second->preparation) {
+                    RefreshPreparation(*it->second->preparation);
+                }
+                continue;
+            }
+            const size_t queued = preparation_stages + std::popcount(mask);
+            if (queued < MAX_STAGES && bytes <= MAX_BYTES - preparation_bytes) {
                 lowered.emplace(stage.hash, std::make_shared<Lowering>());
                 mask |= 1U << i;
-                if (preparation_stages + std::popcount(mask) == MAX_STAGES) {
-                    break;
-                }
             }
         }
         if (!mask) {
@@ -767,9 +905,6 @@ void PipelineCache::Impl::PrepareProgram(const std::array<StageProgram, STAGE_CO
         }
         preparation_stages += std::popcount(mask);
         preparation_bytes += bytes;
-    }
-    {
-        std::scoped_lock lock{gpl_mutex};
         ++gpl_outstanding;
     }
     const auto done = [this, mask, bytes] {

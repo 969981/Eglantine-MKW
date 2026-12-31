@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "common/logging.h"
+#include "common/switches.h"
 #include "video_core/renderer_vulkan/nvn/nvn_bindless.h"
 #include "video_core/renderer_vulkan/nvn/nvn_draw.h"
 #include "video_core/renderer_vulkan/nvn/nvn_texture_layout.h"
@@ -133,7 +134,7 @@ vk::DescriptorSetLayout MakeBindlessSetLayout(const Device& device) {
         bindings[binding] = {
             .binding = binding,
             .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-            .descriptorCount = Shader::BINDLESS_TEXTURE_CAPACITY,
+            .descriptorCount = Shader::BINDLESS_NVN_TEXTURE_CAPACITY,
             .stageFlags = stages,
             .pImmutableSamplers = nullptr,
         };
@@ -167,8 +168,7 @@ bool DrawContext::BindlessReady() {
         state.layout = MakeBindlessSetLayout(device);
         const std::array<VkDescriptorPoolSize, 2> sizes{{
             {VK_DESCRIPTOR_TYPE_SAMPLER, Shader::BINDLESS_SAMPLER_CAPACITY},
-            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-             Shader::BINDLESS_TEXTURE_CAPACITY * TEXTURE_BINDINGS},
+            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, Shader::BINDLESS_NVN_IMAGE_COUNT},
         }};
         state.pool = device.GetLogical().CreateDescriptorPool({
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -189,7 +189,7 @@ bool DrawContext::BindlessReady() {
         if (impl.dld.vkAllocateDescriptorSets(impl.logical, &allocate, &state.set) != VK_SUCCESS) {
             throw vk::Exception(VK_ERROR_OUT_OF_POOL_MEMORY);
         }
-        std::vector<VkDescriptorImageInfo> infos(Shader::BINDLESS_TEXTURE_CAPACITY);
+        std::vector<VkDescriptorImageInfo> infos(Shader::BINDLESS_NVN_TEXTURE_CAPACITY);
         std::vector<VkWriteDescriptorSet> writes;
         writes.reserve(Shader::BINDLESS_BINDING_COUNT);
         for (u32 binding = 1; binding < Shader::BINDLESS_BINDING_COUNT; ++binding) {
@@ -197,7 +197,7 @@ bool DrawContext::BindlessReady() {
                 resources.DummyView(BindlessViewType(TypeOfBinding(binding)));
             state.dummy[binding] = dummy;
             state.written[binding].assign(
-                Shader::BINDLESS_TEXTURE_CAPACITY,
+                Shader::BINDLESS_NVN_TEXTURE_CAPACITY,
                 BindlessState::WrittenEntry{dummy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
         }
         for (u32 binding = 1; binding < Shader::BINDLESS_BINDING_COUNT; ++binding) {
@@ -210,7 +210,7 @@ bool DrawContext::BindlessReady() {
                 .dstSet = state.set,
                 .dstBinding = binding,
                 .dstArrayElement = 0,
-                .descriptorCount = Shader::BINDLESS_TEXTURE_CAPACITY,
+                .descriptorCount = Shader::BINDLESS_NVN_TEXTURE_CAPACITY,
                 .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                 .pImageInfo = infos.data(),
                 .pBufferInfo = nullptr,
@@ -239,7 +239,7 @@ bool DrawContext::BindlessReady() {
         device.GetLogical().UpdateDescriptorSets(std::span{&sampler_write, 1}, {});
         LOG_INFO(Render_Vulkan,
                  "[nvn] bindless table created: {} texture arrays of {} entries and {} samplers",
-                 TEXTURE_BINDINGS, Shader::BINDLESS_TEXTURE_CAPACITY,
+                 TEXTURE_BINDINGS, Shader::BINDLESS_NVN_TEXTURE_CAPACITY,
                  Shader::BINDLESS_SAMPLER_CAPACITY);
         return true;
     } catch (const vk::Exception& exception) {
@@ -316,7 +316,7 @@ void DrawContext::BindlessSync(bool force, DrawPlan* plan) {
 
     const u32 count = static_cast<u32>(
         std::min<size_t>(std::max(texture_ids.size(), size_t{state.synced_count}),
-                         Shader::BINDLESS_TEXTURE_CAPACITY));
+                         Shader::BINDLESS_NVN_TEXTURE_CAPACITY));
     struct Run {
         u32 binding;
         u32 first_id;
@@ -332,8 +332,8 @@ void DrawContext::BindlessSync(bool force, DrawPlan* plan) {
     bool full_scan = state.entries.empty() || state.types_mask_dirty;
     state.types_mask_dirty = false;
     if (state.entries.empty()) {
-        state.entries.resize(Shader::BINDLESS_TEXTURE_CAPACITY);
-        state.synced_serials.assign(Shader::BINDLESS_TEXTURE_CAPACITY, 0);
+        state.entries.resize(Shader::BINDLESS_NVN_TEXTURE_CAPACITY);
+        state.synced_serials.assign(Shader::BINDLESS_NVN_TEXTURE_CAPACITY, 0);
         state.entries_epoch = cur_tex_epoch;
         state.storage_change_epoch = cur_storage_epoch;
     } else if ((cur_tex_epoch - state.entries_epoch) > impl.texture_erased.size() ||
@@ -342,7 +342,7 @@ void DrawContext::BindlessSync(bool force, DrawPlan* plan) {
         full_scan = true;
     }
     if (full_scan) {
-        state.unprimed_queued.assign(Shader::BINDLESS_TEXTURE_CAPACITY, 0);
+        state.unprimed_queued.assign(Shader::BINDLESS_NVN_TEXTURE_CAPACITY, 0);
         state.unprimed_slots.clear();
     }
 
@@ -396,7 +396,7 @@ void DrawContext::BindlessSync(bool force, DrawPlan* plan) {
         return s.image && !s.image_failed && s.contents_valid && s.samples == VK_SAMPLE_COUNT_1_BIT;
     };
     for (const u32 id : dirty_ids) {
-        if (id >= Shader::BINDLESS_TEXTURE_CAPACITY) {
+        if (id >= Shader::BINDLESS_NVN_TEXTURE_CAPACITY) {
             continue;
         }
         const u64 serial = id != 0 && id < texture_ids.size() ? texture_ids[id] : 0;
@@ -443,7 +443,7 @@ void DrawContext::BindlessSync(bool force, DrawPlan* plan) {
                     const bool is_integer =
                         VideoCore::Surface::IsPixelFormatInteger(texture->host.pixel_format);
                     for (const std::optional<Shader::TextureType>& type : target_types) {
-                        if (!type ||
+                        if (!type || !Shader::BindlessSupportsType(*type) ||
                             (state.requested_types_mask & (1u << static_cast<u32>(*type))) == 0) {
                             continue;
                         }
@@ -477,7 +477,7 @@ void DrawContext::BindlessSync(bool force, DrawPlan* plan) {
                             if ((klass == 1) != is_integer) {
                                 continue;
                             }
-                            const u32 binding = Shader::BindlessTextureBinding(*type, klass);
+                            const u32 binding = Shader::NvnBindlessTextureBinding(*type, klass);
                             want[binding] = view;
                             want_layout[binding] = layout;
                         }
@@ -485,7 +485,7 @@ void DrawContext::BindlessSync(bool force, DrawPlan* plan) {
                     }
                 } else if (NeedsBindlessPrime(impl, s)) {
                     for (const std::optional<Shader::TextureType>& type : target_types) {
-                        if (!type ||
+                        if (!type || !Shader::BindlessSupportsType(*type) ||
                             (state.requested_types_mask & (1u << static_cast<u32>(*type))) == 0) {
                             continue;
                         }
@@ -507,7 +507,10 @@ void DrawContext::BindlessSync(bool force, DrawPlan* plan) {
         if (retry) {
             state.retry_slots.push_back(id);
         }
-        if (any && storage_sp && storage_sp->current_layout != ReadLayoutOf(*storage_sp)) {
+        if (any && storage_sp && storage_sp->force_upload && !storage_sp->bindless_layout_queued) {
+            storage_sp->bindless_layout_queued = true;
+            impl.bindless_layout_dirty.push_back(storage_sp);
+        } else if (any && storage_sp && storage_sp->current_layout != ReadLayoutOf(*storage_sp)) {
             impl.NoteBindlessLayoutDirty(*storage_sp);
         }
         const bool same_image = previous_serial == serial && previous_generation == image_gen;
@@ -558,11 +561,11 @@ void DrawContext::BindlessSync(bool force, DrawPlan* plan) {
             });
         }
     }
-    state.synced_count = static_cast<u32>(std::min<size_t>(texture_ids.size(),
-                                                            Shader::BINDLESS_TEXTURE_CAPACITY));
+    state.synced_count = static_cast<u32>(
+        std::min<size_t>(texture_ids.size(), Shader::BINDLESS_NVN_TEXTURE_CAPACITY));
     if (state.sync_logs++ % 600 == 0) {
         u32 registered = 0;
-        for (u32 id = 1; id < texture_ids.size() && id < Shader::BINDLESS_TEXTURE_CAPACITY; ++id) {
+        for (u32 id = 1; id < state.synced_count; ++id) {
             registered += texture_ids[id] != 0;
         }
         u32 cube = 0;
@@ -573,13 +576,14 @@ void DrawContext::BindlessSync(bool force, DrawPlan* plan) {
         u32 unprimed_cpu_no_access = 0;
         u32 unprimed_rt_flag = 0;
         u32 unprimed_other = 0;
-        const u32 cube_binding = Shader::BindlessTextureBinding(Shader::TextureType::ColorCube, 0);
-        const u32 d2_binding = Shader::BindlessTextureBinding(Shader::TextureType::Color2D, 0);
-        const u32 d3_binding = Shader::BindlessTextureBinding(Shader::TextureType::Color3D, 0);
+        const u32 cube_binding =
+            Shader::NvnBindlessTextureBinding(Shader::TextureType::ColorCube, 0);
+        const u32 d2_binding = Shader::NvnBindlessTextureBinding(Shader::TextureType::Color2D, 0);
+        const u32 d3_binding = Shader::NvnBindlessTextureBinding(Shader::TextureType::Color3D, 0);
         const u32 d2a_binding =
-            Shader::BindlessTextureBinding(Shader::TextureType::ColorArray2D, 0);
+            Shader::NvnBindlessTextureBinding(Shader::TextureType::ColorArray2D, 0);
         const u32 ca_binding =
-            Shader::BindlessTextureBinding(Shader::TextureType::ColorArrayCube, 0);
+            Shader::NvnBindlessTextureBinding(Shader::TextureType::ColorArrayCube, 0);
         constexpr s32 RT_HINT_FLAGS =
             0x01  | TexFlag::Compressible | TexFlag::LinearRenderTarget;
         for (u32 id = 0; id < state.synced_count; ++id) {
@@ -611,7 +615,7 @@ void DrawContext::BindlessSync(bool force, DrawPlan* plan) {
             if (texture_ids[id] == 0) {
                 continue;
             }
-            if (id >= Shader::BINDLESS_TEXTURE_CAPACITY) {
+            if (id >= Shader::BINDLESS_NVN_TEXTURE_CAPACITY) {
                 ++past_table;
                 continue;
             }
@@ -711,7 +715,7 @@ void DrawContext::BindlessSync(bool force, DrawPlan* plan) {
 void DrawContext::BindlessPrime(DrawPlan& plan) {
     BindlessState& state = bindless;
     static const u64 budget_bytes = [] {
-        const char* text = std::getenv("EDEN_NX2_NVN_BINDLESS_PRIME_MB");
+        const char* text = Common::Switch::Get("EDEN_NX2_NVN_BINDLESS_PRIME_MB");
         return (text ? std::strtoull(text, nullptr, 10) : 128ull) << 20;
     }();
     constexpr u32 BUDGET_COUNT = 256;
@@ -822,7 +826,7 @@ bool DrawContext::BindlessPrepare(DrawPlan& plan, u32 types_mask) {
             continue;
         }
         const VkImageLayout wanted = ReadLayoutOf(s);
-        if (s.current_layout == wanted) {
+        if (s.current_layout == wanted && !s.force_upload) {
             s.bindless_layout_queued = false;
             continue;
         }

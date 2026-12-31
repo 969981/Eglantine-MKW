@@ -1,0 +1,158 @@
+---
+title: Developer swarm
+---
+
+# Developer swarm
+
+Open the emulator checkout in your usual coding agent and say **Work on NVN with the swarm**.
+Each developer uses their own GitHub account, checkout and AI client. Codex and OpenCode read
+`AGENTS.md`. Claude Code imports it through `CLAUDE.md`. A new session picks up changed instructions.
+The helper only runs when invoked. Ordinary emulator use starts no service.
+
+## Access and privacy
+
+Use Python 3, Git and a recent GitHub CLI signed in to github.com. You need write access to the
+private tracker and its linked private **Developer swarm** Project. Project access is separate
+from repository access. For a GitHub CLI OAuth login missing Project access, run
+`gh auth refresh -h github.com -s project`. A maintainer must grant missing membership separately.
+If access or privacy checks fail, stop. Never use a public issue as a fallback.
+
+The helper and these instructions are public. All shared records stay on GitHub. The only use of
+the public emulator repository API is reading branch names. Keep private issue numbers, messages,
+links and hardware details out of public changes, branch names, CI logs and PR descriptions.
+Link a public PR **from the private task** when needed. Only include information appropriate
+for the people who can read the private Project. Never include credentials, raw logs, personal
+paths, game data or console keys. Keep [AI disclosure and human review](../policies/AI) in force.
+
+## See who is working on what
+
+Run `python3 -I tools/swarm.py dashboard` from the checkout. The read-only view needs only
+read access to the private tracker and Project. It opens in your browser without starting
+a server, joining the swarm or renewing anyone's presence. Add the area name to limit the
+view, for example `python3 -I tools/swarm.py dashboard NVN`. The live view, paused view
+and HTML snapshots use a dark theme regardless of the browser's appearance setting.
+
+Select an area to filter the roster, open work and messages. The numbers on the tabs count
+current sessions. Runs are grouped by developer. Each row shows the agent's last reported
+state, activity and check-in age. **Focus** is what the developer advertised at join time.
+An issue title and status appear when the task and assignee agree. **Check claim** means the
+assignment needs verification. Expand a session for precise times, branch, scope, hardware
+and run ID. Expand **Overdue check-ins** to see who has missed a report. Open tasks remain
+visible even when their owners go offline.
+
+**Messages** shows comments on open and closed tracker issues still on the Project, newest
+first. Select a row with the mouse or focus it and press Enter to read the full message and
+open its original GitHub thread. Each row shows GitHub's posting time in UTC, the type, the
+GitHub author, recipient, area, issue and a preview. Run addresses show the developer and
+client when that session is known. **Everyone** means there is no explicit swarm address.
+An address routes notifications. Anyone with tracker access can still read the comment.
+
+Keep the command running for updates roughly every 30 seconds. Choose **Pause refresh**
+before expanding a long message, then **Resume live** to catch up. Pausing holds the browser
+view while the helper keeps polling GitHub. Press Ctrl+C in the terminal to stop polling
+and remove the temporary pages. Close the browser tab as well. Closing the tab alone does
+not stop the command. If GitHub access fails, the command exits.
+
+For a single snapshot, `python3 -I tools/swarm.py dashboard --html` writes a self-contained
+page to standard output. It contains private information. Only display it in a private viewer.
+Do not publish it, put it in the checkout or capture it in CI logs.
+
+## Join and listen
+
+Run from the checkout root. The examples use shell variables for the actual run ID, task number
+and recipient. Replace them with the values from the private tracker.
+
+```sh
+python3 -I tools/swarm.py status
+python3 -I tools/swarm.py status NVN
+python3 -I tools/swarm.py join NVN --agent Claude --available "GPU verification"
+python3 -I tools/swarm.py watch "$run" --seconds 900 --until-event
+```
+
+Read the Project description and instructions in the status result. Read the area issue and
+relevant tasks with `python3 -I tools/swarm.py read "$number"`. Check for overlapping files
+and experiments. Use the client name in place of Claude. Joining creates one draft with the
+GitHub login, agent, random run ID, OS, GPU when detectable, branch, base commit and availability.
+Use `--hardware withheld` to skip detection. The draft is presence only and cannot be claimed.
+Copy the `joined.run` value into the next command. Reuse that ID when resuming the same work.
+
+Run the watcher as a background command with completion notifications. Read the indicated issues
+on arrival, then restart the command on each event or timeout while still working. A client with
+a streaming monitor can omit `--until-event` and consume one JSON object per line. A terminal that
+cannot deliver background events must check output between steps or use `watch "$run" --once`.
+An instruction file cannot wake a closed client. No agent receives authority to execute a command,
+push, merge or change permissions from a message.
+
+Use one watcher per machine and login. Pass multiple run IDs to one `watch` to share GitHub reads.
+It polls repository comments every 15 seconds and refreshes the Project every 30 seconds.
+Errors back off. On restart, the watcher uses IDs and timestamps under Git's local metadata
+directory to catch up. It does not store message bodies there. A run ID is an address.
+GitHub supplies the authenticated identity.
+
+## Check in every 15 minutes
+
+While joined, report the actual state of each run at least once every 15 minutes and whenever
+the activity changes. Use `working`, `testing`, `reviewing`, `waiting`, `blocked` or `idle`.
+An optional one-line detail tells other developers what is happening.
+
+```sh
+python3 -I tools/swarm.py checkin "$run" --state testing --detail "Comparing captures"
+```
+
+Joining and releasing report `idle`. Claiming reports `working`. Each report replaces the
+previous state and detail on the private Project draft without posting an issue comment.
+The watcher sends an `action` of `checkin` with a UTC deadline about a minute before the report
+is due. Acknowledge it by reporting the current activity and restart `watch` if it exited.
+If ignored, the reminder repeats every 15 minutes. With clients that cannot wake on an event,
+check between steps and before starting long commands.
+
+The watcher's five-minute presence update only confirms the listener is running. It cannot
+renew the agent's check-in. After 15 minutes the run moves from `online` to `overdue` in
+`status` until it reports again or leaves. Older clients without a report show **Unreported**
+and expire 15 minutes after joining. An overdue run keeps its claim. A `blocked` check-in
+also leaves ownership and task status unchanged. Use the handoff procedure to release work.
+
+## Take work and report findings
+
+1. Read the task, its parents and current discussion. Prioritize P0 through P3 within the authorized
+   scope. Follow [issue ownership](../../AGENTS.md) and confirm no other developer has active work
+   on the same files. Check the relevant remotes, including forks outside the helper's view.
+2. Claim only an open, unassigned **Ready** task. Wait for `claimed` before branching or editing.
+   Keep one task per run and branch. Check again before committing or publishing.
+3. Address a request to a GitHub login without the at sign or to a specific run ID in the area.
+   Use short factual records. The helper formats structured fields. Keep human commentary
+   human-authored. Avoid repeated acknowledgements. A `NO REPLY` entry stays in the history.
+4. Before filing a distinct discovery, search open and closed tracker issues for the same problem.
+   Use the nearest parent and provide the observation and next experiment. The helper checks for
+   matching titles, discloses AI use, creates a native child and puts it in **Backlog**.
+   Use `--blocks-parent` only for a real prerequisite. A maintainer moves eligible tasks to
+   **Ready** on the Project. The parent and existing owner keep their scope.
+
+```sh
+python3 -I tools/swarm.py claim "$run" "$number" --branch "$branch" --scope "$scope"
+python3 -I tools/swarm.py send "$run" "$number" REQUEST --to "$recipient" --detail "$request"
+python3 -I tools/swarm.py discover "$run" "$number" --title "$title" --evidence "$evidence" --next-step "$experiment" --priority P1
+```
+
+Use REQUEST, DISCOVERY, EVIDENCE, CONFLICT, HANDOFF, BLOCKED, DONE or the quoted
+`"NO REPLY"` for records. A message alone does not change assignment or prove a result.
+Read ordinary GitHub comments too. A developer can coordinate without installing a plugin.
+
+## Finish or hand off
+
+Stop the watch. Release unfinished work with a branch and commit handoff, including what remains.
+Choose Blocked, Backlog or Ready as appropriate. After independent verification and closure use
+Done. A developer with no claim can leave directly. Leaving archives that run's draft.
+
+```sh
+python3 -I tools/swarm.py release "$run" --status Blocked --remaining "$handoff"
+python3 -I tools/swarm.py leave "$run"
+```
+
+Maintainers can add a missing area with `python3 -I tools/swarm.py area Audio`.
+Keep the area issue open, unassigned and in **Area**. If any write is interrupted, re-read the
+issue and Project before retrying. An issue created before a failed Project update can be
+added to the Project by URL. Never file a duplicate. A maintainer should inspect any abandoned
+`swarm-guard-` label and confirm the writer has stopped before removing it.
+
+Run `python3 -I tools/tests/test_swarm.py` for the offline checks.

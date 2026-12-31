@@ -17,7 +17,7 @@
 #include <span>
 #include <vector>
 
-#include "audio_core/common/common.h"
+#include "audio_core/common.h"
 #include "audio_core/sink/output_underrun.h"
 #include "audio_core/sink/sound_onset.h"
 #include "common/bounded_threadsafe_queue.h"
@@ -91,6 +91,10 @@ public:
 
     u32 GetQueueSize() const {
         return queued_buffers.load();
+    }
+
+    u32 GetQueuedFrames() const {
+        return static_cast<u32>(samples_buffer.Size() / device_channels);
     }
 
     void SetRingSize(u32 ring_size) {

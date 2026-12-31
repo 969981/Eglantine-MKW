@@ -17,6 +17,11 @@ rebased. The table layout comes from VTX-HLE by Vortex727
 (https://github.com/Vortex727/FUKKO); see `vtx-hle/README.md`. The set holds only the bindings
 depth-compare samples use: the sampler array and the depth arrays of the four types below.
 
+VTX-HLE adds the texture and sampler pool bases to nonzero ids. Its graphics
+driver bank holds the bases at `0xf38` and `0xf3c`, between the raw memory
+alias bounds and the first mesh word. A shader that reads both raw memory and
+textures must keep these bases separate from the raw range count at `0xf00`.
+
 ## What goes through it
 
 This first version covers depth-compare samples only:
@@ -43,10 +48,14 @@ sampler id. Lookups then read as lit, and a warning is logged once.
 - The device needs descriptor indexing with update-after-bind, partially bound arrays and
   non-uniform sampled-image indexing, plus limits for the table's four depth arrays: 132,096
   sampled images (4 x 32,768, plus 1,024 for the draw's own textures) and 4,096 samplers per
-  stage and set. VTX-HLE's table needs 786,432 sampled images, since it holds all 24 arrays.
+  stage and set. VTX-HLE uses 774,144 sampled images across 21 arrays. Its
+  seven image types each have floating-point, integer and depth arrays of
+  36,864 entries. The update-after-bind pool must fit the 774,144 images
+  and 4,096 samplers together. Texel buffers use their own descriptors outside
+  this table.
 - When the device falls short, the boot log says
   `Emulated bindless texture table: off (device lacks ...)` with the device's limits.
-- On for Switch 2 titles when VTX-HLE is off. `EDEN_NX2_BINDLESS_TABLE=0` turns it off (then
+- On for Switch 2 titles when VTX-HLE is off. `--set EDEN_NX2_BINDLESS_TABLE=0` turns it off (then
   shaders use the constant buffer fallback as before).
 - The log states `Emulated bindless texture table: on (depth-compare samples)` at boot. With
   `Render.Vulkan:Debug` in the log filter it also logs its cost every 600 frames:
@@ -67,3 +76,40 @@ about 0.1 ms of it the pool scan. VRAM use was the same with the table on and of
   uploaded again until its header changes.
 - Descriptor entries are updated in place while earlier frames may still read them
   (update-after-bind). An entry changes only when its header or view changes.
+
+## Draw-uniform handles on NVN
+
+A shader can combine a broadcast texture word with a fixed sampler word in
+two branches. Applying the same bitwise OR again gives the same handle,
+whether the incoming word already includes that sampler or contains only
+the texture. After both branches rejoin, this identity applies to the merged
+handle only if the two guards are exact opposites. The underlying global
+read must still pass the usual address checks.
+
+A global address can scale a uniform index by taking the high word of
+a 64-bit left shift. With the low input word zero, the high result equals
+the high input shifted in 32 bits. This requires a fixed constant-buffer
+word and a constant shift below 32. A varying input or shift stays in
+the shader.
+
+When all lanes read a texture handle through the same global pointer, the
+renderer can evaluate the address at descriptor binding time. The handle
+program keeps both 32-bit halves of the pointer and adds the instruction's
+byte offset in 64 bits. A read follows the current graphics or compute push
+constants, packed root table or uniform bindings and observes inline updates
+and the active submission snapshot. An unreadable word produces no handle.
+When the shader combines a loaded texture with a separate sampler, tracking
+keeps both operands. Bound sampler IDs are converted to guest IDs before
+composition so the final pool offset is applied once. A lane broadcast of
+the same uniform load leaves the handle expression intact in either operand
+of the bitwise OR. A branch can select a load only when its own guard
+proves which arm runs.
+
+This applies only to expressions the handle evaluator can represent.
+Per-lane texture choices still need shader-side indexing.
+
+On VTX-HLE graphics, a constant-buffer search through an OR, selection or
+merge can find just the separate sampler in bank 2. Its lookup key has no
+texture ID. For a supported sampled-image type on devices with the NVN
+bindless table, the shader looks up the full original handle. A complete
+texture and sampler pair still uses its direct descriptors.

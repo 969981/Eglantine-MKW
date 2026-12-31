@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <random>
 #include <vector>
 
@@ -10,6 +11,7 @@
 #include "video_core/texture_cache/image_base.h"
 #include "video_core/texture_cache/image_view_base.h"
 #include "video_core/texture_cache/image_view_info.h"
+#include "video_core/texture_cache/sampled_views.h"
 #include "video_core/texture_cache/util.h"
 #include "video_core/textures/decoders.h"
 
@@ -27,6 +29,18 @@ ImageInfo Surface() {
     info.layer_stride = CalculateLayerStride(info);
     info.maybe_unaligned_layer_stride = CalculateLayerSize(info);
     return info;
+}
+
+Tegra::Texture::TICEntry Sampled2DTic() {
+    using namespace Tegra::Texture;
+    TICEntry tic{};
+    tic.texture_type.Assign(TextureType::Texture2D);
+    tic.format.Assign(TextureFormat::B10G11R11);
+    tic.r_type.Assign(ComponentType::FLOAT);
+    tic.g_type.Assign(ComponentType::FLOAT);
+    tic.b_type.Assign(ComponentType::FLOAT);
+    tic.a_type.Assign(ComponentType::FLOAT);
+    return tic;
 }
 }
 
@@ -220,9 +234,30 @@ TEST_CASE("A single-layer color mip chain can grow without splitting its backing
                                     {}, false, false);
     REQUIRE(mip);
     CHECK(mip->level == 1);
+    const auto tic = Sampled2DTic();
+    const ImageViewInfo mip_view{tic, *mip};
+    CHECK(mip_view.range.base.level == 1);
+    CHECK(mip_view.range.extent.levels == 1);
 
     long_chain.resources.layers = 2;
     CHECK_FALSE(IsLayerStrideCompatible(short_chain, long_chain));
+}
+
+TEST_CASE("Sampled texture views preserve the matched level and layer",
+          "[video_core][native_image_matching]") {
+    auto tic = Sampled2DTic();
+    tic.max_mip_level.Assign(3);
+    tic.res_min_mip_level.Assign(1);
+    tic.res_max_mip_level.Assign(2);
+    const ImageViewInfo plain{tic, {}};
+    CHECK(plain.range.base.level == 1);
+    CHECK(plain.range.base.layer == 0);
+    CHECK(plain.range.extent.levels == 2);
+
+    const ImageViewInfo nested{tic, {.level = 2, .layer = 3}};
+    CHECK(nested.range.base.level == 3);
+    CHECK(nested.range.base.layer == 3);
+    CHECK(nested.range.extent.levels == 2);
 }
 
 TEST_CASE("An image starting inside a mip chain matches the mip it starts at",
@@ -287,6 +322,66 @@ TEST_CASE("Attachment sub-extents preserve tiled storage and sampled texture dim
     incompatible.size.width = 113;
     CHECK_FALSE(
         FindSubresource(incompatible, image, Address, RelaxedOptions::RenderTarget, false, false));
+}
+
+TEST_CASE("A sampled mip chain is outdated once a padded target of one level is drawn",
+          "[video_core][native_image_matching]") {
+    struct Images {
+        std::vector<ImageBase> items;
+        ImageBase& operator[](ImageId id) {
+            return items[id.index];
+        }
+        const ImageBase& operator[](ImageId id) const {
+            return items[id.index];
+        }
+    };
+    struct View {
+        ImageId image_id;
+        bool IsBuffer() const {
+            return false;
+        }
+    };
+    struct Sampled {
+        ImageViewId id;
+    };
+    struct Views {
+        View view;
+        const View& operator[](ImageViewId) const {
+            return view;
+        }
+    };
+
+    auto chain = Surface();
+    chain.format = PixelFormat::B10G11R11_FLOAT;
+    chain.size = {324, 180, 1};
+    chain.resources.levels = 5;
+    chain.layer_stride = CalculateLayerStride(chain);
+    chain.maybe_unaligned_layer_stride = CalculateLayerSize(chain);
+    auto target = chain;
+    target.size = {176, 90, 1};
+    target.resources.levels = 1;
+    target.block = MipBlockSize(chain, 1);
+    target.layer_stride = CalculateLayerStride(target);
+    target.maybe_unaligned_layer_stride = CalculateLayerSize(target);
+
+    const ImageId chain_id{0};
+    const ImageId target_id{1};
+    Images images;
+    images.items.emplace_back(chain, Address, 0x200000);
+    const u32 offset = images[chain_id].mip_level_offsets[1];
+    images.items.emplace_back(target, Address + offset, 0x200000 + offset);
+    images[chain_id].flags &= ~ImageFlagBits::CpuModified;
+    images[target_id].flags &= ~ImageFlagBits::CpuModified;
+    REQUIRE(AddImageAlias(images[chain_id], images[target_id], chain_id, target_id));
+
+    const Views views{{chain_id}};
+    const std::array sampled{Sampled{ImageViewId{1}}};
+    SetModificationTick(images, images[chain_id], 5);
+    CHECK_FALSE(SampledViewsChange(sampled, views, images));
+    SetModificationTick(images, images[target_id], 6);
+    CHECK(SampledViewsChange(sampled, views, images));
+    SetModificationTick(images, images[chain_id], 6);
+    CHECK_FALSE(SampledViewsChange(sampled, views, images));
 }
 
 TEST_CASE("Growing attachment copies stay inside the old logical source",

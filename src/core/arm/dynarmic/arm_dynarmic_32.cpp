@@ -7,15 +7,11 @@
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <algorithm>
-
 #include "common/settings.h"
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #include "core/arm/dynarmic/arm_dynarmic_32.h"
 #include "core/arm/dynarmic/dynarmic_cp15.h"
 #include "core/arm/dynarmic/dynarmic_exclusive_monitor.h"
-#include "core/core_timing.h"
-#include "core/det_mode.h"
 #include "core/hle/kernel/k_process.h"
 #include "dynarmic/interface/jit_creation.h"
 
@@ -103,14 +99,10 @@ void DynarmicCallbacks32::CallSVC(u32 swi) {
     m_parent.m_jit->HaltExecution(SupervisorCall);
 }
 
-void DynarmicCallbacks32::AddTicks(u64 ticks) {
-    ASSERT(!m_parent.m_uses_wall_clock && "Dynarmic ticking disabled");
-    m_parent.m_system.CoreTiming().AddExecutedCycles(ticks);
-}
+void DynarmicCallbacks32::AddTicks(u64) {}
 
 u64 DynarmicCallbacks32::GetTicksRemaining() {
-    ASSERT(!m_parent.m_uses_wall_clock && "Dynarmic ticking disabled");
-    return std::max<s64>(m_parent.m_system.CoreTiming().downcount, 0);
+    return ~u64{0};
 }
 
 bool DynarmicCallbacks32::CheckMemoryAccess(u64 addr, u64 size, Kernel::DebugWatchpointType type) {
@@ -272,8 +264,7 @@ bool ArmDynarmic32::MakeJit(Common::PageTable* page_table) {
     default:
         break;
     }
-    const bool deterministic = Core::Det::ModeEligible();
-    if (!Settings::IsFastmemEnabled() || deterministic) {
+    if (!Settings::IsFastmemEnabled()) {
         config.fastmem_pointer = std::nullopt;
         config.fastmem_exclusive_access = false;
     }

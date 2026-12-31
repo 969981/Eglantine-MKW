@@ -41,10 +41,6 @@ bool IsAnyAddress(const IPv4Address& address) {
     return std::all_of(address.begin(), address.end(), [](u8 octet) { return octet == 0; });
 }
 
-bool IsRoomBroadcast(const IPv4Address& address) {
-    return address == IPv4Address{255, 255, 255, 255} || address == IPv4Address{192, 168, 255, 255};
-}
-
 u16 InternetChecksum(std::span<const u8> data) {
     u32 sum = 0;
     for (size_t i = 0; i + 1 < data.size(); i += 2) {
@@ -59,6 +55,14 @@ u16 InternetChecksum(std::span<const u8> data) {
     return static_cast<u16>(~sum);
 }
 
+}
+
+bool IsRoomBroadcast(const IPv4Address& address) {
+    return address == IPv4Address{255, 255, 255, 255} || address == IPv4Address{192, 168, 255, 255};
+}
+
+bool UsesRoomTransport(const SockAddrIn& address) {
+    return address.portno != 0 && address.ip[0] != 127;
 }
 
 ProxySocket::ProxySocket() noexcept {}

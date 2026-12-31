@@ -398,6 +398,17 @@ Integer Multiply.
 
 In-Stage-Buffer Entry Read.
 
+SM86 task and mesh shaders can access unsigned 16-bit attributes with
+`ISBERD.ATTR.U16`, `ISBERD.O.ATTR.U16` and `ISBEWR.O.ATTR.U16`. Bit 1 of
+the byte address selects the low or high half of a 32-bit word. A read
+zero-extends that half. For the first input word, the NVN draw offset is
+applied before extracting the half.
+
+The SPIR-V backend updates the selected half with a workgroup-scoped
+compare-and-exchange loop. This preserves the other half when neighboring
+lanes write the same word. The `[isbe]` tests cover native task payloads,
+mesh outputs and their compute fallback.
+
 ## ISCADD
 - **ISCADD_reg**: `0101 1100 0001 1---`
 - **ISCADD_cbuf**: `0100 1100 0001 1---`
@@ -452,6 +463,12 @@ Load Constant.
 `1110 1110 1101 0---`
 
 Load from Global Memory.
+
+NVN packs root tables into constant bank 17. Words used as the address of a
+global load keep their original bits, even when their offsets coincide with
+the render width and height in a blit shader.
+
+On SM86, the descriptor form of `LDG.E.STRONG.SM` takes a general register pair and a signed 24-bit displacement. The uniform-address form also adds a uniform register pair. For a 128-bit load their third instruction words are `0x0c1ebd00` and `0x0c1ead00` respectively.
 
 ## LDL
 `1110 1111 0100 0---`
@@ -538,6 +555,10 @@ Pre-exit.
 ## PIXLD
 `1110 1111 1110 1---`
 
+Ampere `PIXLD.MY_INDEX` (opcode `0x925`, mode 3) reads the current fragment
+sample index through the same `SampleId` IR operation as Maxwell mode 5.
+Only the form with a discarded predicate result is supported.
+
 ## PLONGJMP
 `1110 0010 1000 ----`
 
@@ -590,6 +611,15 @@ Move Register To Predicate/CC Register.
 `1110 1011 1111 1---`
 
 Reduction Operation on Generic Memory.
+
+The separate Ampere `REDUX.AND` instruction reduces the active lanes into a
+uniform register. Inactive lanes contribute all one bits so they cannot clear
+a bit in the result.
+
+Ampere `RED.E.ADD.F16x2.RN` adds two half-precision values in a register
+to the corresponding halves of one global memory word. The packed reduction
+uses the same atomic update for a storage buffer or a raw global address.
+The `[ampere_reduction]` tests check native and widened arithmetic.
 
 ## RET
 `1110 0011 0010 ----`
@@ -655,6 +685,9 @@ Store to generic Memory.
 
 Store to global Memory.
 
+On Ampere, a register-pair address supports both CTA and GPU scope for strong
+stores. The GPU scope uses the same fence policy as the uniform-address form.
+
 ## STL
 `1110 1111 0101 0---`
 
@@ -710,6 +743,20 @@ Texture Fetch with scalar/non-vec4 source/destinations.
 - **TLDS**: `1101 -01- ---- ----`
 
 Texture Load with scalar/non-vec4 source/destinations.
+
+For Ampere scalar `TLD.B` and `TLD.U` with an explicit mip level, the level
+is the last packed operand. A 2D fetch reads X and Y from Ra and Ra+1. With a
+register handle, Rb holds the handle and Rb+1 the level. With a uniform handle,
+Rb holds the level.
+
+For a 2D Ampere `TLD.U.SCR.LZ.AOFFI` fetch, the texture handle comes from
+a uniform register. Ra and Ra+1 hold X and Y. The low two nibbles of Rb
+are signed X and Y offsets. The mip level remains zero.
+
+For the bound Ampere `TLD.SCR.LZ.AOFFI` array fetch, Ra holds the layer
+in its low 16 bits, Ra+1 holds X, and Rb holds Y. The low two nibbles of
+Rb+1 hold signed X and Y offsets. These offsets leave the layer unchanged.
+The `[ampere_array_fetch]` test checks register packing and sign extension.
 
 ## TLD4
 - **TLD4**: `1100 10-- ---- ----`

@@ -189,6 +189,9 @@ std::optional<InFlight::PathDiff> DrawContext::PathDiffBegin(
                             {0, Shader::Profile::RAW_GLOBAL_TABLE_OFFSET, 4,
                              "HLE raw global table entry count"});
                         capture.path_specific.push_back(
+                            {0, Shader::Profile::RAW_GLOBAL_DIRECTORY_OFFSET, 4,
+                             "HLE raw global table directory"});
+                        capture.path_specific.push_back(
                             {0, Shader::Profile::RAW_GLOBAL_TABLE_ADDRESS_OFFSET, 8,
                              "HLE raw global table device address"});
                         capture.path_specific.push_back(

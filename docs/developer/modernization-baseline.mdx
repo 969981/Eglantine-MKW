@@ -27,6 +27,200 @@ and `src/tests/mcp/protocol.cpp:203` (`remote_bind` returned 403 instead of
 200). They are environment-GPU/MCP baseline failures, not introduced by this
 work; the same two are the acceptance comparison point.
 
+## Compiler launcher and linker measurements
+
+Measured against `9c1560c114` on Linux x86-64 with Clang 23.1.8, CMake 4.3.2,
+Ninja 1.11.1 and ccache 4.9.1. The release preset used ten parallel jobs
+and separate empty cache directories for each configuration. These are
+target timings. The full emulator build was outside this sample.
+
+| Measurement | Original | Direct ccache and lld |
+| --- | --- | --- |
+| Cold cubeb, fmt and libzstd_static, single run | 4.922 s | 5.329 s |
+| Warm clean rebuild, median of five | 194 ms | 178 ms |
+| Restore cubeb.c.o and rebuild its archive, median of five | 112 ms | 110 ms |
+| Relink the zstd executable, median of seven | 42 ms | 36 ms |
+
+Run `ninja -C build -j10 -d stats cubeb fmt libzstd_static` after cleaning
+those targets with `ninja -C build -t clean cubeb fmt libzstd_static`.
+All 51 cacheable compiles hit the original cache directly after the launcher
+change. The cold runs show no consistent speedup. Link times come from the
+`bin/zstd` step in Ninja's log after removing only the executable.
+
+In a separate SDL3-static and fmt experiment, disabling precompiled headers
+with the direct launcher reduced the median warm clean rebuild from 9.02 s
+to 0.388 s. Cold time rose from 10.26 s to 31.69 s, so the default stays on.
+
+## Full emulator builds
+
+The goal was a cold Release build of both `eglantine` and `eden-cli` in
+under ten minutes, including CMake configuration. The comparison uses
+`nx2-experimental` at `48c858ada2` with and without the build changes.
+All builds used `-O3`, the same emulator features and 12 Ninja jobs on a
+Ryzen 5 3600 running Linux x86-64 with 46 GiB of RAM. The toolchain was
+Clang 23.1.8, Qt 6.8.3, CMake 4.3.2, Ninja 1.11.1 and ccache 4.9.1.
+
+Each run started with a new build tree and an empty compiler cache. The
+CPM package sources were already downloaded. The measurements include
+code generation, bundled libraries, ScarletNX and both final links.
+They exclude building tests and the time to install the toolchain.
+
+| Build | Configure | Compile and link | Total |
+| --- | ---: | ---: | ---: |
+| Upstream `release` | 80.1 s | 1122.8 s | 20 min 03 s |
+| Updated `release` | 63.9 s | 897.3 s | 16 min 01 s |
+| `release-cold` | 64.5 s | 457.7 s | 8 min 42 s |
+
+The [Linux cold preset](../Build#faster-cold-builds-on-linux) reduced
+wall time by 56.6%. It built 13 private precompiled headers and disabled
+the top-level compiler launcher. ScarletNX detected ccache independently
+and recorded 69 misses and zero hits. A separate run before isolating the
+NVN context header took 8 min 44 s.
+
+The regular `release` preset retained ccache and cut cold build time by
+20.1%. The upstream and updated builds recorded 1,514 and 1,516 misses
+respectively, with zero hits. The two extra objects contain code moved
+out of headers.
+
+### Rebuilds
+
+| Check | Upstream `release` | Updated `release` | `release-cold` |
+| --- | ---: | ---: | ---: |
+| Restore top-level objects from a warm cache | 15.20 s | 10.37 s | No top-level cache |
+| Recompile one source and relink both apps | 7.91 s | 4.98 s | 2.55 s |
+| Run Ninja again without edits | 0.20 s | 0.19 s | 0.22 s |
+
+The warm check removed 1,770 top-level object and precompiled header
+outputs upstream and 1,772 in the updated build. It retained generated
+sources and the nested ScarletNX build. All cacheable compiles were direct
+hits (1,445 upstream and 1,447 after the changes). Bundled SDL3 still
+compiled its sources using its own precompiled header.
+
+The one-file check removed the object for `src/core/core_timing.cpp` and
+forced recompilation with `CCACHE_RECACHE=1`. Each result is the median of
+three runs. Edits to headers shared by a target can require a much larger
+rebuild with `release-cold`.
+
+### Where the time went
+
+Ninja timings for individual steps overlap. The start times below are
+relative to the start of Ninja, after configuration.
+
+| Measurement | Upstream `release` | Updated `release` | `release-cold` |
+| --- | ---: | ---: | ---: |
+| Compile the ReShade symbol table | 290.2 s | 3.0 s | 3.8 s |
+| Build the ScarletNX archive | 290.3 s | 125.9 s | 147.4 s |
+| Start Qt meta-object generation for the desktop app | 926.9 s | 717.3 s | 83.9 s |
+| Start compiling the main window | 1071.5 s | 751.1 s | 395.8 s |
+| Link the Qt frontend | 2.53 s | 0.33 s | 0.35 s |
+| Link the CLI | 4.89 s | 0.68 s | 0.24 s |
+
+ReShade now builds its function objects in a loop over constant definitions.
+All 759 intrinsic names, IDs, return types and parameter types matched the
+upstream table. The bundled effect and preset headers, six Qt resource
+sources and 28 translations matched byte for byte. On Linux, ScarletNX
+uses its existing stubs for host architectures the emulator cannot select.
+Emulator compilation can overlap the archive build once the public headers
+exist. Clang found lld 23.1.8 in its toolchain for the updated builds.
+
+The longest individual compiler steps left in the cold preset were
+`am.cpp` (62.7 s), `vk_rasterizer.cpp` (53.9 s), `vk_graphics_pipeline.cpp`
+(53.0 s) and `main_window.cpp` (52.5 s). Each uses one compiler process.
+The 64.5 s configure step precedes all of them.
+
+In a standalone build of the `ctil1` host tool, the original system C
+compiler and single-job Make build took 29.8 s. Clang 23 with four Ninja
+jobs took 10.1 s. Both tools produced identical texture format C source.
+These times exclude configuring the host tool itself.
+
+### Isolating the changes
+
+After updating to `5f17a46180`, each comparison used a fresh directory,
+empty compiler cache and the same 12 jobs. The cold preset took 8 min 38 s
+(63.5 s configuring and 454.7 s building). With ccache still off, setting
+`DISABLE_PRECOMPILE_HEADERS` on just the 13 emulator targets raised that
+to 16 min 29 s. Bundled SDL3 used its own precompiled header in both runs.
+This isolates a 7 min 51 s saving from the emulator precompiled headers.
+Ninja's total CPU time fell from 7,851 s to 3,957 s.
+
+On this revision `release` took 15 min 18 s cold and 9.69 s to restore
+the top-level objects. All 1,447 cacheable compiles in the restore were
+direct hits. Turning ccache off alone showed no cold build advantage.
+
+Restoring just the old ReShade symbol table raised the total from 8 min
+38 s to 10 min 08 s. Compiling the table took 461 s in that run, much
+of it concurrent with other work. The difference in elapsed build time
+was 89 s. Each comparison is a single run and depends on system load.
+
+With the original ScarletNX build rules, the archive took 295 s to build
+compared with 148 s in the cold preset. The core waited for the archive
+and started compiling about 301 s into Ninja. With the updated rules it
+can start after the public headers become available. Another build ran
+during the remainder of the comparison, so its full elapsed time is
+excluded.
+
+Restoring the previous Qt source order, resource grouping and generation
+dependencies delayed the start of Qt code generation from 86 s to 346 s
+into Ninja. That run finished in 8 min 33 s overall. The difference of
+five seconds is too small to establish a wall-time benefit from the earlier
+start. Both builds generated identical Qt resources and translations.
+
+### Header dependencies
+
+An include audit covered 1,419 Linux translation units including tests.
+The cleanup removed 72 includes from 42 files after comparing builds
+without precompiled headers. The settings generator now emits the lookup
+tables for 47 enums into one implementation file. IPC session setup and
+handle lookup also moved out of widely included headers.
+
+To isolate the include changes, two passes ran Clang `-fsyntax-only` on
+the same 42 files with the original headers, reversing the order in the
+second pass. Removing only those includes reduced mean total compiler CPU
+time from 232.7 s to 199.7 s (14.2%). On a separate 24-file sample, moving
+only the settings tables reduced CPU time from 96.0 s to 86.9 s. With the
+other source and header changes the same sample took 75.5 s. These are
+aggregate CPU costs across the files, separate from elapsed build time.
+
+The table counts distinct source files that depend directly or indirectly
+on each header according to `ninja -t deps`. Both `release` builds compiled
+the same 1,112 emulator source files without emulator precompiled headers.
+The counts exclude the two new implementation files.
+
+| Header under `src/` | Upstream | Updated |
+| --- | ---: | ---: |
+| `common/settings.h` | 413 | 342 |
+| `core/memory.h` | 331 | 188 |
+| `core/hle/kernel/k_process.h` | 199 | 141 |
+| `core/hle/kernel/k_thread.h` | 222 | 159 |
+| `core/hle/service/nvdrv_types.h` | 135 | 9 |
+| `video_core/cdma_pusher.h` | 133 | 21 |
+
+Separate Clang `-ftime-trace` runs measured the same 24 translation units
+across the emulator, including the Qt frontend. ClangBuildAnalyzer 1.6.0
+reported 111.8 s of cumulative frontend work upstream, 85.6 s with the
+updated `release` build and 24.0 s with `release-cold`. Backend work took
+17.0 s, 16.3 s and 16.5 s respectively. The sample uses existing precompiled
+headers. The full build timings include creating them.
+
+### Repeating the measurement
+
+Choose a fresh directory under the checkout for each run and adjust the
+compiler names and Qt prefix to match the installation. Use `release` to
+measure a build with ccache enabled.
+
+```sh
+preset=release-cold
+tree=$(mktemp -d "$PWD/build-benchmark-XXXXXX")
+export CCACHE_DIR="$tree/ccache"
+time cmake --preset "$preset" -B "$tree" -DCMAKE_C_COMPILER=clang-23 \
+    -DCMAKE_CXX_COMPILER=clang++-23 -DCMAKE_PREFIX_PATH="$HOME/Qt/6.8.3/gcc_64"
+time ninja -C "$tree" -j12 -d stats yuzu eden-cli
+ccache -sv
+```
+
+Use the sum of the two elapsed times. Ninja records step start and finish
+times in `.ninja_log` inside the build directory.
+
 ## Wave 0 audits
 
 | Area | Main findings |
@@ -37,14 +231,14 @@ work; the same two are the acceptance comparison point.
 | Rebrand | Outward identity is mostly Eglantine, but `project(yuzu)`, `src/yuzu`, `src/yuzu_cmd`, 22 `YUZU_*` options, 365 `"yuzu/..."` includes, Android `org.yuzu.yuzu_emu`, and `eden-cli`/`eden-room` names remain. Legacy `EDEN_*` environment names and old `src/yuzu` translation locations persist. Compatibility aliases must precede mechanical renames. |
 | Backend gates | OpenGL/GLSL/GLASM/GLAD still compiles 103 files; NVN is opt-in and still calls legacy emulated-GPU lowering, so the legacy GPU path cannot be removed yet. Dynarmic remains required for A32, single-core/debugger/missing-fastmem/reactive-flushing and NCE/JIT paths; ScarletNX uses it as a fallback. ucas is not in the repository and Amberlith is local-only. No machine-readable driver-ban source exists yet. |
 | Data-oriented design | `dynamic_cast`/`typeid` are already absent from audited hot directories. Remaining virtual surfaces: `shader_recompiler/environment.h` (26), `video_core` (301, mostly `nvn_draw.h` `DrawHost`, `rasterizer_interface.h`, NVN `Sink`/`GuestMemory`), `core/hle/kernel` (34). First DoD candidates: page-tracker/guest-memory tracking, shader environment dispatch/IR storage, then NVN `DrawHost`/recorder tables. |
-| Frontend and HLE | 40 QML files (21 settings pages) still run in `QQuickWidget` inside Qt Widgets; 34 `.ui` forms and 73 QtWidgets classes remain. All frontends link directly to core; core also depends back on `frontend_common`. `tools/svc_generator.py` emits Python reprs and is not wired to CMake/CI. HLE dispatch is hand-written across 376 service classes and 393 function tables. Android is a direct-JNI frontend; Pi/xspe have no code. |
+| Frontend and HLE | 40 QML files (21 settings pages) still run in `QQuickWidget` inside Qt Widgets; 34 `.ui` forms and 73 QtWidgets classes remain. All frontends link directly to core; core also depends back on `frontend_common`. An old Python service generator emitted reprs and was not wired to CMake/CI. HLE dispatch is hand-written across 376 service classes and 393 function tables. Android is a direct-JNI frontend; Pi/xspe have no code. |
 
 ## Phase 1 changes and verification
 
 The toolchain phase implements the decisions in
-[ADR 0026](../adr/0026-clang-only-baseline),
-[ADR 0027](../adr/0027-cxx26-module-policy) and
-[ADR 0028](../adr/0028-platform-scope-and-windows-clang-cl):
+[ADR 0039](../adr/0039-clang-only-baseline),
+[ADR 0040](../adr/0040-cxx26-module-policy) and
+[ADR 0041](../adr/0041-platform-scope-and-windows-clang-cl):
 
 - CMake requires the Clang family, sets C++26 with extensions off and rejects
   GCC, MSVC `cl.exe`, MinGW and MSYS2 at configure time.

@@ -271,7 +271,8 @@ void FixedPipelineState::RefreshFragmentDepthClampRange(const Maxwell& regs, boo
     }
 }
 
-void FixedPipelineState::Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFeatures& features) {
+void FixedPipelineState::Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFeatures& features,
+                                  u32 loaded_generics) {
     const Maxwell& regs = maxwell3d.regs;
     const auto guest_topology = maxwell3d.draw_manager.draw_state.topology;
     const bool polygon_outline = DrawsPolygonOutline(regs, guest_topology);
@@ -385,9 +386,13 @@ void FixedPipelineState::Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFe
     line_stipple_pattern = regs.line_stipple_params.pattern;
 
     const u8 unused = DisabledColorAliases(regs);
+    size_t active_attachments = 0;
     for (size_t i = 0; i < regs.rt.size(); ++i) {
         const auto format = (unused & (1U << i)) ? Tegra::RenderTargetFormat::NONE : regs.rt[i].format;
         color_formats[i] = static_cast<u8>(format);
+        if (format != Tegra::RenderTargetFormat::NONE) {
+            active_attachments = i + 1;
+        }
     }
     if (regs.alpha_test_enabled == 0) {
         alpha_test_ref = 0;
@@ -404,44 +409,45 @@ void FixedPipelineState::Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFe
     }
     point_size = std::bit_cast<u32>(regs.point_size);
 
-    if (maxwell3d.dirty.flags[Dirty::VertexInput]) {
-        if (features.has_dynamic_vertex_input) {
-            static constexpr std::array LUT{
-                0u,
-                1u,
-                1u,
-                2u,
-                3u,
-                1u,
-                1u,
-                1u,
-            };
-            const auto& attrs = regs.vertex_attrib_format;
-            attribute_types = 0;
-            for (size_t i = 0; i < Maxwell::NumVertexAttributes; ++i) {
-                const u32 mask = attrs[i].constant != 0 ? 0 : 3;
-                const u32 type = LUT[static_cast<size_t>(attrs[i].type.Value())];
-                attribute_types |= static_cast<u64>(type & mask) << (i * 2);
+    if (features.has_dynamic_vertex_input) {
+        static constexpr std::array LUT{
+            0u,
+            1u,
+            1u,
+            2u,
+            3u,
+            1u,
+            1u,
+            1u,
+        };
+        const auto& attrs = regs.vertex_attrib_format;
+        attribute_types = 0;
+        for (size_t i = 0; i < Maxwell::NumVertexAttributes; ++i) {
+            if ((loaded_generics & (1u << i)) == 0) {
+                continue;
             }
-        } else {
-            maxwell3d.dirty.flags[Dirty::VertexInput] = false;
-            enabled_divisors = 0;
-            for (size_t index = 0; index < Maxwell::NumVertexArrays; ++index) {
-                const bool is_enabled = regs.vertex_stream_instances.IsInstancingEnabled(index);
-                binding_divisors[index] = is_enabled ? regs.vertex_streams[index].frequency : 0;
-                enabled_divisors |= (is_enabled ? u64{1} : 0) << index;
-            }
-            for (size_t index = 0; index < Maxwell::NumVertexAttributes; ++index) {
-                const auto& input = regs.vertex_attrib_format[index];
-                auto& attribute = attributes[index];
-                attribute.raw = 0;
-                attribute.enabled.Assign(input.constant ? 0 : 1);
-                attribute.buffer.Assign(input.buffer);
-                attribute.offset.Assign(input.offset);
-                attribute.type.Assign(static_cast<u32>(input.type.Value()));
-                attribute.size.Assign(static_cast<u32>(input.size.Value()));
-                attribute.bgra.Assign(input.bgra);
-            }
+            const u32 mask = attrs[i].constant != 0 ? 0 : 3;
+            const u32 type = LUT[static_cast<size_t>(attrs[i].type.Value())];
+            attribute_types |= static_cast<u64>(type & mask) << (i * 2);
+        }
+    } else if (maxwell3d.dirty.flags[Dirty::VertexInput]) {
+        maxwell3d.dirty.flags[Dirty::VertexInput] = false;
+        enabled_divisors = 0;
+        for (size_t index = 0; index < Maxwell::NumVertexArrays; ++index) {
+            const bool is_enabled = regs.vertex_stream_instances.IsInstancingEnabled(index);
+            binding_divisors[index] = is_enabled ? regs.vertex_streams[index].frequency : 0;
+            enabled_divisors |= (is_enabled ? u64{1} : 0) << index;
+        }
+        for (size_t index = 0; index < Maxwell::NumVertexAttributes; ++index) {
+            const auto& input = regs.vertex_attrib_format[index];
+            auto& attribute = attributes[index];
+            attribute.raw = 0;
+            attribute.enabled.Assign(input.constant ? 0 : 1);
+            attribute.buffer.Assign(input.buffer);
+            attribute.offset.Assign(input.offset);
+            attribute.type.Assign(static_cast<u32>(input.type.Value()));
+            attribute.size.Assign(static_cast<u32>(input.size.Value()));
+            attribute.bgra.Assign(input.bgra);
         }
     }
     if (maxwell3d.dirty.flags[Dirty::ViewportSwizzles]) {
@@ -463,19 +469,21 @@ void FixedPipelineState::Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFe
         dynamic_state.Refresh2(regs, topology_, extended_dynamic_state_2);
     }
     if (!extended_dynamic_state_3_blend) {
-        if (maxwell3d.dirty.flags[Dirty::Blending]) {
-            maxwell3d.dirty.flags[Dirty::Blending] = false;
-            for (size_t index = 0; index < attachments.size(); ++index) {
-                attachments[index].Refresh(regs, index);
-                auto& attachment = attachments[index];
-                if (color_write_enable_dynamic && attachment.mask_r == 0 &&
-                    attachment.mask_g == 0 && attachment.mask_b == 0 &&
-                    attachment.mask_a == 0) {
-                    attachment.mask_r.Assign(1);
-                    attachment.mask_g.Assign(1);
-                    attachment.mask_b.Assign(1);
-                    attachment.mask_a.Assign(1);
-                }
+        maxwell3d.dirty.flags[Dirty::Blending] = false;
+        for (size_t index = 0; index < attachments.size(); ++index) {
+            if (index >= active_attachments) {
+                attachments[index].raw = 0;
+                continue;
+            }
+            attachments[index].Refresh(regs, index);
+            auto& attachment = attachments[index];
+            if (color_write_enable_dynamic && attachment.mask_r == 0 &&
+                attachment.mask_g == 0 && attachment.mask_b == 0 &&
+                attachment.mask_a == 0) {
+                attachment.mask_r.Assign(1);
+                attachment.mask_g.Assign(1);
+                attachment.mask_b.Assign(1);
+                attachment.mask_a.Assign(1);
             }
         }
     }

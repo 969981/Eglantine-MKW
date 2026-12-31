@@ -1,0 +1,35 @@
+---
+title: "ADR 0058: Private swarm coordination on GitHub"
+sidebar_label: "0058 Private swarm coordination"
+---
+
+# ADR 0058: Private swarm coordination on GitHub
+
+- Status: Accepted
+- Date: 2026-12-30
+
+## Context
+
+Developers use separate machines and AI clients. They need to discover each other,
+coordinate overlapping changes and share results without exposing private discussions
+through the public emulator repository.
+
+## Decision
+
+Ship a Python helper and shared agent instructions in the emulator. Use the developer's
+GitHub CLI account to read and write the private tracker and its private Project.
+Use native sub-issues for discoveries and one Project draft per session for presence.
+Check visibility before participating. Keep local notification cursors in Git metadata.
+
+GitHub orders comments but two developers can both see an unclaimed issue. The helper
+reserves a unique temporary label during each claim or release, and another during
+duplicate checking and issue creation. GitHub rejects a second creation of the same
+label. Ownership remains in the issue, its assignment and Project status after the
+short operation ends.
+
+## Consequences
+
+The workflow needs access to both resources. Polling adds latency but requires no
+relay or inbound connection. Developers using the GitHub UI can bypass the label
+reservation, so agents verify ownership again. Interrupted operations can leave a
+reservation for a maintainer to reconcile. See the [swarm workflow](../developer/swarm).

@@ -23,7 +23,7 @@
 
 #include "common/common_types.h"
 #include "common/logging.h"
-#include "common/settings.h"
+#include "common/switches.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 VK_DEFINE_HANDLE(VmaAllocator)
@@ -95,12 +95,14 @@ VK_DEFINE_HANDLE(VmaPool)
     FEATURE(EXT, Robustness2, ROBUSTNESS_2, robustness2)                                           \
     FEATURE(EXT, TransformFeedback, TRANSFORM_FEEDBACK, transform_feedback)                        \
     FEATURE(EXT, VertexInputDynamicState, VERTEX_INPUT_DYNAMIC_STATE, vertex_input_dynamic_state)  \
+    FEATURE(KHR, AccelerationStructure, ACCELERATION_STRUCTURE, acceleration_structure)            \
     FEATURE(KHR, CooperativeMatrix, COOPERATIVE_MATRIX, cooperative_matrix)                        \
     FEATURE(KHR, Maintenance5, MAINTENANCE_5, maintenance5)                                        \
     FEATURE(KHR, Maintenance6, MAINTENANCE_6, maintenance6)                                        \
     FOR_EACH_VK_MAINTENANCE_8_FEATURE(FEATURE)                                                     \
     FEATURE(KHR, PipelineExecutableProperties, PIPELINE_EXECUTABLE_PROPERTIES,                     \
             pipeline_executable_properties)                                                        \
+    FEATURE(KHR, RayQuery, RAY_QUERY, ray_query)                                                   \
     FEATURE(KHR, ShaderQuadControl, SHADER_QUAD_CONTROL, shader_quad_control)                      \
     FEATURE(KHR, WorkgroupMemoryExplicitLayout, WORKGROUP_MEMORY_EXPLICIT_LAYOUT,                  \
             workgroup_memory_explicit_layout)
@@ -110,6 +112,8 @@ VK_DEFINE_HANDLE(VmaPool)
     EXTENSION(EXT, CONSERVATIVE_RASTERIZATION, conservative_rasterization)                         \
     EXTENSION(EXT, DEPTH_RANGE_UNRESTRICTED, depth_range_unrestricted)                             \
     EXTENSION(EXT, DEVICE_FAULT, device_fault)                                                     \
+    EXTENSION(EXT, EXTERNAL_MEMORY_DMA_BUF, external_memory_dma_buf)                               \
+    EXTENSION(KHR, DEFERRED_HOST_OPERATIONS, deferred_host_operations)                             \
     EXTENSION(EXT, EXTERNAL_MEMORY_HOST, external_memory_host)                                     \
     EXTENSION(EXT, MEMORY_BUDGET, memory_budget)                                                   \
     EXTENSION(EXT, ROBUSTNESS_2, robustness_2)                                                     \
@@ -122,6 +126,7 @@ VK_DEFINE_HANDLE(VmaPool)
     EXTENSION(KHR, DEPTH_STENCIL_RESOLVE, depth_stencil_resolve)                                   \
     EXTENSION(KHR, DRAW_INDIRECT_COUNT, draw_indirect_count)                                       \
     EXTENSION(KHR, DRIVER_PROPERTIES, driver_properties)                                           \
+    EXTENSION(KHR, EXTERNAL_MEMORY_FD, external_memory_fd)                                         \
     EXTENSION(KHR, PUSH_DESCRIPTOR, push_descriptor)                                               \
     EXTENSION(KHR, SAMPLER_MIRROR_CLAMP_TO_EDGE, sampler_mirror_clamp_to_edge)                     \
     EXTENSION(KHR, SHADER_FLOAT_CONTROLS, shader_float_controls)                                   \
@@ -376,7 +381,7 @@ public:
 
     bool CanUseUnbackedSparseImages() const {
         static const char forced = [] {
-            const char* value = std::getenv("EDEN_NX2_SPARSE_UNBACKED");
+            const char* value = Common::Switch::Get("EDEN_NX2_SPARSE_UNBACKED");
             return value == nullptr ? '\0' : value[0];
         }();
         if (forced == '0' || forced == '1') {
@@ -560,6 +565,18 @@ FN_MAX_LIMIT_LIST
         return properties.subgroup_size_control.requiredSubgroupSizeStages & stage;
     }
 
+    bool CanRequireGuestWarpForCompute(const std::array<u32, 3>& workgroup_size) const;
+
+    bool SupportsFullComputeSubgroups() const {
+        return extensions.subgroup_size_control &&
+               features.subgroup_size_control.computeFullSubgroups;
+    }
+
+    bool HasBrokenMeshUserSgprs() const {
+        return properties.driver.driverID == VK_DRIVER_ID_MESA_RADV &&
+               properties.properties.driverVersion < VK_MAKE_VERSION(26, 2, 5);
+    }
+
     bool IsSubgroupFeatureSupported(VkSubgroupFeatureFlagBits feature) const {
         return properties.subgroup_properties.supportedOperations & feature;
     }
@@ -666,6 +683,10 @@ FN_MAX_LIMIT_LIST
         return extensions.external_memory_host;
     }
 
+    bool IsDmaBufImportSupported() const {
+        return extensions.external_memory_dma_buf && extensions.external_memory_fd;
+    }
+
     bool IsMultiDrawIndirectSupported() const {
         return features.features.multiDrawIndirect;
     }
@@ -708,6 +729,10 @@ FN_MAX_LIMIT_LIST
         return extensions.workgroup_memory_explicit_layout &&
                features.workgroup_memory_explicit_layout.workgroupMemoryExplicitLayout16BitAccess &&
                features.features.shaderInt16;
+    }
+
+    bool IsRayQuerySupported() const {
+        return extensions.ray_query && extensions.acceleration_structure;
     }
 
     bool IsCooperativeHmmaSupported() const {
@@ -1339,6 +1364,7 @@ private:
         VkPhysicalDeviceMaintenance5PropertiesKHR maintenance5{};
         VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT graphics_pipeline_library{};
         VkPhysicalDeviceMeshShaderPropertiesEXT mesh_shader{};
+        VkPhysicalDeviceShaderIntegerDotProductProperties integer_dot_product{};
         VkPhysicalDeviceDepthStencilResolveProperties depth_stencil_resolve{};
         VkPhysicalDeviceSampleLocationsPropertiesEXT sample_locations{};
         VkPhysicalDeviceCustomBorderColorPropertiesEXT custom_border_color{};

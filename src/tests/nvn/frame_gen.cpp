@@ -32,7 +32,8 @@ using Vulkan::Nvn::PresentFrameNeedsStorage;
 using Vulkan::Nvn::PresentRecording;
 using Settings::FrameGenType;
 
-constexpr std::array<FrameGenType, 2> Types{FrameGenType::Lsfg, FrameGenType::Fsr3};
+constexpr std::array<FrameGenType, 3> Types{FrameGenType::Lsfg, FrameGenType::Fsr3,
+                                             FrameGenType::ApexNr};
 
 #ifdef HAS_LSFG
 constexpr bool Available = true;
@@ -64,6 +65,7 @@ TEST_CASE("NVN frame gen: the support gate classifies every frame generation typ
 TEST_CASE("NVN frame gen: type names cover both backends", "[nvn][frame-gen]") {
     CHECK(std::string_view{FrameGenTypeName(FrameGenType::Lsfg)} == "Lsfg");
     CHECK(std::string_view{FrameGenTypeName(FrameGenType::Fsr3)} == "Fsr3");
+    CHECK(std::string_view{FrameGenTypeName(FrameGenType::ApexNr)} == "ApexNr");
     CHECK(std::string_view{FrameGenTypeName(static_cast<FrameGenType>(99))} == "unknown");
 }
 

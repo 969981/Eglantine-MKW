@@ -11,6 +11,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
+#include "shader_recompiler/frontend/ir/modifiers.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/ir_opt/passes.h"
 
@@ -145,4 +146,98 @@ TEST_CASE("Geometry stages keep only the generics the fragment stage reads",
         CHECK(found.outputs == 0);
         CHECK(geometry.program.info.stores.AnyComponent(IR::Attribute::PositionX));
     }
+}
+
+TEST_CASE("Task and mesh output arithmetic keeps the rounding of the guest shader",
+          "[video_core][spirv][position][mesh]") {
+    for (const Shader::Stage stage : {Shader::Stage::Task, Shader::Stage::Mesh}) {
+        Shader::ObjectPool<IR::Inst> pool;
+        IR::Block block{pool};
+        IR::Program program;
+        program.stage = stage;
+        program.blocks = {&block};
+        program.post_order_blocks = {&block};
+
+        IR::IREmitter ir{block};
+        const IR::F32 x{ir.BitCast<IR::F32>(ir.IsbeRead(ir.Imm32(16)))};
+        const IR::F32 y{ir.BitCast<IR::F32>(ir.IsbeRead(ir.Imm32(20)))};
+        const IR::F32 product{ir.FPMul(x, y)};
+        const IR::F32 fused{ir.FPFma(product, y, x)};
+        const IR::F32 distance{ir.FPAdd(ir.FPMul(x, x), y)};
+        const IR::U1 visible{ir.FPLessThan(distance, y)};
+        ir.IsbeWriteAttribute(ir.Imm32(0), ir.BitCast<IR::U32>(fused));
+        ir.IsbeWriteMapU8(ir.Imm32(4), IR::U32{ir.Select(visible, ir.Imm32(1), ir.Imm32(0))});
+
+        Shader::Optimization::PrecisePositionPass(program);
+        const auto exact = [](const IR::F32& value) {
+            return value.InstRecursive()->Flags<IR::FpControl>().no_contraction;
+        };
+        CHECK(exact(product));
+        CHECK(exact(fused));
+        CHECK_FALSE(exact(distance));
+    }
+}
+
+TEST_CASE("Vertex position arithmetic keeps the rounding of the guest shader",
+          "[video_core][spirv][position]") {
+    Shader::ObjectPool<IR::Inst> pool;
+    IR::Block block{pool};
+    IR::Program program;
+    program.stage = Shader::Stage::VertexB;
+    program.blocks = {&block};
+    program.post_order_blocks = {&block};
+    program.syntax_list = {{{.block = &block}, IR::AbstractSyntaxNode::Type::Block},
+                           {{}, IR::AbstractSyntaxNode::Type::Return}};
+
+    IR::IREmitter ir{block};
+    ir.Prologue();
+    const IR::F32 x{ir.GetAttribute(IR::Attribute::Generic0X)};
+    const IR::F32 y{ir.GetAttribute(IR::Attribute::Generic0Y)};
+    const IR::F32 product{ir.FPMul(x, y)};
+    const IR::U1 condition{ir.FPLessThan(x, y)};
+    const IR::F32 sum{ir.FPAdd(IR::F32{ir.Select(condition, product, y)}, x)};
+    const IR::F32 fused{ir.FPFma(sum, y, x)};
+    const IR::F32 color{ir.FPAdd(ir.FPMul(x, x), y)};
+    ir.SetAttribute(IR::Attribute::PositionX, fused, ir.Imm32(0));
+    ir.SetAttribute(IR::Attribute::Generic0X, color, ir.Imm32(0));
+    ir.Epilogue();
+
+    Shader::Optimization::PrecisePositionPass(program);
+    const auto exact = [](const IR::F32& value) {
+        return value.InstRecursive()->Flags<IR::FpControl>().no_contraction;
+    };
+    CHECK(exact(product));
+    CHECK(exact(sum));
+    CHECK(exact(fused));
+    CHECK_FALSE(exact(color));
+
+    TestEnvironment env{Shader::Stage::VertexB};
+    Shader::Optimization::CollectShaderInfoPass(env, program);
+    Shader::Profile profile{};
+    profile.supported_spirv = 0x00010300;
+    Shader::RuntimeInfo runtime{};
+    Shader::Backend::Bindings bindings;
+    const auto code = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime, program, bindings);
+    std::map<u32, u32> built_ins;
+    std::vector<u32> invariant;
+    u32 no_contraction{};
+    for (size_t offset = 5; offset < code.size();) {
+        const u32 count = code[offset] >> 16;
+        REQUIRE(count > 0);
+        REQUIRE(offset + count <= code.size());
+        if (static_cast<spv::Op>(code[offset] & 0xffff) == spv::Op::OpDecorate) {
+            const auto decoration = static_cast<spv::Decoration>(code[offset + 2]);
+            if (decoration == spv::Decoration::NoContraction) {
+                ++no_contraction;
+            } else if (decoration == spv::Decoration::Invariant) {
+                invariant.push_back(code[offset + 1]);
+            } else if (decoration == spv::Decoration::BuiltIn) {
+                built_ins[code[offset + 1]] = code[offset + 3];
+            }
+        }
+        offset += count;
+    }
+    CHECK(no_contraction == 3);
+    REQUIRE(invariant.size() == 1);
+    CHECK(built_ins.at(invariant.front()) == static_cast<u32>(spv::BuiltIn::Position));
 }

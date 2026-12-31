@@ -6,16 +6,17 @@
 
 #pragma once
 
-#include <deque>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "common/assert.h"
 #include "common/common_types.h"
 #include "video_core/query_cache/bank_base.h"
 #include "video_core/query_cache/query_base.h"
+#include "video_core/query_cache/stable_slots.h"
 
 namespace VideoCommon {
 
@@ -62,6 +63,12 @@ public:
     }
 
     virtual void Free(size_t query_id) = 0;
+
+    virtual void FreeMany(std::span<const size_t> query_ids) {
+        for (const size_t query_id : query_ids) {
+            Free(query_id);
+        }
+    }
 
     size_t GetId() const {
         return id;
@@ -115,36 +122,38 @@ protected:
         ReleaseQuery(query_id);
     }
 
+    virtual void FreeMany(std::span<const size_t> query_ids) override {
+        std::scoped_lock lk(guard);
+        for (const size_t query_id : query_ids) {
+            ReleaseQuery(query_id);
+        }
+    }
+
     template <typename... Args, typename = decltype(QueryType(std::declval<Args>()...))>
     size_t BuildQuery(Args&&... args) {
-        std::scoped_lock lk(guard);
-        if (!old_queries.empty()) {
-            size_t new_id = old_queries.front();
-            old_queries.pop_front();
-            new (&slot_queries[new_id]) QueryType(std::forward<Args>(args)...);
-            return new_id;
+        if (reusable_head == reusable.size()) {
+            reusable.clear();
+            reusable_head = 0;
+            std::scoped_lock lk(guard);
+            if (old_queries.empty()) {
+                const size_t new_id = slot_queries.size();
+                slot_queries.emplace_back(std::forward<Args>(args)...);
+                return new_id;
+            }
+            reusable.swap(old_queries);
         }
-        size_t new_id = slot_queries.size();
-        slot_queries.emplace_back(std::forward<Args>(args)...);
+        const size_t new_id = reusable[reusable_head++];
+        new (&slot_queries[new_id]) QueryType(std::forward<Args>(args)...);
         return new_id;
     }
 
     void BuildQueryBatch(std::span<size_t> ids) {
-        std::scoped_lock lk(guard);
         for (size_t& query_id : ids) {
-            if (!old_queries.empty()) {
-                query_id = old_queries.front();
-                old_queries.pop_front();
-                new (&slot_queries[query_id]) QueryType();
-            } else {
-                query_id = slot_queries.size();
-                slot_queries.emplace_back();
-            }
+            query_id = BuildQuery();
         }
     }
 
     void ReleaseQuery(size_t query_id) {
-
         if (query_id < slot_queries.size()) {
             old_queries.push_back(query_id);
             return;
@@ -153,8 +162,10 @@ protected:
     }
 
     std::mutex guard;
-    std::deque<QueryType> slot_queries;
-    std::deque<size_t> old_queries;
+    StableSlots<QueryType> slot_queries;
+    std::vector<size_t> old_queries;
+    std::vector<size_t> reusable;
+    size_t reusable_head{};
 };
 
 }

@@ -348,7 +348,11 @@ void DrawContext::ApplyMirrors(DrawPlan& plan, bool allow_create) {
             }
         }
     }
-    for (DrawPlan::RangeUse& use : plan.ranges) {
+    for (const u32 range_index : plan.shadow_ranges) {
+        if (range_index >= plan.ranges.size()) {
+            continue;
+        }
+        DrawPlan::RangeUse& use = plan.ranges[range_index];
         if (!use.shadowable || use.write) {
             continue;
         }
@@ -377,51 +381,28 @@ void DrawContext::ApplyMirrors(DrawPlan& plan, bool allow_create) {
               (mirror->storage ||
                mirror->ubo_thrash_present == impl.stats.presents.load(std::memory_order_relaxed)) &&
               mirror->wanted->CoversSingleWord(use.offset, use.size))) &&
-            mirror->write_epoch && mirror->pages.CoversSingleWord(use.offset, use.size) &&
-            mirror->write_epoch->load(std::memory_order_acquire) == mirror->epoch_clean) {
+            mirror->CurrentInOneWord(use.offset, use.size)) {
             serve(use, *mirror->buffer);
             continue;
         }
         const bool reuse_prefetch = use.creates_mirror && mirror->prefetch && !allow_create;
         if (use.creates_mirror) {
-            if (!mirror->storage) {
-                if (mirror->ubo_dynamic) {
-                    continue;
-                }
-                if (mirror->write_epoch) {
-                    const u64 present = impl.stats.presents.load(std::memory_order_relaxed);
-                    if (present != mirror->ubo_thrash_present) {
-                        const u64 ep = mirror->write_epoch->load(std::memory_order_acquire);
-                        if (mirror->ubo_thrash_present != ~u64{0} &&
-                            ep - mirror->ubo_thrash_epoch > 64) {
-                            if (++mirror->ubo_thrash_streak >= 4) {
-                                mirror->ubo_dynamic = true;
-                                if (mirror->wanted) {
-                                    mirror->wanted->InvalidateAll();
-                                }
-                                mirror->wanted_dirty = false;
-                                mirror->ubo_thrash_present = present;
-                                mirror->ubo_thrash_epoch = ep;
-                                LOG_INFO(
-                                    Render_Vulkan,
-                                    "[nvn] pool {:#x}: dynamic UBO writes detected, keeping in host memory",
-                                    use.pool->address);
-                                continue;
-                            }
-                        } else {
-                            mirror->ubo_thrash_streak = 0;
-                        }
-                        mirror->ubo_thrash_present = present;
-                        mirror->ubo_thrash_epoch = ep;
-                    }
-                }
+            if (!mirror->storage && mirror->ubo_dynamic) {
+                continue;
+            }
+            if (mirror->DetectDynamicUniform(impl.stats.presents.load(std::memory_order_relaxed))) {
+                LOG_INFO(Render_Vulkan,
+                         "[nvn] pool {:#x}: dynamic UBO writes detected, keeping in host memory",
+                         use.pool->address);
+                continue;
             }
             if (!reuse_prefetch) {
                 impl.MirrorMarkPrefetch(*use.pool, use.offset, use.size);
             }
         }
-        if (!allow_create) {
-            const bool current = impl.MirrorCurrent(*use.pool, use.offset, use.size);
+        if (!allow_create || (mirror->ubo_dynamic && !mirror->storage)) {
+            const bool current = mirror->CurrentInOneWord(use.offset, use.size) ||
+                                 impl.MirrorCurrent(*use.pool, use.offset, use.size);
             if (reuse_prefetch) {
                 mirror->MarkWanted(use.pool->size, use.offset, use.size, current);
             }
@@ -430,6 +411,10 @@ void DrawContext::ApplyMirrors(DrawPlan& plan, bool allow_create) {
             } else {
                 impl.stats.vram_bindings_host.fetch_add(1, std::memory_order_relaxed);
             }
+            continue;
+        }
+        if (mirror->CurrentInOneWord(use.offset, use.size)) {
+            serve(use, *mirror->buffer);
             continue;
         }
         mirror_runs.clear();
@@ -656,6 +641,24 @@ bool DrawContext::ShadowIsAloneIn(const DrawPlan& plan, const DrawPlan::RangeUse
             return false;
         }
     }
+    return true;
+}
+
+bool DrawContext::AllocGatheredInput(u64 address, u64 size, BufferRef& result) {
+    InFlight& flight = host->HostFlight();
+    constexpr u64 budget = VERTEX_STAGE_LIMITS.max_total_bytes;
+    const u64 available = budget - flight.gathered_input_budget_used;
+    if (available < 2 * SHADOW_ALIGNMENT || size > available - 2 * SHADOW_ALIGNMENT) {
+        ++counters.virtual_input_budget_skips;
+        return false;
+    }
+    if (!AllocShadow(size, address, result.buffer, result.offset)) {
+        return false;
+    }
+    result.range = size;
+    flight.gathered_input_budget_used += size + 2 * SHADOW_ALIGNMENT;
+    ++counters.virtual_input_ranges;
+    counters.virtual_input_bytes += size;
     return true;
 }
 

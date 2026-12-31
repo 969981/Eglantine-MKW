@@ -227,6 +227,42 @@ TEST_CASE("NVN game DLSS: a request keeps neutral motion, exposure and defaults"
     CHECK(image.rect_height == 0);
 }
 
+TEST_CASE("NVN game DLSS: report the native AA mode selected at near-native width",
+          "[nvn][game-dlss]") {
+    using Vulkan::Nvn::GameDlss::UsesDlaa;
+    CHECK_FALSE(UsesDlaa(0, 0));
+    CHECK_FALSE(UsesDlaa(989, 1000));
+    CHECK(UsesDlaa(990, 1000));
+    CHECK(UsesDlaa(1920, 1920));
+    CHECK_FALSE(UsesDlaa(1792, 1920));
+}
+
+TEST_CASE("NVN game DLSS: Streamline preserves signed motion in the active rectangles",
+          "[nvn][game-dlss]") {
+    Vulkan::Nvn::GameDlss::Request request{};
+    request.color = {.width = 1024, .height = 576, .x = 8, .y = 4,
+                     .rect_width = 960, .rect_height = 540};
+    request.motion_vectors = {.width = 1984, .height = 1088, .x = 16, .y = 8,
+                              .rect_width = 1920, .rect_height = 1080};
+    request.motion_scale[0] = 1.0f / 1920.0f;
+    request.motion_scale[1] = -1.0f / 1080.0f;
+    const auto display = request.StreamlineMotionScale();
+    CHECK(std::abs(display[0] * 960.0f - 1.0f) < 1e-6f);
+    CHECK(std::abs(display[1] * 540.0f + 1.0f) < 1e-6f);
+
+    request.motion_vectors.rect_width = 1440;
+    request.motion_scale[0] = -24.0f / 1440.0f;
+    request.motion_scale[1] = 12.0f / 1080.0f;
+    const auto asymmetric = request.StreamlineMotionScale();
+    CHECK(std::abs(asymmetric[0] * 960.0f + 24.0f) < 1e-5f);
+    CHECK(std::abs(asymmetric[1] * 540.0f - 12.0f) < 1e-5f);
+
+    request.motion_vectors = request.color;
+    const auto render = request.StreamlineMotionScale();
+    CHECK(render[0] == request.motion_scale[0]);
+    CHECK(render[1] == request.motion_scale[1]);
+}
+
 #ifdef EGLANTINE_STREAMLINE
 TEST_CASE("NVN game DLSS: Streamline reports unavailable without a runtime", "[nvn][game-dlss]") {
     if (!Vulkan::Nvn::GameDlss::Available()) {

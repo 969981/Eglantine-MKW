@@ -22,6 +22,7 @@
 #include "common/bit_field.h"
 #include "common/common_types.h"
 #include "common/scratch_buffer.h"
+#include "common/switches.h"
 #include "video_core/engines/engine_interface.h"
 #include "video_core/engines/puller.h"
 
@@ -66,6 +67,9 @@ enum class BufferMethods : u32 {
     MemOpC = 0xC,
     MemOpD = 0xD,
     RefCnt = 0x14,
+    SemaphoreExecuteAddressLow = 0x17,
+    SemaphoreExecuteAddressHigh = 0x18,
+    SemaphoreExecutePayload = 0x19,
     SemaphoreAcquire = 0x1A,
     SemaphoreRelease = 0x1B,
     SyncpointPayload = 0x1C,
@@ -202,13 +206,15 @@ private:
     void SetState(const CommandHeader& command_header);
 
     void CallMethod(u32 argument);
-    void CallMultiMethod(const u32* base_start, u32 num_methods);
+    void CallMultiMethod(const u32* base_start, u32 num_methods, bool owned_words);
     bool FrontRun(std::span<const CommandHeader> commands, size_t word_offset, size_t& index);
     void VerifyFrontRun(Engines::Maxwell3D& maxwell3d, std::span<const CommandHeader> commands,
                         size_t word_offset, size_t& index);
     [[nodiscard]] bool WantsSegment() const;
     void ReportUnboundSubchannel();
     void WatchArgument(u32 method, u32 argument) const;
+    void ShadowEngineMethod(Engines::EngineTypes type, u32 method, u32 argument);
+    void NoteEngineWrites(Engines::EngineTypes type, u32 method);
 
 public:
     void DumpCurrentEntry(const char* reason);
@@ -220,13 +226,14 @@ public:
 
     static bool ResnapshotEnabled() {
         static const bool enabled = [] {
-            const char* value = std::getenv("EDEN_NX2_RESNAPSHOT");
+            const char* value = Common::Switch::Get("EDEN_NX2_RESNAPSHOT");
             return value == nullptr || value[0] != '0';
         }();
         return enabled;
     }
     bool ReadGpuWrittenCommands(GPUVAddr address, u32 count);
     void FlushGpuWrittenCommands(GPUVAddr address, size_t size);
+    bool FlushCachedCommands(GPUVAddr address, size_t size, bool live);
 
 private:
 
@@ -277,6 +284,11 @@ public:
 
     std::array<Engines::EngineInterface*, max_subchannels> subchannels{};
     std::array<Engines::EngineTypes, max_subchannels> subchannel_type;
+
+    static constexpr size_t DmaRegisterCount = 0x800;
+    static constexpr size_t InlineToMemoryRegisterCount = 0x7f;
+    std::array<u32, DmaRegisterCount> dma_registers{};
+    std::array<u32, InlineToMemoryRegisterCount> inline_to_memory_registers{};
 
     Engines::Puller puller;
     std::mutex sync_mutex;

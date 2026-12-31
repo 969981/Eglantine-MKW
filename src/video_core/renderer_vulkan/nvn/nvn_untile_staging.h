@@ -60,11 +60,22 @@ struct SparseStagingBudget {
     }
 };
 
+inline constexpr u64 SmallDownloadLimit = u64{16} << 20;
+inline constexpr u64 LargeStagingLimit = u64{128} << 20;
+
+[[nodiscard]] constexpr u64 DownloadAllocationSize(u64 size) {
+    if (size <= SmallDownloadLimit || size > LargeStagingLimit) {
+        return (std::max)(size, u64{64} << 10);
+    }
+    constexpr u64 step = u64{4} << 20;
+    return (size + step - 1) / step * step;
+}
+
 template <typename Buffer>
 class LargeStagingCache {
 public:
     static constexpr u64 Limit = u64{256} << 20;
-    static constexpr u64 MaxBuffer = u64{128} << 20;
+    static constexpr u64 MaxBuffer = LargeStagingLimit;
     static constexpr u64 MaxWaste = 4;
 
     Buffer Take(u64 size) {

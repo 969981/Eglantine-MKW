@@ -137,6 +137,10 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
 
 [[nodiscard]] Extent3D MipSize(Extent3D size, u32 level);
 
+// Adapted from https://github.com/zortos293/Lichii/commit/6bb6eb4bd8d32b3e995f62b0b4bab41891b82276
+void MarkSubresourcesWrittenWhole(const ImageBase& dst, const ImageBase& src,
+                                  std::span<const ImageCopy> copies, std::span<u8> written);
+
 [[nodiscard]] Extent3D MipBlockSize(const ImageInfo& info, u32 level);
 
 [[nodiscard]] boost::container::small_vector<SwizzleParameters, 16> FullUploadSwizzles(

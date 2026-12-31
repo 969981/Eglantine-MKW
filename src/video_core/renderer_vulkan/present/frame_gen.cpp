@@ -193,33 +193,59 @@ void CopyPresentedFrame(vk::CommandBuffer cmdbuf, VkImage source, LsfgImage& des
 FrameGen::FrameGen(MemoryAllocator& memory_allocator_, Scheduler& scheduler_)
     : memory_allocator{memory_allocator_}, scheduler{scheduler_} {}
 
-FrameGen::~FrameGen() = default;
+FrameGen::~FrameGen() {
+    if (apex_chain) {
+        scheduler.Finish();
+        apex_chain.reset();
+    }
+    VideoCore::FrameGen::ApexNr::Provider::Instance().Shutdown();
+}
 
 void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
                        VkExtent2D guest_extent) {
     generated = false;
 
-    if (!shaders) {
-        shaders.emplace(device);
-    }
+    const Settings::FrameGenType type = Settings::values.frame_gen_type.GetValue();
+    const bool supported = type == Settings::FrameGenType::Lsfg ||
+                           type == Settings::FrameGenType::Fsr3 ||
+                           type == Settings::FrameGenType::ApexNr;
+    const bool use_apex = type == Settings::FrameGenType::ApexNr;
+    const bool use_fsr3 = type == Settings::FrameGenType::Fsr3;
+    const bool use_lsfg = type == Settings::FrameGenType::Lsfg;
 
-    if (unavailable || !Settings::values.frame_gen.GetValue()) {
-        if (chain || fsr3_chain) {
+    if (!Settings::values.frame_gen.GetValue() || !supported) {
+        if (chain || fsr3_chain || apex_chain) {
             scheduler.Finish();
             chain.reset();
             fsr3_chain.reset();
+            apex_chain.reset();
         }
         warm_streak = 0;
+        apex_failed = false;
+        last_generations = 0;
         return;
     }
 
-    if (!shaders->IsValid() && Settings::values.frame_gen_type.GetValue() != Settings::FrameGenType::Fsr3) {
+    if (use_lsfg && !shaders) {
+        shaders.emplace(device);
+    }
+    if (use_lsfg && (unavailable || !shaders->IsValid())) {
         unavailable = true;
+        if (chain || fsr3_chain || apex_chain) {
+            scheduler.Finish();
+            chain.reset();
+            fsr3_chain.reset();
+            apex_chain.reset();
+        }
+        warm_streak = 0;
+        apex_failed = false;
+        last_generations = 0;
         return;
     }
 
-    if (!frame->storage_view) {
+    if (frame == nullptr || !frame->image) {
         warm_streak = 0;
+        last_generations = 0;
         return;
     }
 
@@ -228,22 +254,34 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
 
     const VkExtent2D extent{.width = frame->width, .height = frame->height};
     const f32 flow_scale = FrameGenFlowScale(peak_guest_extent, extent);
-    if ((!chain && !fsr3_chain) || built_extent.width != extent.width || built_extent.height != extent.height ||
-        built_format != format || built_flow_scale != flow_scale) {
+    const bool has_chain = use_apex ? apex_chain.has_value()
+                          : use_fsr3 ? fsr3_chain.has_value()
+                                     : chain.has_value();
+    const bool flow_changed =
+        type != Settings::FrameGenType::ApexNr && built_flow_scale != flow_scale;
+    if (!has_chain || built_type != type || built_extent.width != extent.width ||
+        built_extent.height != extent.height || built_format != format || flow_changed) {
         Rebuild(device, extent, format, flow_scale);
     }
 
     const u64 count = frame_count++;
     last_count = count;
     last_generations = plan.generations;
+    if (use_apex && apex_chain) {
+        last_generations = std::min(last_generations, apex_chain->MaxGenerations());
+    }
 
     const bool warm = plan.warm && count + 1 >= LSFG_REQUIRED_FRAMES;
     warm_streak = warm ? warm_streak + 1 : 0;
-    generated = warm && warm_streak >= LSFG_RECURRENCE_FRAMES && plan.generations > 0;
+    generated = warm && warm_streak >= LSFG_RECURRENCE_FRAMES && last_generations > 0;
 
-    const bool use_fsr3 = Settings::values.frame_gen_type.GetValue() == Settings::FrameGenType::Fsr3;
-
-    if (use_fsr3 && fsr3_chain) {
+    if (use_apex) {
+        if (apex_chain && apex_chain->IsValid()) {
+            apex_chain->Process(device, *frame, count, generated, last_generations);
+        } else {
+            generated = false;
+        }
+    } else if (use_fsr3 && fsr3_chain) {
         scheduler.RequestOutsideRenderPassOperationContext();
         fsr3_chain->Process(device, scheduler, *frame->image, *frame->storage_view, count);
     } else if (chain) {
@@ -267,11 +305,24 @@ void FrameGen::Process(const Device& device, Frame* frame, VkFormat format,
 }
 
 size_t FrameGen::WantedGenerations(size_t capacity) {
-    if (unavailable) {
+    const Settings::FrameGenType type = Settings::values.frame_gen_type.GetValue();
+    const bool supported = type == Settings::FrameGenType::Lsfg ||
+                           type == Settings::FrameGenType::Fsr3 ||
+                           type == Settings::FrameGenType::ApexNr;
+    if (!Settings::values.frame_gen.GetValue() || !supported) {
+        plan = {};
+        pacer.Reset();
+        return 0;
+    }
+    if ((type == Settings::FrameGenType::Lsfg && unavailable) ||
+        (type == Settings::FrameGenType::ApexNr && apex_failed)) {
         plan = {};
         return 0;
     }
     plan = pacer.Plan(capacity);
+    if (type == Settings::FrameGenType::ApexNr && apex_chain && apex_chain->IsValid()) {
+        plan.generations = std::min(plan.generations, apex_chain->MaxGenerations());
+    }
     return plan.generations;
 }
 
@@ -280,9 +331,18 @@ size_t FrameGen::GeneratedFrameCount() const {
 }
 
 void FrameGen::GenerateInto(const Device& device, Frame* destination, size_t generation) {
-    const bool use_fsr3 = Settings::values.frame_gen_type.GetValue() == Settings::FrameGenType::Fsr3;
+    if (destination == nullptr || !destination->image) {
+        return;
+    }
+    const Settings::FrameGenType type = Settings::values.frame_gen_type.GetValue();
+    const bool use_fsr3 = type == Settings::FrameGenType::Fsr3;
 
-    if (use_fsr3 && fsr3_chain) {
+    if (type == Settings::FrameGenType::ApexNr && apex_chain) {
+        apex_chain->GenerateInto(device, *destination, generation);
+    } else if (use_fsr3 && fsr3_chain) {
+        if (!destination->storage_view) {
+            return;
+        }
         const f32 blend = static_cast<f32>(generation + 1) / static_cast<f32>(last_generations + 1);
         const f32 flow_scale = FrameGenFlowScale(peak_guest_extent, built_extent);
 
@@ -290,6 +350,9 @@ void FrameGen::GenerateInto(const Device& device, Frame* destination, size_t gen
         fsr3_chain->Generate(device, scheduler, *destination->image, *destination->storage_view,
                              blend, flow_scale);
     } else if (chain) {
+        if (!destination->storage_view) {
+            return;
+        }
         chain->SetTarget(device, last_generations, generation, destination->index,
                          *destination->storage_view);
 
@@ -309,10 +372,20 @@ void FrameGen::Rebuild(const Device& device, VkExtent2D extent, VkFormat format,
     scheduler.Finish();
     chain.reset();
     fsr3_chain.reset();
+    apex_chain.reset();
 
     built_flow_scale = flow_scale;
+    const Settings::FrameGenType type = Settings::values.frame_gen_type.GetValue();
+    built_type = type;
+    apex_failed = false;
 
-    if (Settings::values.frame_gen_type.GetValue() == Settings::FrameGenType::Fsr3) {
+    if (type == Settings::FrameGenType::ApexNr) {
+        apex_chain.emplace(device, memory_allocator, scheduler, extent, format);
+        if (!apex_chain->IsValid()) {
+            apex_failed = true;
+            LOG_WARNING(Render_Vulkan, "Apex NR frame generation is unavailable");
+        }
+    } else if (type == Settings::FrameGenType::Fsr3) {
         fsr3_chain.emplace(device, memory_allocator, extent, format);
     } else {
         chain.emplace(device, memory_allocator, *shaders, extent, format, built_flow_scale);

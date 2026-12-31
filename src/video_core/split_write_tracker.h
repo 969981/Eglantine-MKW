@@ -29,6 +29,7 @@ public:
     enum class WriteKind : u8 {
         Other,
         ConstantBuffer,
+        Semaphore,
     };
 
     [[nodiscard]] static constexpr Effect Combine(Effect a, Effect b) {
@@ -70,6 +71,19 @@ public:
         entry_epoch = entry_epoch == 0 ? epoch : (std::min)(entry_epoch, epoch);
     }
 
+    void CacheWrite(u64 position) {
+        gpu = (std::max)(gpu, position);
+        writer = (std::max)(writer, position);
+    }
+
+    void UnplacedWrite(u64 position) {
+        unknown = (std::max)(unknown, position);
+    }
+
+    void NoteUnknownWrite(u64 position) {
+        unknown = (std::max)(unknown, position);
+    }
+
     void Write(u64 begin, u64 end_address, u64 end, WriteKind kind = WriteKind::Other) {
         if (begin >= end_address) {
             return;
@@ -95,6 +109,25 @@ public:
             return;
         }
         writes.push_back({begin, end_address, end, kind});
+    }
+
+    void WriteAt(u64 begin, u64 end_address, u64 position, u64 overflow_position,
+                 WriteKind kind = WriteKind::Other) {
+        if (begin >= end_address) {
+            return;
+        }
+        if (writes.size() >= MaxWrites) {
+            u64 newest = (std::max)(position, overflow_position);
+            for (const PendingWrite& write : writes) {
+                newest = (std::max)(newest, write.position);
+            }
+            unknown = (std::max)(unknown, newest);
+            writes.clear();
+            return;
+        }
+        const auto at =
+            std::ranges::lower_bound(writes, position, {}, &PendingWrite::position);
+        writes.insert(at, PendingWrite{begin, end_address, position, kind});
     }
 
     void Release(u64 address, u64 position, u32 value) {
@@ -148,6 +181,15 @@ public:
     [[nodiscard]] u64 LastWriteTo(u64 begin, u64 end, WriteKind kind) const {
         for (auto it = writes.rbegin(); it != writes.rend(); ++it) {
             if (it->kind == kind && it->begin < end && begin < it->end) {
+                return it->position;
+            }
+        }
+        return 0;
+    }
+
+    [[nodiscard]] u64 LastWriteToExcluding(u64 begin, u64 end, WriteKind excluded) const {
+        for (auto it = writes.rbegin(); it != writes.rend(); ++it) {
+            if (it->kind != excluded && it->begin < end && begin < it->end) {
                 return it->position;
             }
         }

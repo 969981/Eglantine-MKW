@@ -109,6 +109,8 @@ struct DrawPlan {
         u32 slot{};
         u64 sampler_serial{};
         u32 texture_id{};
+        u32 shader_binding{};
+        u32 element{};
     };
     struct FeedbackCopy {
         std::shared_ptr<Storage> source;
@@ -133,6 +135,7 @@ struct DrawPlan {
     std::vector<ImageUse> images;
     std::array<u32, 64> image_heads{};
     std::vector<RangeUse> ranges;
+    std::vector<u32> shadow_ranges;
     size_t first_write{};
     size_t write_end{};
 
@@ -162,14 +165,16 @@ struct DrawPlan {
     bool tracked_images{};
     bool flush_inline{false};
     bool images_resolved{};
+    bool image_heads_ready{};
     Rescale::Words rescale_words;
 
     void Clear() {
         flight = nullptr;
         retained.clear();
         images.clear();
-        image_heads.fill(0);
+        image_heads_ready = false;
         ranges.clear();
+        shadow_ranges.clear();
         first_write = write_end = 0;
         bindings.clear();
         diagnostics.clear();
@@ -201,14 +206,29 @@ struct DrawPlan {
         binding.is_image = is_image;
         binding.scratch = scratch;
     }
+    void RestoreImages(std::span<const ImageUse> uses) {
+        images.assign(uses.begin(), uses.end());
+        image_heads_ready = false;
+    }
+    [[nodiscard]] u32& ImageHead(const Storage* storage) {
+        const auto address = reinterpret_cast<uintptr_t>(storage);
+        return image_heads[((address >> 6) ^ (address >> 13)) & 63];
+    }
     u32 UseImage(const std::shared_ptr<Storage>& storage, VkImageLayout layout,
                   bool sample_only = false, bool write = false, bool write_only_image = false,
                   bool is_storage_img = false, VkFormat view_fmt = VK_FORMAT_UNDEFINED,
                   bool layout_only = false, bool from_bindless_prime = false) {
         image_writes |= write;
         tracked_images |= is_storage_img || layout == VK_IMAGE_LAYOUT_GENERAL;
-        const auto address = reinterpret_cast<uintptr_t>(storage.get());
-        u32& head = image_heads[((address >> 6) ^ (address >> 13)) & 63];
+        if (!image_heads_ready) {
+            image_heads.fill(0);
+            u32 index = 0;
+            for (ImageUse& image : images) {
+                image.next_image = std::exchange(ImageHead(image.storage), ++index);
+            }
+            image_heads_ready = true;
+        }
+        u32& head = ImageHead(storage.get());
         for (u32 link = head; link != 0; link = images[link - 1].next_image) {
             const u32 i = link - 1;
             ImageUse& use = images[i];
@@ -266,6 +286,7 @@ struct DrawPlan {
                 write_end = ranges.size() + 1;
             }
             mirror_ranges |= !direct_imported && pool->backing == Pool::Backing::Mirror;
+            const u32 index = static_cast<u32>(ranges.size());
             RangeUse& use = ranges.emplace_back();
             use.pool = pool;
             use.offset = offset;
@@ -275,6 +296,9 @@ struct DrawPlan {
             use.shadowable = shadowable;
             use.creates_mirror = creates_mirror;
             use.direct_imported = direct_imported;
+            if (shadowable && !write) {
+                shadow_ranges.push_back(index);
+            }
         }
     }
 };

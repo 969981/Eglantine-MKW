@@ -11,7 +11,7 @@
 
 namespace VideoCommon::Nvn {
 
-inline constexpr u32 RECORD_FORMAT_VERSION = 7;
+inline constexpr u32 RECORD_FORMAT_VERSION = 8;
 
 struct RecordHeader {
     u16 op;
@@ -33,6 +33,8 @@ enum class Op : u16 {
     SignalEvent = 9,
     WaitSync = 10,
     WaitEvent = 11,
+    BuildAccelerationStructure = 12,
+    CopyAccelerationStructure = 13,
 
     SetRenderTargets = 32,
     ClearColor = 33,
@@ -82,6 +84,7 @@ enum class Op : u16 {
     DrawMeshTasks = 77,
     SetProvokingVertex = 78,
     SetPatchSize = 79,
+    BindAccelerationStructures = 80,
 };
 
 struct CopyRegion {
@@ -98,7 +101,8 @@ struct ClearTexturePayload {
     TextureRef texture;
     CopyRegion region;
     u32 layer_count;
-    u32 is_integer;
+    u16 is_integer;
+    u16 view_format;
     u32 color[4];
 };
 
@@ -115,6 +119,32 @@ struct CopyBufferToBufferPayload {
     u64 size;
     u32 flags;
     u32 pad;
+};
+
+struct AccelerationInput {
+    u64 address;
+    u64 indices;
+    u64 transform;
+    u32 type;
+    u32 count;
+    u32 index_count;
+    u32 index_type;
+    u32 format;
+    u32 stride;
+    u32 flags;
+    u32 pad;
+};
+
+struct BuildAccelerationStructurePayload {
+    u64 result;
+    u64 result_size;
+    u32 flags;
+    u32 input_count;
+};
+
+struct CopyAccelerationStructurePayload {
+    u64 src;
+    u64 dst;
 };
 
 struct CopyBufferTexturePayload {
@@ -168,6 +198,9 @@ static_assert(sizeof(TextureRef) == 16);
 static_assert(sizeof(ClearTexturePayload) == 64);
 static_assert(sizeof(ClearBufferPayload) == 24);
 static_assert(sizeof(CopyBufferToBufferPayload) == 32);
+static_assert(sizeof(AccelerationInput) == 56);
+static_assert(sizeof(BuildAccelerationStructurePayload) == 24);
+static_assert(sizeof(CopyAccelerationStructurePayload) == 16);
 static_assert(sizeof(CopyBufferTexturePayload) == 64);
 static_assert(sizeof(CopyTextureToTexturePayload) == 88);
 static_assert(sizeof(FenceSyncPayload) == 16);
@@ -342,6 +375,14 @@ struct UpdateUniformBufferPayload {
     u64 address;
     u64 size;
 };
+struct BindAccelerationStructuresPayload {
+    u32 stage;
+    u32 first;
+    u32 count;
+    u32 pad;
+};
+static_assert(sizeof(BindAccelerationStructuresPayload) == 16);
+
 struct ReportValuePayload {
     u64 address;
     u32 value;

@@ -13,7 +13,6 @@
 #include <string>
 #include <concepts>
 #include <algorithm>
-#include "common/concepts.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/string_util.h"
@@ -25,7 +24,6 @@
 #include "core/file_sys/program_metadata.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/submission_package.h"
-#include "core/hle/kernel/k_process.h"
 #include "core/loader/deconstructed_rom_directory.h"
 #include "core/loader/kip.h"
 #include "core/loader/nax.h"

@@ -340,8 +340,8 @@ U32 IREmitter::IsbeReadOutput(const U32& address) {
     return Inst<U32>(Opcode::IsbeReadOutput, address);
 }
 
-void IREmitter::IsbeWriteAttribute(const U32& address, const U32& value) {
-    Inst(Opcode::IsbeWriteAttribute, address, value);
+void IREmitter::IsbeWriteAttribute(const U32& address, const U32& value, bool half_word) {
+    Inst(Opcode::IsbeWriteAttribute, Flags{half_word}, address, value);
 }
 
 void IREmitter::IsbeWriteMapU8(const U32& address, const U32& value) {
@@ -498,6 +498,18 @@ U32 IREmitter::LoadLocal(const IR::U32& word_offset) {
 
 void IREmitter::WriteLocal(const IR::U32& word_offset, const IR::U32& value) {
     Inst(Opcode::WriteLocal, word_offset, value);
+}
+
+void IREmitter::SetRayTraversalWord(u32 word, const U32& value) {
+    Inst(Opcode::SetRayTraversalWord, Imm32(word), value);
+}
+
+U32 IREmitter::GetRayTraversalWord(u32 word) {
+    return Inst<U32>(Opcode::GetRayTraversalWord, Imm32(word));
+}
+
+void IREmitter::RunRayTraversal(u32 site) {
+    Inst(Opcode::RunRayTraversal, Imm32(site));
 }
 
 Value IREmitter::LoadShared(int bit_size, bool is_signed, const IR::U32& offset) {

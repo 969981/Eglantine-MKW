@@ -122,7 +122,7 @@ class Registry {
 public:
     template <VideoCommon::Nvn::ScalarCommand Command>
     static bool Record(VideoCommon::Nvn::Recorder& recorder, u64& command_buffer,
-                       const std::array<u64, 4>& args) {
+                       const std::array<u64, 6>& args) {
         return recorder.TryRecordScalar(Command, command_buffer, args);
     }
 

@@ -8,6 +8,7 @@
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 
+#include "common/switches.h"
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/frontend/ampere/control_flow.h"
 #include "shader_recompiler/frontend/ampere/instruction.h"
@@ -150,6 +151,63 @@ TEST_CASE("Ampere TLD.SCR.LZ takes its handle from a uniform register", "[video_
     IrPools pools;
     const auto program = TranslateDirect(pools, code);
     CHECK(CountOpcode(program, Shader::IR::Opcode::ImageFetch) == 1);
+}
+
+TEST_CASE("Ampere scalar bindless texel fetch reads the explicit mip after its handle",
+          "[video_core][ampere][tld]") {
+    const auto check_fetch = [](Instruction fetch, u32 x, u32 y, u32 lod) {
+        const std::array<Instruction, 12> code{{
+            PTR0,
+            PTR1,
+            {{0xff047a02, 0x00800400, 0x00000f00, Sched}},
+            {{0xff047ab9, 0x00800800, 0x00000800, Sched}},
+            {{0x00057802, 3U, 0x00000f00, Sched}},
+            {{0x000c7802, 5U, 0x00000f00, Sched}},
+            {{0x000d7802, 6U, 0x00000f00, Sched}},
+            {{0x000e7802, 7U, 0x00000f00, Sched}},
+            {{0x000f7802, 8U, 0x00000f00, Sched}},
+            fetch,
+            Stg(fetch.Bits(16, 8)),
+            EXIT,
+        }};
+        IrPools pools;
+        const auto program = TranslateDirect(pools, code);
+        REQUIRE(CountOpcode(program, Shader::IR::Opcode::ImageFetch) == 1);
+        for (const auto* block : program.blocks) {
+            for (const auto& inst : block->Instructions()) {
+                if (inst.GetOpcode() != Shader::IR::Opcode::ImageFetch) {
+                    continue;
+                }
+                const auto* coords = inst.Arg(1).TryInstRecursive();
+                REQUIRE(coords != nullptr);
+                REQUIRE(coords->GetOpcode() == Shader::IR::Opcode::CompositeConstructU32x2);
+                REQUIRE(coords->Arg(0).Resolve().IsImmediate());
+                REQUIRE(coords->Arg(1).Resolve().IsImmediate());
+                REQUIRE(inst.Arg(3).Resolve().IsImmediate());
+                CHECK(coords->Arg(0).Resolve().U32() == x);
+                CHECK(coords->Arg(1).Resolve().U32() == y);
+                CHECK(inst.Arg(3).Resolve().U32() == lod);
+            }
+        }
+    };
+    check_fetch({{0x0c047367, 0x38000004, 0x019e03ff, 0x004f4200}}, 5U, 6U, 3U);
+    check_fetch({{0x0e077f66, 0x3000040c, 0x099e01ff, 0x000fc200}}, 7U, 8U, 5U);
+}
+
+TEST_CASE("Ampere rejects invalid fetch operands, memory scopes and reduction modes",
+          "[video_core][ampere][tld]") {
+    const auto accepts = [](Instruction op) {
+        const std::array<Instruction, 2> code{{op, EXIT}};
+        return static_cast<bool>(AnalyzeProgram(code));
+    };
+    CHECK(accepts({{0x04007367, 0x38000008, 0x059e0702, 0x104fc200}}));
+    CHECK_FALSE(accepts({{0x04007367, 0x38000009, 0x059e0702, Sched}}));
+    CHECK_FALSE(accepts({{0x04fe7367, 0x38000008, 0x059e0fff, Sched}}));
+    CHECK_FALSE(accepts({{0x04007367, 0x38000008, 0x059e0ffe, Sched}}));
+    CHECK_FALSE(accepts({{0x04007367, 0x58000008, 0x059e0702, Sched}}));
+    CHECK_FALSE(accepts({{0x04007367, 0x38000008, 0x051e0702, Sched}}));
+    CHECK_FALSE(accepts({{0x06007386, 0x0000000c, 0x0010c900, Sched}}));
+    CHECK_FALSE(accepts({{0x000773c4, 0U, 0x00018000, Sched}}));
 }
 
 TEST_CASE("Ampere I2F converts signed 16-bit sources", "[video_core][ampere]") {
@@ -480,15 +538,8 @@ TEST_CASE("Ampere Ocarina sign extends, uniform shifts and carries, LEA.HI and S
 TEST_CASE("Ampere Ocarina byte constant loads, ULEA carries to UP3 and two-source F2IP",
           "[video_core][ampere]") {
     const auto set_extended = [](const char* value) {
-#ifdef _WIN32
-        _putenv_s("EDEN_NX2_LOWER_EXTENDED", value ? value : "");
-#else
-        if (value) {
-            setenv("EDEN_NX2_LOWER_EXTENDED", value, 1);
-        } else {
-            unsetenv("EDEN_NX2_LOWER_EXTENDED");
-        }
-#endif
+        Common::Switch::Set("EDEN_NX2_LOWER_EXTENDED",
+                            value ? std::optional<std::string_view>{value} : std::nullopt);
     };
     constexpr Instruction ByteLoad{0x06087abb, 0x01002080, 0x08000000, 0x000fe400};
     set_extended("0");

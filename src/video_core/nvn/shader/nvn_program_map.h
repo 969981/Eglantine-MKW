@@ -54,6 +54,8 @@ struct ComputeDriverLayout {
     u32 separate_sampler_count{};
     u32 image_offset{};
     u32 image_count{};
+    u32 acceleration_offset{};
+    u32 acceleration_count{};
     u32 end_offset{};
     u32 declared_total{};
     bool total_matches{};

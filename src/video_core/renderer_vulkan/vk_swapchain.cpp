@@ -49,6 +49,15 @@ VkSurfaceFormatKHR ChooseSwapSurfaceFormat(vk::Span<VkSurfaceFormatKHR> formats)
 
 static VkPresentModeKHR ChooseSwapPresentMode(bool has_imm, bool has_mailbox,
                                               bool has_fifo_relaxed) {
+    if (Settings::values.nvn_unlock_frame_rate.GetValue() && Settings::ResolveNvnHle().hle) {
+        if (has_imm) {
+            return VK_PRESENT_MODE_IMMEDIATE_KHR;
+        }
+        if (has_mailbox) {
+            return VK_PRESENT_MODE_MAILBOX_KHR;
+        }
+        return VK_PRESENT_MODE_FIFO_KHR;
+    }
     Settings::VSyncMode setting = [has_imm, has_mailbox]() {
         const auto mode = Settings::values.vsync_mode.GetValue();
         if (Settings::values.frame_gen.GetValue()) {

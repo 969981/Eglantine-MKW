@@ -7,6 +7,7 @@
 #include "common/android/android_common.h"
 
 #include "core/core.h"
+#include "core/hle/service/acc.h"
 #include "network/network.h"
 #include "android/log.h"
 
@@ -220,7 +221,7 @@ NetPlayStatus AndroidMultiplayer::NetPlayCreateRoom(const std::string &ipaddress
 #endif
 
     member->Join(username, ipaddress.c_str(), static_cast<u16>(port), 0, Network::NoPreferredIP,
-                 password, token);
+                 password, token, AvatarForCurrentUser());
 
     for (int i = 0; i < 5; i++) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -251,7 +252,7 @@ NetPlayStatus AndroidMultiplayer::NetPlayJoinRoom(const std::string &ipaddress, 
     }
 
     member->Join(username, ipaddress.c_str(), static_cast<u16>(port), 0, Network::NoPreferredIP,
-                 password, "");
+                 password, "", AvatarForCurrentUser());
 
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
@@ -413,6 +414,16 @@ std::vector<std::string> AndroidMultiplayer::NetPlayGetBanList() {
         }
     }
     return ban_list;
+}
+
+std::string AndroidMultiplayer::AvatarForCurrentUser() const {
+    const auto& profile_manager = system.GetProfileManager();
+    const auto uuid = profile_manager.GetUser(Settings::values.current_user.GetValue());
+    if (!uuid.has_value()) {
+        return {};
+    }
+    const auto data = profile_manager.GetUserAvatar(*uuid);
+    return std::string(reinterpret_cast<const char*>(data.data()), data.size());
 }
 
 std::unique_ptr<Network::VerifyUser::Backend> AndroidMultiplayer::CreateVerifyBackend(bool use_validation) {

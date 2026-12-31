@@ -11,6 +11,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/socket_types.h"
+#include "core/internal_network/network.h"
 #include "core/internal_network/socket_proxy.h"
 
 namespace {
@@ -330,4 +331,29 @@ TEST_CASE("Connected room UDP sockets send through their peer endpoint", "[core]
 TEST_CASE("Native sockets accept no room packets", "[core][sockets]") {
     Network::Socket socket;
     REQUIRE_FALSE(socket.AcceptsProxyPacket(MakePacket(Network::Protocol::UDP)));
+}
+
+TEST_CASE("The room subnet mask gives every member the room broadcast address",
+          "[core][sockets]") {
+    for (const Network::IPv4Address member :
+         {Network::IPv4Address{192, 168, 1, 1}, Network::IPv4Address{192, 168, 229, 134}}) {
+        Network::IPv4Address broadcast{};
+        for (std::size_t i = 0; i < broadcast.size(); ++i) {
+            broadcast[i] = static_cast<u8>(member[i] | ~Network::RoomSubnetMask[i]);
+        }
+        REQUIRE(Network::IsRoomBroadcast(broadcast));
+        REQUIRE_FALSE(Network::IsRoomBroadcast(member));
+    }
+}
+
+TEST_CASE("Room transport covers the wireless and LAN play ports", "[core][sockets]") {
+    const auto uses_room = [](Network::IPv4Address ip, u16 port) {
+        return Network::UsesRoomTransport(
+            {.family = Network::Domain::INET, .ip = ip, .portno = port});
+    };
+    for (const u16 port : {u16{12345}, u16{35000}, u16{40000}, u16{49152}, u16{49153}}) {
+        REQUIRE(uses_room({0, 0, 0, 0}, port));
+    }
+    REQUIRE_FALSE(uses_room({127, 0, 0, 1}, 35000));
+    REQUIRE_FALSE(uses_room({0, 0, 0, 0}, 0));
 }

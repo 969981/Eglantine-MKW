@@ -15,6 +15,7 @@ using IR::Value;
 class BlitEnvironment final : public Shader::Environment {
 public:
     bool native{true};
+    bool nvn{};
 
     explicit BlitEnvironment(Shader::Stage shader_stage) {
         stage = shader_stage;
@@ -34,6 +35,7 @@ public:
     std::array<u32, 3> WorkgroupSize() const override { return {1, 1, 1}; }
     bool HasHLEMacroState() const override { return false; }
     bool IsNativeProgram() const override { return native; }
+    bool IsNvnHleProgram() const override { return nvn; }
     std::optional<Shader::ReplaceConstant> GetReplaceConstBuffer(u32, u32) override {
         return std::nullopt;
     }
@@ -89,6 +91,71 @@ void RequireBlitWord(Value value, u32 offset) {
     REQUIRE(dimension->Arg(1).U32() == (offset == 0x10 ? 0U : 1U));
 }
 
+}
+
+TEST_CASE("NVN blit constants preserve the packed root words of global load addresses",
+          "[video_core][blit_dither][nvn]") {
+    for (const auto stage : {Shader::Stage::VertexB, Shader::Stage::Fragment}) {
+        for (const bool pair : {false, true}) {
+            BlitProgram shader{stage};
+            shader.env.nvn = true;
+            const Value words = pair
+                                    ? shader.Emit(Opcode::GetCbufU32x2, {Value{17U}, Value{8U}})
+                                    : shader.Emit(Opcode::CompositeConstructU32x2,
+                                                  {shader.Cbuf(17, 8), shader.Cbuf(17, 12)});
+            const Value base = shader.Emit(Opcode::PackUint2x32, {words});
+            const Value address = pair ? shader.Emit(Opcode::IAdd64, {base, Value{u64{16}}}) : base;
+            shader.Emit(Opcode::LoadGlobal32, {address});
+            shader.Run();
+            REQUIRE_FALSE(shader.program.info.uses_render_area);
+            if (pair) {
+                REQUIRE(words.Resolve().InstRecursive()->GetOpcode() == Opcode::GetCbufU32x2);
+            } else {
+                for (size_t i = 0; i < 2; ++i) {
+                    const auto* word = words.Inst()->Arg(i).Resolve().InstRecursive();
+                    REQUIRE(word->GetOpcode() == Opcode::GetCbufU32);
+                    CHECK(word->Arg(1).U32() == 8 + 4 * i);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("NVN blit constants keep unrelated render dimensions beside root addresses",
+          "[video_core][blit_dither][nvn]") {
+    BlitProgram shader;
+    shader.env.nvn = true;
+    const Value words = shader.Emit(Opcode::GetCbufU32x2, {Value{17U}, Value{8U}});
+    const Value low = shader.Emit(Opcode::CompositeExtractU32x2, {words, Value{0U}});
+    const Value high = shader.Emit(Opcode::CompositeExtractU32x2, {words, Value{1U}});
+    const Value pair = shader.Emit(Opcode::CompositeConstructU32x2, {low, high});
+    const Value address = shader.Emit(Opcode::PackUint2x32, {pair});
+    shader.Emit(Opcode::LoadGlobal64, {address});
+    const Value width = shader.Cbuf(17, 0x10);
+    shader.Run();
+    REQUIRE(words.Resolve().InstRecursive()->GetOpcode() == Opcode::GetCbufU32x2);
+    REQUIRE(shader.program.info.uses_render_area);
+    RequireBlitWord(width, 0x10);
+}
+
+TEST_CASE("NVN blit constants keep a root pointer displaced by program constants",
+          "[video_core][blit_dither][nvn]") {
+    BlitProgram shader;
+    shader.env.nvn = true;
+    const Value words = shader.Emit(Opcode::GetCbufU32x2, {Value{17U}, Value{8U}});
+    const Value low = shader.Emit(Opcode::CompositeExtractU32x2, {words, Value{0U}});
+    const Value high = shader.Emit(Opcode::CompositeExtractU32x2, {words, Value{1U}});
+    const Value low_sum = shader.Emit(Opcode::IAdd32, {low, shader.Cbuf(1, 0)});
+    const Value carry = shader.Emit(Opcode::GetCarryFromOp, {low_sum});
+    const Value delta = shader.Emit(Opcode::SelectU32, {carry, Value{1U}, Value{0U}});
+    const Value adjusted = shader.Emit(Opcode::IAdd32, {shader.Cbuf(1, 4), delta});
+    const Value high_sum = shader.Emit(Opcode::IAdd32, {adjusted, high});
+    const Value pair = shader.Emit(Opcode::CompositeConstructU32x2, {low_sum, high_sum});
+    const Value address = shader.Emit(Opcode::PackUint2x32, {pair});
+    shader.Emit(Opcode::LoadGlobal32, {address});
+    shader.Run();
+    CHECK_FALSE(shader.program.info.uses_render_area);
+    REQUIRE(words.Resolve().InstRecursive()->GetOpcode() == Opcode::GetCbufU32x2);
 }
 
 TEST_CASE("Blit dither changes only the float color use of shared bias arithmetic",

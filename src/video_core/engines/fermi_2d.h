@@ -16,10 +16,10 @@
 #include "common/common_funcs.h"
 #include "common/common_types.h"
 #include "video_core/engines/engine_interface.h"
-#include "video_core/gpu.h"
 
 namespace Tegra {
 class MemoryManager;
+enum class RenderTargetFormat : u32;
 }
 
 namespace VideoCore {

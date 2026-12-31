@@ -27,6 +27,10 @@ constexpr u16 DefaultRoomPort = 24872;
 
 constexpr u32 MaxMessageSize = 500;
 
+constexpr std::size_t MaxAvatarSize = 0x20000;
+
+constexpr u32 AvatarExtensionMagic = 0x41564154;
+
 static constexpr u32 MaxConcurrentConnections = 254;
 
 constexpr std::size_t NumChannels = 1;

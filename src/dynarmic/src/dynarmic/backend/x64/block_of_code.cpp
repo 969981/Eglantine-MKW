@@ -253,7 +253,12 @@ size_t BlockOfCode::SpaceUsed() const {
 
 bool BlockOfCode::IsHalfFull() const {
     ASSERT(prelude_complete && !in_far_code);
-    return size_ > far_begin / 2 || far_size - far_begin > (maxSize_ - far_begin) / 2;
+    const size_t near_start = static_cast<const u8*>(code_begin) - getCode();
+    const size_t near_used = size_ > near_start ? size_ - near_start : 0;
+    const size_t near_capacity = far_begin > near_start ? far_begin - near_start : 0;
+    const size_t far_used = far_size > far_begin ? far_size - far_begin : 0;
+    const size_t far_capacity = maxSize_ > far_begin ? maxSize_ - far_begin : 0;
+    return near_used > near_capacity / 2 || far_used > far_capacity / 2;
 }
 
 void BlockOfCode::SwitchToFarCode() {

@@ -50,6 +50,8 @@ public:
     void SetAutoCreate(bool state);
 
 private:
+    void RememberOpenedSave(const SaveDataAttribute& meta) const;
+
     Core::System& system;
     ProgramId program_id;
     VirtualDir dir;

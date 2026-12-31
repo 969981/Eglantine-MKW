@@ -36,11 +36,16 @@ class Memorymanager;
 
 namespace Shader::Ampere {
 struct LoweredProgram;
+struct ProgramAnalysis;
 }
 
 namespace VideoCommon {
 
 u64 NativeShaderHash(std::span<const u64> code);
+
+[[nodiscard]] Shader::Ampere::ProgramAnalysis AnalyzeNativeShader(
+    std::span<const Shader::Ampere::Instruction> code, Shader::Ampere::LoweringOptions& options,
+    bool allow_cooperative_hmma);
 
 void SetNativeGeometryAllowed(bool allowed);
 bool NativeGeometryAllowed();
@@ -140,6 +145,7 @@ protected:
     size_t native_source_size{};
     bool native_tensor{};
     bool native_compact_tensor{};
+    bool native_cooperative_hmma{};
     bool legacy_ampere_vertex{};
     std::shared_ptr<const LoweredNativeCode> lowered_native;
 
@@ -251,7 +257,7 @@ public:
     explicit ComputeEnvironment() = default;
     explicit ComputeEnvironment(Tegra::Engines::KeplerCompute& kepler_compute_,
                                 Tegra::MemoryManager& gpu_memory_, GPUVAddr program_base_,
-                                u32 start_address_,
+                                u32 start_address_, bool cooperative_hmma,
                                 std::shared_ptr<const LoweredNativeCode> lowered_native_ = {});
 
     ~ComputeEnvironment() override = default;

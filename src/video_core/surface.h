@@ -19,6 +19,10 @@
 #include "video_core/gpu.h"
 #include "video_core/textures/texture.h"
 
+namespace Service::android {
+enum class PixelFormat : u32;
+}
+
 namespace VideoCore::Surface {
 
 #define PIXEL_FORMAT_LIST \
@@ -200,13 +204,6 @@ constexpr u32 BitsPerBlock(PixelFormat format) noexcept {
 constexpr u32 BytesPerBlock(PixelFormat pixel_format) {
     return BitsPerBlock(pixel_format) / CHAR_BIT;
 }
-
-}
-
-#include "video_core/gpu.h"
-#include "video_core/textures/texture.h"
-
-namespace VideoCore::Surface {
 
 SurfaceTarget SurfaceTargetFromTextureType(Tegra::Texture::TextureType texture_type);
 bool SurfaceTargetIsLayered(SurfaceTarget target);

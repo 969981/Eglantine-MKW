@@ -148,7 +148,7 @@ std::shared_ptr<LoweredNvnProgram> CaptureNvnProgram(const NvnProgramBinary& bin
         return instruction.words[0] == 0x00ff7802U && instruction.words[1] == immediate;
     };
     const u32 limit = (std::min<u32>)(instruction_count, Capture::MaximumInstructions);
-    result->native.reserve(limit);
+    result->native.reserve((std::min<u32>)(limit, 512));
     for (u32 index = 0; index < limit; ++index) {
         Instruction instruction;
         std::memcpy(&instruction, binary.code.data() + out_header_bytes + index * sizeof(Instruction),
@@ -180,6 +180,7 @@ std::shared_ptr<LoweredNvnProgram> CaptureNvnProgram(const NvnProgramBinary& bin
         }
     }
     result->capture_complete = complete;
+    result->native.shrink_to_fit();
     result->native_key = Shader::Ampere::NativeProgramKey(result->native);
     return result;
 }
@@ -312,6 +313,7 @@ std::optional<NvnControl> ParseControl(std::span<const u8> control, std::string&
         layout.separate_texture_count = control[0xb4];
         layout.separate_sampler_count = control[0xb5];
         layout.image_count = control[0xb6];
+        layout.acceleration_count = control[0xb7];
         layout.declared_total = ReadU16(control, 0xba);
         layout.uniform_offset = Common::AlignUp(
             layout.push_constant_offset + layout.push_constant_words * 4, ComputeEntryTableAlign);
@@ -323,7 +325,9 @@ std::optional<NvnControl> ParseControl(std::span<const u8> control, std::string&
             layout.separate_texture_offset + layout.separate_texture_count * HandleStride;
         layout.image_offset =
             layout.separate_sampler_offset + layout.separate_sampler_count * HandleStride;
-        layout.end_offset = layout.image_offset + layout.image_count * HandleStride;
+        layout.acceleration_offset = layout.image_offset + layout.image_count * HandleStride;
+        layout.end_offset =
+            layout.acceleration_offset + layout.acceleration_count * HandleStride;
         layout.total_matches = layout.end_offset == layout.declared_total;
         if (layout.declared_total == 0 && layout.end_offset == layout.push_constant_offset) {
             layout.storage_offset = StorageBufferBase(ShaderStage::Compute);
@@ -760,7 +764,6 @@ Shader::Profile MakeReferenceProfile() {
     profile.support_demote_to_helper_invocation = true;
     profile.support_int64_atomics = true;
     profile.support_shared_int64_atomics = true;
-    profile.support_derivative_control = true;
     profile.support_native_ndc = true;
     profile.support_scaled_attributes = true;
     profile.support_multi_viewport = true;

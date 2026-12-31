@@ -33,7 +33,7 @@ if (NOT DEFINED DESCRIPTION)
 endif()
 
 parse_key(${KEY})
-get_cache_path(${package} ${version} local_cache)
+get_cache_path(${package} ${version} local_cache "${patches}")
 
 if (NOT EXISTS ${local_cache})
     fatal("${package} is not fetched locally")

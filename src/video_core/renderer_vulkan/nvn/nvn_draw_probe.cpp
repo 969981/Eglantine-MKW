@@ -445,7 +445,7 @@ bool DrawContext::ProbeDraw(const PipelineBase& pipe, u32 mode, u32 element_coun
         if (pass_shader_writes || pool == nullptr || pool->backing != Pool::Backing::Imported) {
             return false;
         }
-        if (VertexMirrorServes(*pool, pool_offset, size)) {
+        if (VertexMirrorServes(*pool, pool_offset, size, false)) {
             return true;
         }
         const auto it = staged_vertex.find(address);

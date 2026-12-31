@@ -24,7 +24,8 @@ class Scheduler;
 class Fsr3FrameGen {
 public:
     explicit Fsr3FrameGen(const Device& device, MemoryAllocator& memory_allocator,
-                          VkExtent2D extent, VkFormat format);
+                          VkExtent2D extent, VkFormat format,
+                          bool full_resolution_motion = false);
     ~Fsr3FrameGen();
 
     void Process(const Device& device, Scheduler& scheduler, VkImage current_frame,
@@ -42,6 +43,18 @@ public:
 
     [[nodiscard]] bool IsReady() const {
         return m_initialized && m_has_history && m_flow_valid;
+    }
+
+    [[nodiscard]] VkImage MotionImage() const {
+        return *m_motion_image;
+    }
+
+    [[nodiscard]] VkImageView MotionView() const {
+        return *m_motion_view;
+    }
+
+    [[nodiscard]] VkExtent2D MotionExtent() const {
+        return m_flow_extent;
     }
 
 private:

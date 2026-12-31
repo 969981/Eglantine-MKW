@@ -46,7 +46,7 @@ with wrong arithmetic, memory or binding mapping.
   focused tags such as `[alias]`, `[attachment-load]`, `[inline]`, `[mirror]`,
   `[mirror-owned]`, `[mkw]`, `[mkw-vram]`, `[overlap]`, `[pipeline-lookahead]`,
   `[raw]`, `[raw-table-rebuild]`, `[rescale]`, `[shader-refresh]`,
-  `[uniform-snapshot]`. Covers
+  `[storage-inline]`, `[uniform-snapshot]`. Covers
   dispatch, indirect dispatch, push constants, driver-bank header, async
   pipeline wait, storage shadows, VRAM/mirror/raw aliases, render conditions,
   timestamps/occlusion, bindless cases, draw state and compute raw-global
@@ -87,7 +87,9 @@ with wrong arithmetic, memory or binding mapping.
 ```sh
 ninja -C build -j"$(nproc)" tests
 ./build/bin/tests "[nvn][tessellation]"
+./build/bin/tests "NVN bindless:*"
 ./build/bin/tests "[nvn][compute]"
+./build/bin/tests "[nvn][storage-inline]"
 ./build/bin/tests "[nvn][shaders]"
 ./build/bin/tests "[nvn][mesh]"
 ./build/bin/tests "[nvn][ampere_exec]"
@@ -104,6 +106,10 @@ Use it when the change touches shared Ampere lowering outside `src/tests/nvn/`;
 record which tag actually ran.
 
 ## Fixtures and prerequisites
+
+`[storage-inline]` needs headless Vulkan. It runs once with host import disabled
+and once with import allowed, which can still use a mirror. Record the device's
+storage alignment when checking the twelve-byte prefix case.
 
 Compute control parsing, handle classification, container parsing, shader
 layout, raw-global tables and some driver-bank tests run without a GPU. GPU
@@ -156,6 +162,9 @@ do not build the desktop test binary.
 
 ## Coverage status
 
+Track `[storage-inline]` separately until a device run verifies both the guest
+words and the later GPU copy with and without an open render pass.
+
 | Item | Status | Detail |
 | --- | --- | --- |
 | Evaluation control section and conditional handle selection | `verified` | CPU only |
@@ -163,7 +172,7 @@ do not build the desktop test binary.
 | SPIR-V validation in `raw_global.cpp` | `verified` when `spirv-val` is on `PATH` | Finds `spirv-val` on `PATH`, or uses `EDEN_NVN_SPIRV_VAL` (`none` disables). Without it the test prints a Catch2 warning instead of validating |
 | `[.compute-census]` | `skipped` | Needs an external shader store under `EDEN_NVN_RESULTS_DIR/work` (default: the system temp directory) |
 | `[.coverage]` | `skipped` off Windows | The supervisor uses Windows process APIs and deletes only under `C:/eg/results/nvn` or `F:/eg/results/` |
-| Amberlith (`ounce`, `[amberlith]`) | `verified` on NVIDIA GeForce RTX 4070 SUPER (NVIDIA 620.85.02) for VTX-HLE `ounce` and `[amberlith]`; `broken` on RADV RAPHAEL_MENDOCINO (Mesa 26.3.2) for VTX-HLE `ounce`: 89/100 (922 pass / 11 fail, every task/mesh draw rejected because `VK_EXT_mesh_shader` is off on AMD, #1076), and only with `MESA_VK_WSI_DEBUG=buffer`, without which swapchain creation fails and `eden-cli` crashes (#1075); `[amberlith]` `verified` on RADV | Amberlith `d34caaf` stock and `c16fad8` with the apart probe fix: Ounce `quick nvn notime noprogress` on VTX-HLE default 96/100 (HMMA + 3 apart fail; 929 pass / 4 fail), `EDEN_NX2_TENSOR=1` 97/100 (930 pass / 3 fail), fixed probe `EDEN_NX2_TENSOR=1` + `VK_LAYER_KHRONOS_validation` 100/100 (933 pass / 0 fail, zero validation errors). `[amberlith]` 2 tests / 387 assertions pass on both GPUs; `[ampere_direct_exec]` 856 assertions / 13 tests pass on both. NRO emulated-GPU Accurate graphics catalogue on NVIDIA (async shaders off, ASTC uncompressed, DMA Safe, sync memory ops, reactive flushing off, buffer history on, GPL/unswizzle on): 868 cases, 854 pass / 14 fail (all `coverage`: sample masks #1073, modulation #1074), zero new or changed cases against the 2026-12-01 baseline; with only `gpu_accuracy=1` on fresh defaults (async shaders on, ASTC BC3) the same run fails 121. The judge CPU reference step (~160 s, wimsy `CheckCrowd` ~60 s) precedes the nvn cases (~3 min per run). |
+| Amberlith (`ounce`, `[amberlith]`) | `verified` on NVIDIA GeForce RTX 4070 SUPER (NVIDIA 620.85.02) for VTX-HLE `ounce` and `[amberlith]`; `broken` on RADV RAPHAEL_MENDOCINO (Mesa 26.3.2) for VTX-HLE `ounce`: 89/100 (922 pass / 11 fail, every task/mesh draw rejected because `VK_EXT_mesh_shader` is off on AMD, #1076), and only with `MESA_VK_WSI_DEBUG=buffer`, without which swapchain creation fails and `eden-cli` crashes (#1075); `[amberlith]` `verified` on RADV | Amberlith `d34caaf` stock and `c16fad8` with the apart probe fix: Ounce `quick nvn notime noprogress` on VTX-HLE default 96/100 (HMMA + 3 apart fail; 929 pass / 4 fail), `--set EDEN_NX2_TENSOR=1` 97/100 (930 pass / 3 fail), fixed probe `--set EDEN_NX2_TENSOR=1` + `VK_LAYER_KHRONOS_validation` 100/100 (933 pass / 0 fail, zero validation errors). `[amberlith]` 2 tests / 387 assertions pass on both GPUs; `[ampere_direct_exec]` 856 assertions / 13 tests pass on both. NRO emulated-GPU Accurate graphics catalogue on NVIDIA (async shaders off, ASTC uncompressed, DMA Safe, sync memory ops, reactive flushing off, buffer history on, GPL/unswizzle on): 868 cases, 854 pass / 14 fail (all `coverage`: sample masks #1073, modulation #1074), zero new or changed cases against the 2026-12-01 baseline; with only `gpu_accuracy=1` on fresh defaults (async shaders on, ASTC BC3) the same run fails 121. The judge CPU reference step (~160 s, wimsy `CheckCrowd` ~60 s) precedes the nvn cases (~3 min per run). |
 
 ## Known gaps
 

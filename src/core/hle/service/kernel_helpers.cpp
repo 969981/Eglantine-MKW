@@ -11,7 +11,6 @@
 #include <unordered_map>
 
 #include "core/core.h"
-#include "core/core_timing.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/kernel/k_memory_manager.h"
 #include "core/hle/kernel/k_process.h"

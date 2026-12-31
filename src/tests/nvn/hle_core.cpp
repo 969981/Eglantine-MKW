@@ -15,7 +15,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/switches.h"
 #include "core/core.h"
 #include "core/hle/nvn/bridge.h"
 #include "tests/nvn/hle_rig.h"
@@ -39,7 +41,7 @@ constexpr u64 SYNC = Rig::Obj(8);
 class ScopedEnv {
 public:
     ScopedEnv(const char* name_, const char* value) : name{name_} {
-        if (const char* old = std::getenv(name); old != nullptr) {
+        if (const char* old = Common::Switch::Find(name); old != nullptr) {
             previous = old;
         }
         Set(value);
@@ -51,15 +53,8 @@ public:
 
 private:
     void Set(const char* value) const {
-#ifdef _WIN32
-        _putenv_s(name, value != nullptr ? value : "");
-#else
-        if (value != nullptr) {
-            setenv(name, value, 1);
-        } else {
-            unsetenv(name);
-        }
-#endif
+        Common::Switch::Set(name, value != nullptr ? std::optional<std::string_view>{value}
+                                                  : std::nullopt);
     }
 
     const char* name;
@@ -208,15 +203,16 @@ TEST_CASE("nvn hle device: ray tracing sizing, uniform handles and fast-clear in
              {Rig::I(DEVICE), Rig::I(info), Rig::I(out_as), Rig::I(0), Rig::I(0)});
     CHECK(rig.memory.Get<u64>(out_as) == 0x100000);
 
-    rig.memory.Put<std::array<u64, 4>>(geom, {});
+    rig.memory.Put<std::array<u64, 8>>(geom, {});
     rig.memory.Put<u32>(geom, 3);
     rig.memory.Put<u64>(geom + 0x10, 4096);
     rig.memory.Put<u64>(info + 0x08, geom);
-    rig.memory.Put<u64>(info + 0x10, 1);
+    rig.memory.Put<u32>(info + 0x10, 1);
+    rig.memory.Put<u32>(info + 0x14, 0x10);
     rig.Call("nvnDeviceCalculateAccelerationStructureMemoryRequirements",
              {Rig::I(DEVICE), Rig::I(info), Rig::I(out_as), Rig::I(out_build), Rig::I(out_update)});
-    CHECK(rig.memory.Get<u64>(out_as) == 0x1000 + u64{4096} * 0x130);
-    CHECK(rig.memory.Get<u64>(out_build) == u64{4096} * 0x70);
+    CHECK(rig.memory.Get<u64>(out_as) == 0x200 + u64{4096} * 0x40);
+    CHECK(rig.memory.Get<u64>(out_build) == 0x100);
     CHECK(rig.memory.Get<u64>(out_update) == 0);
 
     CHECK(rig.Call("nvnDeviceRegisterFastClearStencil", {Rig::I(DEVICE), Rig::I(0)}) == 1);
@@ -612,6 +608,37 @@ TEST_CASE("nvn hle window: the display wait is in the window sync, not in the ac
         CHECK(rig.sink.presents.size() == 3);
         CHECK(rig.Call("nvnSyncWait", {Rig::I(SYNC), Rig::I(0)}) == 0);
     }
+}
+
+TEST_CASE("nvn hle window: unlocking the frame rate releases the display slot at once",
+          "[nvn]") {
+    const bool saved_unlock = Settings::values.nvn_unlock_frame_rate.GetValue();
+    SCOPE_EXIT { Settings::values.nvn_unlock_frame_rate.SetValue(saved_unlock); };
+    Settings::values.nvn_unlock_frame_rate.SetValue(true);
+    WaitProbe probe;
+    probe.infinite_limit = std::chrono::seconds{20};
+    Rig rig;
+    probe.Install(rig);
+    MakeWindow(rig, 2);
+    const u64 index = Rig::SCRATCH + 0x100;
+    rig.Call("nvnWindowSetPresentInterval", {Rig::I(WINDOW), Rig::I(4)});
+    const auto acquire = [&] {
+        REQUIRE(rig.Call("nvnWindowAcquireTexture",
+                         {Rig::I(WINDOW), Rig::I(SYNC), Rig::I(index)}) == 0);
+        return rig.memory.Get<s32>(index);
+    };
+    const auto present = [&](s32 slot) {
+        rig.Call("nvnQueuePresentTexture", {Rig::I(QUEUE), Rig::I(WINDOW), Rig::I(slot)});
+        rig.sink.Complete(rig.sink.presents.back().seq);
+    };
+    present(acquire());
+    present(acquire());
+    CHECK(acquire() == 0);
+    const auto start = std::chrono::steady_clock::now();
+    const u32 wait_result = rig.Call("nvnSyncWait", {Rig::I(SYNC), Rig::I(~0ull)});
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    CHECK(wait_result <= 1);
+    CHECK(elapsed < std::chrono::milliseconds{50});
 }
 
 TEST_CASE("nvn hle window: a thread waiting for a texture sleeps until another thread frees one",

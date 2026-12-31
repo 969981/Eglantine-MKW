@@ -89,6 +89,27 @@ constexpr u32 MESH_EMULATION_ARGS_BASE = 8;
 constexpr u32 MESH_EMULATION_ARGS_TASKS = 9;
 constexpr u32 MESH_EMULATION_ARGS_WORDS = 10;
 
-[[nodiscard]] std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile);
+enum class MeshDistribution {
+    SharedArena,
+    DedicatedOutput,
+    DedicatedOutputIndirect,
+};
+
+[[nodiscard]] std::vector<u32> EmitMeshEmulationDistribution(
+    const Profile& profile, MeshDistribution mode = MeshDistribution::SharedArena);
+
+struct MeshEmulationIndirectConstants {
+    u32 max_groups;
+    u32 vertices_per_group;
+    u32 argument_word;
+    u32 count_word;
+    u32 draw_index;
+    u32 counted;
+    u32 first_word;
+};
+constexpr u32 MESH_EMULATION_CLAMP_DRAW_OFFSET = 3 * sizeof(u32);
+constexpr u32 MESH_EMULATION_CLAMP_WORDS = 7;
+
+[[nodiscard]] std::vector<u32> EmitMeshEmulationIndirectClamp(const Profile& profile);
 
 }

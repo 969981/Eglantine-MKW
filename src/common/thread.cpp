@@ -21,11 +21,13 @@
 #include <vector>
 
 #include "common/adpf.h"
+#include "common/core_pinning.h"
 #include "common/error.h"
 #include "common/event_wait.h"
 #include "common/logging.h"
 #include "common/assert.h"
 #include "common/settings.h"
+#include "common/switches.h"
 #include "common/thread.h"
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -472,7 +474,7 @@ struct WindowsCpuSets {
 const WindowsCpuSets& CpuSets() {
     static const WindowsCpuSets sets = [] {
         WindowsCpuSets result;
-        if (const char* text = std::getenv("EDEN_HYBRID_CORES");
+        if (const char* text = Common::Switch::Get("EDEN_HYBRID_CORES");
             text != nullptr && std::strtol(text, nullptr, 10) == 0) {
             LOG_INFO(Common, "Hybrid core placement off (EDEN_HYBRID_CORES=0)");
             return result;
@@ -719,7 +721,7 @@ const Win32CacheTopology& GetWin32CacheTopology() {
 
 bool IsVCachePinningEnabled() {
     static const int env_override = [] {
-        if (const char* env = std::getenv("EDEN_NX2_VCACHE")) {
+        if (const char* env = Common::Switch::Get("EDEN_NX2_VCACHE")) {
             return env[0] == '0' ? 0 : 1;
         }
         return -1;
@@ -888,7 +890,7 @@ const LinuxCacheTopology& GetLinuxCacheTopology() {
 
 bool IsVCachePinningEnabled() {
     static const int env_override = [] {
-        if (const char* env = std::getenv("EDEN_NX2_VCACHE")) {
+        if (const char* env = Common::Switch::Get("EDEN_NX2_VCACHE")) {
             return env[0] == '0' ? 0 : 1;
         }
         return -1;
@@ -1045,6 +1047,7 @@ void SetCurrentThreadPriority(ThreadPriority new_priority) {
 }
 
 void SetCurrentThreadName(const char* name) {
+    ClearInheritedPin();
 #ifdef _WIN32
     using SetThreadDescriptionFn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
     if (const auto set_description = reinterpret_cast<SetThreadDescriptionFn>(

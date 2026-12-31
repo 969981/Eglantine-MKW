@@ -14,6 +14,7 @@
 #include "common/logging.h"
 #include "common/math_util.h"
 #include "common/settings.h"
+#include "core/hle/service/nvnflinger_types.h"
 #include "video_core/surface.h"
 
 namespace VideoCore::Surface {

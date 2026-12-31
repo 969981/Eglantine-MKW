@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -18,9 +19,13 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/common_types.h"
+#include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "tests/nvn/vulkan_fixture.h"
+#include "video_core/nvn/shader/nvn_driver_layout.h"
+#include "video_core/renderer_vulkan/nvn/nvn_acceleration.h"
 #include "video_core/renderer_vulkan/nvn/nvn_alias_gpu.h"
 #include "video_core/renderer_vulkan/nvn/nvn_mesh_indirect.h"
+#include "video_core/renderer_vulkan/nvn/nvn_pipeline_cache.h"
 #include "video_core/renderer_vulkan/nvn/nvn_quad_indirect.h"
 #include "video_core/renderer_vulkan/nvn/nvn_vertex_stage.h"
 #include "video_core/renderer_vulkan/nvn/nvn_vertex_stage_gpu.h"
@@ -320,6 +325,74 @@ void CheckMeshCase(VN::MeshIndirectGpu& gpu, GpuRig& rig, const MeshCase& test) 
     }
 }
 
+TEST_CASE("NVN emulated indirect mesh draws preserve first and respect the draw count",
+          "[nvn][gpu-conversion][mesh-indirect][mesh_fallback]") {
+    using namespace Shader::Backend::SPIRV;
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    GpuRig rig{*vulkan};
+    VN::PipelineCache cache{rig.Device(), {.driver_cache_file = false, .preload = false}};
+    const auto* helpers = cache.GetMeshEmulationHelpers();
+    REQUIRE(helpers);
+    const auto& logical = rig.Device().GetLogical();
+    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
+    auto pool = logical.CreateDescriptorPool({
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1,
+        .poolSizeCount = 1,
+        .pPoolSizes = &size,
+    });
+    auto sets = pool.Allocate({
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = *pool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = helpers->indirect_clamp_set_layout.address(),
+    });
+    auto source = rig.Storage(32, Vulkan::MemoryUsage::Upload);
+    auto result = rig.Storage(MESH_EMULATION_CLAMP_WORDS * sizeof(u32), Vulkan::MemoryUsage::Download);
+    auto bank = rig.Storage(VideoCommon::Nvn::DriverBankBytes, Vulkan::MemoryUsage::Download);
+    const std::array<VkBuffer, 4> buffers{*source, *result, *source, *bank};
+    for (u32 i = 0; i < buffers.size(); ++i) {
+        const VkDescriptorBufferInfo info{buffers[i], 0, VK_WHOLE_SIZE};
+        logical.UpdateDescriptorSets(VkWriteDescriptorSet{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = sets[0],
+            .dstBinding = i,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &info,
+        }, {});
+    }
+    constexpr u32 first_offset = VideoCommon::Nvn::DriverMeshFirstOffset;
+    const auto check = [&](u32 first, u32 count, u32 counted, u32 groups, u32 expected) {
+        CAPTURE(first, count, counted, groups);
+        WriteBuffer(source, 0, AsBytes({count, 0, groups, first}));
+        FillBuffer(result, 0xCD);
+        FillBuffer(bank, 0xA5);
+        const MeshEmulationIndirectConstants constants{
+            .max_groups = 8, .vertices_per_group = 3, .argument_word = 2,
+            .count_word = 0, .draw_index = 1, .counted = counted,
+            .first_word = first_offset / sizeof(u32)};
+        rig.Run([&](Vulkan::vk::CommandBuffer cmd) {
+            const VkDescriptorSet set = sets[0];
+            const VkPipelineLayout layout = *helpers->indirect_clamp_layout;
+            cmd.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *helpers->indirect_clamp_pipeline);
+            cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, std::span{&set, 1}, {});
+            cmd.PushConstants(layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
+            cmd.Dispatch(1, 1, 1);
+        });
+        CHECK(ReadBuffer(result, 0, MESH_EMULATION_CLAMP_WORDS * sizeof(u32)) ==
+              AsBytes({expected, 1, 1, expected * 3, 1, 0, 0}));
+        CHECK(ReadBuffer(bank, first_offset - 4, 12) == AsBytes({0xA5A5A5A5, first, 0xA5A5A5A5}));
+    };
+    check(17, 0, 0, 5, 5);
+    check(0, 2, 1, 7, 7);
+    check(9, 1, 1, 7, 0);
+    check(23, 2, 1, 20, 8);
+}
+
 TEST_CASE("NVN mesh indirect conversion matches the CPU reference", "[nvn][gpu-conversion][mesh-indirect]") {
     auto vulkan = MakeHeadlessVulkan();
     if (!vulkan) {
@@ -537,6 +610,188 @@ void CheckQuadCase(VN::QuadIndirectGpu& gpu, GpuRig& rig, const QuadCase& test) 
         const std::vector<u8> head = ReadBuffer(destination, 0, test.destination_offset);
         CHECK(AllBytes(head, 0x3C));
     }
+}
+
+TEST_CASE("NVN acceleration structures write the guest layout the ray shaders read",
+          "[nvn][gpu-conversion][acceleration]") {
+    auto vulkan = MakeHeadlessVulkan({.nvn_hle = true});
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    const Vulkan::Device& device = *vulkan->device;
+    if (!device.IsRayQuerySupported() || !device.IsBufferDeviceAddressSupported()) {
+        SKIP("the device has no VK_KHR_ray_query");
+    }
+    namespace VC = VideoCommon::Nvn;
+    constexpr u64 GUEST = 0x5'0000'0000;
+    constexpr u64 BLAS = 0x1000;
+    constexpr u64 TLAS = 0x4000;
+    constexpr u64 COPY = 0x6000;
+    constexpr u64 SIZE = 0x10000;
+    constexpr u64 VERTICES = 0x0;
+    constexpr u64 INDICES = 0x100;
+    constexpr u64 TRANSFORM = 0x200;
+    constexpr u64 INSTANCES = 0x300;
+    constexpr u64 COMPACT = 0x501;
+    constexpr u64 VIRTUAL_COPY = 0x7d00'0000'0000'8000;
+
+    GpuRig rig{*vulkan};
+    const auto make = [&rig](u64 size, VkBufferUsageFlags usage) {
+        return rig.Buffer(size, usage, Vulkan::MemoryUsage::DeviceLocal);
+    };
+    std::vector<std::shared_ptr<const void>> retired;
+    const u64 alignment = rig.Alignment();
+    Vulkan::vk::Buffer inputs = rig.Buffer(
+        SIZE, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        Vulkan::MemoryUsage::Upload);
+    Vulkan::vk::Buffer staging =
+        rig.Buffer(SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Vulkan::MemoryUsage::Upload);
+    Vulkan::vk::Buffer memory = rig.Buffer(
+        SIZE,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        Vulkan::MemoryUsage::DeviceLocal);
+    Vulkan::vk::Buffer readback =
+        rig.Buffer(SIZE, VK_BUFFER_USAGE_TRANSFER_DST_BIT, Vulkan::MemoryUsage::Download);
+    const u64 input_address = device.GetLogical().GetBufferDeviceAddress(*inputs);
+    const u64 memory_address = device.GetLogical().GetBufferDeviceAddress(*memory);
+    REQUIRE(input_address != 0);
+
+    const std::vector<f32> vertices{0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 4, 0, 2, 0, 4, 2};
+    const std::vector<u16> indices{0, 1, 2, 3, 4, 5, 5, 4, 3, 2, 1, 9};
+    const std::vector<f32> transform{2, 0, 0, 10, 0, 2, 0, 20, 0, 0, 2, 30};
+    std::vector<u8> instance(VC::AccelerationInstanceBytes);
+    const std::array<f32, 12> rows{1, 0, 0, 5, 0, 1, 0, 6, 0, 0, 1, 7};
+    const u32 custom_and_mask = 0x1234u | 0xFFu << 24;
+    const u64 blas_guest = GUEST + BLAS;
+    std::memcpy(instance.data(), rows.data(), sizeof(rows));
+    std::memcpy(instance.data() + 0x30, &custom_and_mask, sizeof(custom_and_mask));
+    std::memcpy(instance.data() + 0x38, &blas_guest, sizeof(blas_guest));
+    const auto raw = [](const auto& values) {
+        const auto bytes = std::as_bytes(std::span{values});
+        return std::span<const u8>{reinterpret_cast<const u8*>(bytes.data()), bytes.size()};
+    };
+    WriteBuffer(inputs, VERTICES, raw(vertices));
+    WriteBuffer(inputs, INDICES, raw(indices));
+    WriteBuffer(inputs, TRANSFORM, raw(transform));
+    WriteBuffer(inputs, INSTANCES, instance);
+
+    const std::array<s16, 12> compact{32767, 0, 0, 0, 0, 32767, 0, 0, 0, 0, -32767, 0};
+    WriteBuffer(inputs, COMPACT, raw(compact));
+    std::vector<VN::ResolvedAccelerationInput> triangles(3);
+    triangles[0].input = {.address = 1, .type = 1, .count = 6, .index_type = 3, .format = 0x22,
+                          .stride = 12, .flags = 1};
+    triangles[0].vertices = input_address + VERTICES;
+    triangles[1].input = {.address = 1, .indices = 1, .transform = 1, .type = 1, .count = 6,
+                          .index_count = 12, .index_type = 1, .format = 0x22, .stride = 12,
+                          .flags = 1};
+    triangles[1].vertices = input_address + VERTICES;
+    triangles[1].indices = input_address + INDICES;
+    triangles[1].transform = input_address + TRANSFORM;
+    triangles[2].input = {.address = 1, .type = 1, .count = 3, .index_type = 3, .format = 0x1f,
+                          .stride = 8, .flags = 1};
+    triangles[2].vertices = input_address + COMPACT;
+    std::vector<VN::ResolvedAccelerationInput> top(1);
+    top[0].input = {.address = 1, .type = 3, .count = 1};
+    top[0].vertices = input_address + INSTANCES;
+
+    const VC::TriangleStructureLayout layout = VC::MakeTriangleStructureLayout(3, 7);
+    REQUIRE(layout.size <= TLAS - BLAS);
+    u64 cursor = 0;
+    const auto upload = [&](u64 size, u64) {
+        cursor = (cursor + alignment - 1) / alignment * alignment;
+        const VN::UploadSlice slice{*staging, cursor, staging.Mapped().data() + cursor};
+        cursor += size;
+        REQUIRE(cursor <= SIZE);
+        return slice;
+    };
+    const auto range = [&](u64 offset) {
+        return VN::GuestRange{*memory, offset, memory_address + offset, 101};
+    };
+    VN::AccelerationStructures structures{
+        device, make,
+        [&retired](std::shared_ptr<const void> object) { retired.push_back(std::move(object)); }};
+    rig.Run([&](Vulkan::vk::CommandBuffer cmd) {
+        structures.Build(cmd, 0, GUEST + BLAS, range(BLAS), 0, triangles, upload);
+        structures.Build(cmd, 0, GUEST + TLAS, range(TLAS), 0, top, upload);
+        structures.Copy(cmd, GUEST + TLAS, range(TLAS), GUEST + COPY, range(COPY));
+        structures.Copy(cmd, GUEST + TLAS, range(TLAS), VIRTUAL_COPY, range(0x8000));
+        staging.Flush();
+        cmd.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                            VkMemoryBarrier{
+                                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                .pNext = nullptr,
+                                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                            });
+        cmd.CopyBuffer(*memory, *readback,
+                       VkBufferCopy{.srcOffset = 0, .dstOffset = 0, .size = SIZE});
+    });
+    CHECK(structures.Contains(GUEST + BLAS));
+    CHECK(structures.Contains(GUEST + TLAS));
+    CHECK(structures.Contains(GUEST + COPY));
+    CHECK(structures.GuestSize(GUEST + BLAS) == layout.size);
+
+    const std::vector<u8> bytes = ReadBuffer(readback, 0, SIZE);
+    const auto load = [&bytes]<typename T>(u64 offset, T) {
+        T value;
+        std::memcpy(&value, bytes.data() + offset, sizeof(value));
+        return value;
+    };
+    CHECK(load(BLAS + VC::AccelerationBlocksOffset, u64{}) == layout.blocks);
+    CHECK(load(BLAS + VC::AccelerationGeometryTableOffset, u64{}) == layout.geometry_table);
+    CHECK(load(BLAS + VC::AccelerationPrimitiveMapOffset, u64{}) == layout.primitive_map);
+    CHECK(load(BLAS + layout.geometry_table, u32{}) == 0);
+    CHECK(load(BLAS + layout.geometry_table + 0x10, u32{}) == 2);
+    CHECK(load(BLAS + layout.geometry_table + 0x20, u32{}) == 6);
+    for (u32 primitive = 0; primitive < 7; ++primitive) {
+        CHECK(load(BLAS + layout.primitive_map + primitive * 4, u32{}) ==
+              ((primitive / 3) << 4 | primitive % 3));
+    }
+    const auto vertex = [&](u32 primitive, u32 corner) {
+        const u64 at = BLAS + layout.blocks + primitive / 3 * VC::AccelerationBlockBytes +
+                       primitive % 3 * VC::AccelerationTriangleBytes + corner * 12;
+        return load(at, std::array<f32, 3>{});
+    };
+    CHECK(vertex(1, 1) == std::array<f32, 3>{4, 0, 2});
+    CHECK(vertex(2, 1) == std::array<f32, 3>{12, 20, 30});
+    CHECK(vertex(4, 0) == std::array<f32, 3>{10, 28, 34});
+    CHECK(std::isnan(vertex(5, 0)[0]));
+    CHECK(std::isnan(vertex(5, 2)[0]));
+    CHECK(vertex(6, 0) == std::array<f32, 3>{1, 0, 0});
+    CHECK(vertex(6, 1) == std::array<f32, 3>{0, 1, 0});
+    CHECK(vertex(6, 2) == std::array<f32, 3>{0, 0, -1});
+
+    CHECK(load(TLAS + VC::AccelerationRootOffset, u64{}) == 0);
+    CHECK(load(TLAS + VC::AccelerationSecondRootOffset, u64{}) == 0);
+    CHECK(load(COPY + VC::AccelerationRootOffset, u64{}) == 0);
+    CHECK(structures.TopLevelAddress(GUEST + BLAS) == 0);
+    CHECK(structures.TopLevelAddress(GUEST + TLAS) != 0);
+    CHECK(structures.TopLevelAddress(GUEST + COPY) == structures.TopLevelAddress(GUEST + TLAS));
+    CHECK(load(TLAS + VC::AccelerationHeaderBytes, u64{}) == GUEST + BLAS);
+
+    const u64 before = structures.Generation();
+    structures.ForgetPool(102);
+    CHECK(structures.Contains(VIRTUAL_COPY));
+    CHECK(structures.Generation() == before);
+    CHECK(structures.Contains(GUEST + COPY));
+    const u64 copied = structures.TopLevelAddress(GUEST + COPY);
+    top[0].input.count = 0;
+    rig.Run([&](Vulkan::vk::CommandBuffer cmd) {
+        structures.Build(cmd, 0, GUEST + TLAS, range(TLAS), 0, top, upload);
+        staging.Flush();
+    });
+    CHECK(structures.TopLevelAddress(GUEST + TLAS) != copied);
+    CHECK(structures.TopLevelAddress(GUEST + COPY) == copied);
+    structures.Forget(GUEST + TLAS + 8, 8);
+    CHECK_FALSE(structures.Contains(GUEST + TLAS));
+    CHECK(structures.Contains(GUEST + COPY));
+    structures.ForgetPool(101);
+    CHECK_FALSE(structures.Contains(VIRTUAL_COPY));
+    CHECK_FALSE(structures.Contains(GUEST + BLAS));
+    CHECK_FALSE(structures.Contains(GUEST + COPY));
+    CHECK(structures.Generation() > before);
+    CHECK_FALSE(retired.empty());
 }
 
 TEST_CASE("NVN quad indirect conversion and generated indices match the CPU reference",

@@ -547,7 +547,7 @@ struct alignas(128) ExpandWorker {
     UniformSnapshotTotals totals;
 };
 
-inline constexpr size_t EXPAND_UNIT_CALLS = 64;
+inline constexpr size_t EXPAND_UNIT_CALLS = 16;
 inline constexpr size_t MIN_PARALLEL_UNITS = 8;
 inline constexpr size_t MAX_PLANNED_CALLS = 256;
 
@@ -644,6 +644,7 @@ private:
     };
     std::shared_ptr<Spare> spare{std::make_shared<Spare>()};
     std::shared_ptr<const std::vector<u64>> snapshot;
+    u64 snapshot_revision{};
     bool dirty = true;
 };
 
@@ -714,10 +715,14 @@ struct Recorder::Impl {
         Common::SlimSharedMutex mutex;
         std::unordered_map<u64, std::vector<BufferSpan>> chunks;
         std::unordered_map<u64, BufferSpan> large;
+        std::vector<size_t> first_positions;
     };
     std::array<BufferSpanShard, 16> buffer_span_shards;
     [[nodiscard]] BufferSpanShard& SpanShardOf(u64 serial) {
         return buffer_span_shards[static_cast<u32>(serial) % buffer_span_shards.size()];
+    }
+    [[nodiscard]] size_t SpanSlot(u64 serial) const {
+        return static_cast<u32>(serial) / buffer_span_shards.size();
     }
     [[nodiscard]] u32 BufferBytesFrom(u64 address);
     void AddBufferSpan(u64 begin, u64 end, u64 serial);

@@ -67,6 +67,14 @@ public:
         return !failed.load(std::memory_order_relaxed) && device.IsExtExternalMemoryHost();
     }
 
+    [[nodiscard]] bool CanImport() const noexcept {
+        if (!Usable()) {
+            return false;
+        }
+        return !Nx2Sync::HostImportChunks() || !warmup.Closed() ||
+               chunk_windows_present.load(std::memory_order_acquire) != 0;
+    }
+
     [[nodiscard]] bool Get(const u8* host_ptr, u64 size, Ref& out, std::span<const u8> chunk = {}) {
         if (Nx2Sync::HostImportChunks()) {
             return GetChunk(host_ptr, size, out, chunk);
@@ -219,8 +227,12 @@ private:
             {
                 std::scoped_lock lock{mutex};
                 if (Nx2Sync::HostImportChunks()) {
+                    const bool present = window.buffer != VK_NULL_HANDLE;
                     window.size = key.size;
                     chunk_windows.emplace(key.start, std::move(window));
+                    if (present) {
+                        chunk_windows_present.store(1, std::memory_order_release);
+                    }
                 } else {
                     windows.emplace(key, std::move(window));
                 }
@@ -326,6 +338,7 @@ private:
     uintptr_t page_mask{PageMask};
     std::atomic<bool> failed{};
     std::atomic<bool> reported{};
+    std::atomic<u32> chunk_windows_present{0};
     mutable std::mutex mutex;
     std::condition_variable_any cv;
     std::unordered_map<Key, Window, KeyHash> windows;

@@ -61,6 +61,8 @@ Current repository facts:
   shared theme, not all-caps labels or hardcoded HTML styling. Use sentence case
   for new labels and headings. Put secondary explanation in helper text or a
   tooltip rather than stretching the layout.
+- Refer to the user's machine as a **device**, not a PC or computer. Laptops,
+  desktops, handhelds, Steam Deck and Android all run Eglantine.
 
 ## Qt layouts and widgets
 
@@ -84,8 +86,9 @@ Current repository facts:
   are never the default.
 - Give dialogs a parent, a title, a logical first focus widget, and a close
   path. Use modality only when the parent must be blocked; otherwise keep the
-  user in the current flow. Use Qt standard dialogs (`QMessageBox`,
-  `QFileDialog`, `QInputDialog`) where their platform behavior is appropriate.
+  user in the current flow. Show message boxes and text, item or number
+  prompts with `QmlMessageBox` and progress with `QmlProgressDialog`; keep
+  `QFileDialog` and `QColorDialog` for the native platform pickers.
 - Reuse `ConfigurationShared`, existing configuration widgets, and setting
   linkage. Show global, per-game, and restored/default state consistently.
   Restart-required changes use `Settings::RestartRequirement` and the existing

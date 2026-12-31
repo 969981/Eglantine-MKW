@@ -12,11 +12,7 @@
 
 #include <fmt/format.h>
 
-#include "common/logging.h"
-#include "common/scope_exit.h"
 #include "video_core/nvn/gpu_contents.h"
-#include "video_core/renderer_vulkan/nvn/nvn_draw.h"
-#include "video_core/renderer_vulkan/nvn/nvn_draw_resources.h"
 #include "video_core/renderer_vulkan/nvn/nvn_impl.h"
 #include "video_core/renderer_vulkan/nvn/nvn_sparse.h"
 #include "video_core/renderer_vulkan/nvn/nvn_upload.h"
@@ -595,6 +591,7 @@ bool Context::Impl::GuestRewroteGpuImage(Storage& s) {
 
 void Context::Impl::NoteRestoredImage(Storage& s, const VC::GpuContentHeader& header) {
     s.current_layout = VK_IMAGE_LAYOUT_GENERAL;
+    ++s.content_gen;
     s.contents_valid = true;
     s.force_upload = false;
     s.force_check = false;

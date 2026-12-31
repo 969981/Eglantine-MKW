@@ -28,6 +28,7 @@ namespace Shader::Backend::SPIRV {
 using Sirit::Id;
 
 class EmitContext;
+struct RayTraversal;
 struct CooperativeHmmaTypes;
 
 Id EmitPhi(EmitContext& ctx, IR::Inst* inst);
@@ -69,11 +70,17 @@ Id EmitGetPatch(EmitContext& ctx, IR::Patch patch);
 void EmitSetPatch(EmitContext& ctx, IR::Patch patch, Id value);
 Id EmitIsbeRead(EmitContext& ctx, Id address);
 Id EmitIsbeReadOutput(EmitContext& ctx, Id address);
-void EmitIsbeWriteAttribute(EmitContext& ctx, Id address, Id value);
+void EmitIsbeWriteAttribute(EmitContext& ctx, IR::Inst* inst, Id address, Id value);
 void EmitIsbeWriteMapU8(EmitContext& ctx, Id address, Id value);
 void EmitIsbeWriteMapU32(EmitContext& ctx, const IR::Value& address, Id value);
+void EmitSetRayTraversalWord(EmitContext& ctx, const IR::Value& word, Id value);
+Id EmitGetRayTraversalWord(EmitContext& ctx, const IR::Value& word);
+void EmitRunRayTraversal(EmitContext& ctx, const IR::Value& site);
+void DefineRayTraversal(EmitContext& ctx, const IR::Program& program);
+void PatchRayTraversal(std::vector<u32>& code, const RayTraversal& traversal);
 Id EmitTensorMulAdd(EmitContext& ctx, IR::Inst* inst, Id a, Id b, Id c);
 void DefineSoftwareMatrixFunctions(EmitContext& ctx, const IR::Program& program);
+void DefineIsbeStoreU16(EmitContext& ctx, const IR::Program& program);
 void EmitMeshPrologue(EmitContext& ctx);
 void EmitMeshEpilogue(EmitContext& ctx);
 void EmitSetFragColor(EmitContext& ctx, u32 index, u32 component, Id value);

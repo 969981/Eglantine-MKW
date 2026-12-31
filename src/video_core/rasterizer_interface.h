@@ -16,11 +16,9 @@
 #include <utility>
 #include "common/common_types.h"
 #include "common/polyfill_thread.h"
-#include "common/settings.h"
 #include "video_core/cache_types.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/game_dlss_status.h"
-#include "video_core/gpu.h"
 #include "video_core/query_cache/types.h"
 #include "video_core/rasterizer_download_area.h"
 
@@ -80,6 +78,10 @@ public:
 
     virtual void ReleaseFences(bool force = true) = 0;
 
+    virtual void KickPendingFences() {
+        ReleaseFences(false);
+    }
+
     virtual void WaitAllFences([[maybe_unused]] std::stop_token stop) {
         ReleaseFences(true);
     }
@@ -112,19 +114,23 @@ public:
 
     virtual RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) = 0;
 
+    [[nodiscard]] virtual bool MayHoldImagesOrReports([[maybe_unused]] DAddr addr,
+                                                      [[maybe_unused]] u64 size) {
+        return true;
+    }
+
+    [[nodiscard]] virtual bool HoldsQueries([[maybe_unused]] DAddr addr,
+                                            [[maybe_unused]] u64 size) {
+        return true;
+    }
+
     virtual void InvalidateRegion(DAddr addr, u64 size,
                                   VideoCommon::CacheType which = VideoCommon::CacheType::All) = 0;
 
     virtual void PrepareRegionWrite([[maybe_unused]] DAddr addr, [[maybe_unused]] u64 size,
                                     [[maybe_unused]] VideoCommon::CacheType which) {}
 
-    virtual void InnerInvalidation(std::span<const std::pair<DAddr, std::size_t>> sequences) {
-        if (!Settings::values.skip_cpu_inner_invalidation.GetValue()) {
-            for (const auto& [cpu_addr, size] : sequences) {
-                InvalidateRegion(cpu_addr, size);
-            }
-        }
-    }
+    virtual void InnerInvalidation(std::span<const std::pair<DAddr, std::size_t>> sequences);
 
     virtual void OnCacheInvalidation(PAddr addr, u64 size) = 0;
 

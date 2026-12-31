@@ -12,6 +12,7 @@
 #include <QObject>
 #include <QString>
 
+class QEvent;
 class QWidget;
 
 class NvidiaDlssPanel : public QObject {
@@ -50,6 +51,8 @@ signals:
     void changed();
 
 private:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
     QWidget* owner_;
     QString status_;
     QString icon_text_;

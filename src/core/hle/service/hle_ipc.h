@@ -24,9 +24,11 @@
 #include "common/assert.h"
 #include "common/common_types.h"
 #include "common/concepts.h"
+#include "common/scratch_buffer.h"
 #include "common/swap.h"
+#include "common/typed_address.h"
 #include "core/hle/ipc.h"
-#include "core/hle/kernel/k_handle_table.h"
+#include "core/hle/kernel/k_auto_object.h"
 #include "core/hle/kernel/svc_common.h"
 #include "core/savestate/enabled.h"
 
@@ -635,7 +637,7 @@ public:
 
     template <typename T>
     Kernel::KScopedAutoObject<T> GetObjectFromHandle(u32 handle) {
-        auto obj = client_handle_table->GetObjectForIpc(kernel, handle, thread);
+        auto obj = GetObjectForIpc(handle);
         if (obj.IsNotNull())
             return {kernel, obj->DynamicCast<T*>()};
         return {kernel, nullptr};
@@ -708,6 +710,7 @@ public:
 private:
     friend struct IPC::ResponseBuilder;
 
+    Kernel::KScopedAutoObject<Kernel::KAutoObject> GetObjectForIpc(u32 handle);
     void ParseCommandBuffer(u32_le* src_cmdbuf, bool incoming);
 
     std::array<u32, IPC::COMMAND_BUFFER_LENGTH> cmd_buf{};

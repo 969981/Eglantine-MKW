@@ -1,0 +1,55 @@
+--- a/src/common/cpu/recompiler/mach/native.c
++++ b/src/common/cpu/recompiler/mach/native.c
+@@ -321 +321 @@
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(__x86_64__) && !defined(__aarch64__)
+--- a/src/common/cpu/recompiler/la64/la64_arm.c
++++ b/src/common/cpu/recompiler/la64/la64_arm.c
+@@ -17 +17 @@
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(__x86_64__) && !defined(__aarch64__)
+--- a/src/common/cpu/recompiler/la64/la64_codegen.c
++++ b/src/common/cpu/recompiler/la64/la64_codegen.c
+@@ -23 +23 @@
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(__x86_64__) && !defined(__aarch64__)
+--- a/src/common/cpu/recompiler/mips64/mips64_arm.c
++++ b/src/common/cpu/recompiler/mips64/mips64_arm.c
+@@ -17 +17 @@
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(__x86_64__) && !defined(__aarch64__)
+--- a/src/common/cpu/recompiler/mips64/mips64_codegen.c
++++ b/src/common/cpu/recompiler/mips64/mips64_codegen.c
+@@ -22 +22 @@
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(__x86_64__) && !defined(__aarch64__)
+--- a/src/common/cpu/recompiler/ppc64/ppc64_arm.c
++++ b/src/common/cpu/recompiler/ppc64/ppc64_arm.c
+@@ -17 +17 @@
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(__x86_64__) && !defined(__aarch64__)
+--- a/src/common/cpu/recompiler/ppc64/ppc64_codegen.c
++++ b/src/common/cpu/recompiler/ppc64/ppc64_codegen.c
+@@ -26 +26 @@
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(__x86_64__) && !defined(__aarch64__)
+--- a/src/common/cpu/recompiler/rv64/rv64_arm.c
++++ b/src/common/cpu/recompiler/rv64/rv64_arm.c
+@@ -17 +17 @@
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(__x86_64__) && !defined(__aarch64__)
+--- a/src/common/cpu/recompiler/rv64/rv64_codegen.c
++++ b/src/common/cpu/recompiler/rv64/rv64_codegen.c
+@@ -23 +23 @@
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(__x86_64__) && !defined(__aarch64__)
+--- a/src/common/cpu/recompiler/s390x/s390x_arm.c
++++ b/src/common/cpu/recompiler/s390x/s390x_arm.c
+@@ -17 +17 @@
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(__x86_64__) && !defined(__aarch64__)
+--- a/src/common/cpu/recompiler/s390x/s390x_codegen.c
++++ b/src/common/cpu/recompiler/s390x/s390x_codegen.c
+@@ -22 +22 @@
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(__x86_64__) && !defined(__aarch64__)

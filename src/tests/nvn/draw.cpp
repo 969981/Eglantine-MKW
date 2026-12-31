@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -14,6 +15,8 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 
 #include "common/literals.h"
 #include "shader_recompiler/shader_info.h"
@@ -22,6 +25,7 @@
 #include "video_core/nvn/sink.h"
 #include "video_core/renderer_vulkan/nvn/nvn_context.h"
 #include "video_core/renderer_vulkan/nvn/nvn_draw.h"
+#include "video_core/renderer_vulkan/nvn/nvn_format.h"
 #include "video_core/renderer_vulkan/nvn/nvn_impl.h"
 #include "video_core/renderer_vulkan/nvn/nvn_texture_layout.h"
 #include "video_core/renderer_vulkan/nvn/nvn_viewport.h"
@@ -217,6 +221,24 @@ bool Near(u8 value, int expected) {
     return std::abs(int(value) - expected) <= 1;
 }
 
+}
+
+TEST_CASE("NVN present advances while memory reporting holds the cache mutex",
+          "[nvn][present-cache]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    Vulkan::Nvn::Context::Impl impl{
+        *vulkan->device, vulkan->submit_mutex, nullptr, {.background_backing = false}};
+    auto& resources = *impl.draw_resources;
+    static_cast<void>(resources.Cache());
+    std::unique_lock reporting{resources.cache_mutex};
+    auto present = std::async(std::launch::async, [&] { resources.OnPresent(); });
+    const auto status = present.wait_for(2s);
+    reporting.unlock();
+    present.get();
+    CHECK(status == std::future_status::ready);
 }
 
 TEST_CASE("NVN cubemap views cover six faces whatever layer count they name", "[nvn][draw]") {
@@ -548,6 +570,257 @@ void CopySliceToBuffer(std::vector<u64>& list, u64 texture, u32 slice, u64 buffe
     Push(list, VC::Op::CopyTextureToBuffer, copy);
 }
 
+}
+
+TEST_CASE("NVN ClearTexture uses the requested color format on shared storage",
+          "[nvn][clear-view]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    constexpr s32 RGBA8 = 0x25;
+    constexpr s32 R11G11B10F = 0x3F;
+    const auto rgba = Vulkan::Nvn::ResolveHostFormat(*vulkan->device, RGBA8);
+    const auto rgb = Vulkan::Nvn::ResolveHostFormat(*vulkan->device, R11G11B10F);
+    if (!rgba || !rgb || !rgba->attachable || !rgb->attachable || rgba->storage != rgb->storage ||
+        rgba->format != VK_FORMAT_A8B8G8R8_UNORM_PACK32 ||
+        rgb->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
+        SKIP("device cannot share native RGBA8 and R11G11B10F color storage");
+    }
+    const bool explicit_view = GENERATE(false, true);
+    for (const s32 format : {RGBA8, R11G11B10F}) {
+        CAPTURE(format, explicit_view);
+        Rig rig{*vulkan};
+        const s32 backing = format == RGBA8 ? R11G11B10F : RGBA8;
+        rig.context.CreateTexture(MakeTexture(10, backing, 0));
+        rig.context.CreateTexture(MakeTexture(11, format, 0));
+        std::vector<u64> list;
+        const auto clear = [&](VC::CopyRegion region, std::array<float, 4> color) {
+            VC::ClearTexturePayload fill{};
+            fill.texture.serial = explicit_view ? 10 : 11;
+            fill.view_format = explicit_view ? static_cast<u16>(format) : 0;
+            fill.region = region;
+            std::memcpy(fill.color, color.data(), sizeof(fill.color));
+            Push(list, VC::Op::ClearTexture, fill, {}, 0xF);
+        };
+        clear({0, 0, 0, TEX_SIZE, TEX_SIZE, 1}, {0.0f, 0.0f, 0.0f, 1.0f});
+        clear({8, 12, 0, 16, 20, 1}, {1.0f, 0.0f, 0.0f, 1.0f});
+        CopyToBuffer(list, 10, BUFFER_POOL_VA);
+        rig.Run(std::move(list), {10, 11});
+        const auto stats = rig.context.Stats();
+        REQUIRE(stats.storages_reused == 1);
+        REQUIRE(stats.ops_failed == 0);
+        REQUIRE(stats.ops_unsupported == 0);
+        const u32 black = format == RGBA8 ? 0xFF000000u : 0u;
+        const u32 red = format == RGBA8 ? 0xFF0000FFu : 0x000003C0u;
+        for (u32 y = 0; y < TEX_SIZE; ++y) {
+            for (u32 x = 0; x < TEX_SIZE; ++x) {
+                const bool inside = x >= 8 && x < 24 && y >= 12 && y < 32;
+                u32 pixel;
+                std::memcpy(&pixel, rig.readback + (y * TEX_SIZE + x) * 4, sizeof(pixel));
+                if (pixel != (inside ? red : black)) {
+                    CAPTURE(x, y, inside);
+                    FAIL("clear produced " << pixel << " instead of " << (inside ? red : black));
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("NVN ClearTexture writes the view's bytes into an image of any format of the same size",
+          "[nvn][clear-view]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    constexpr s32 RGBA8 = 0x25;
+    constexpr s32 RGBA16F = 0x29;
+    struct Pair {
+        s32 image;
+        s32 view;
+        u32 texel_bytes;
+        u64 black;
+        u64 red;
+    };
+    static constexpr std::array PAIRS{
+        Pair{0x14, RGBA8, 4, 0xFF000000u, 0xFF0000FFu},
+        Pair{0x12, RGBA8, 4, 0xFF000000u, 0xFF0000FFu},
+        Pair{0x13, RGBA8, 4, 0xFF000000u, 0xFF0000FFu},
+        Pair{0x0B, RGBA8, 4, 0xFF000000u, 0xFF0000FFu},
+        Pair{0x26, RGBA8, 4, 0xFF000000u, 0xFF0000FFu},
+        Pair{0x2C, RGBA16F, 8, 0x3C00'0000'0000'0000u, 0x3C00'0000'0000'3C00u},
+        Pair{0x17, RGBA16F, 8, 0x3C00'0000'0000'0000u, 0x3C00'0000'0000'3C00u},
+    };
+    const Pair pair = GENERATE(from_range(PAIRS));
+    const bool explicit_view = GENERATE(false, true);
+    const bool whole_level = GENERATE(false, true);
+    CAPTURE(pair.image, pair.view, explicit_view, whole_level);
+    const auto image = Vulkan::Nvn::ResolveHostFormat(*vulkan->device, pair.image);
+    const auto view = Vulkan::Nvn::ResolveHostFormat(*vulkan->device, pair.view);
+    REQUIRE(image);
+    REQUIRE(view);
+    if (!image->attachable || !view->attachable || image->storage != view->storage) {
+        SKIP("device cannot share color storage between these formats");
+    }
+    Rig rig{*vulkan};
+    rig.context.CreateTexture(MakeTexture(10, pair.image, 0));
+    rig.context.CreateTexture(MakeTexture(11, pair.view, 0));
+    std::vector<u64> list;
+    const auto clear = [&](const VC::CopyRegion& region, std::array<float, 4> color) {
+        VC::ClearTexturePayload fill{};
+        fill.texture.serial = explicit_view ? 10 : 11;
+        fill.view_format = explicit_view ? static_cast<u16>(pair.view) : 0;
+        fill.region = region;
+        std::memcpy(fill.color, color.data(), sizeof(fill.color));
+        Push(list, VC::Op::ClearTexture, fill, {}, 0xF);
+    };
+    constexpr s32 HALF = TEX_SIZE / 2;
+    if (whole_level) {
+        clear({0, 0, 0, TEX_SIZE, TEX_SIZE, 1}, {0.0f, 0.0f, 0.0f, 1.0f});
+    } else {
+        clear({0, 0, 0, HALF, TEX_SIZE, 1}, {0.0f, 0.0f, 0.0f, 1.0f});
+        clear({HALF, 0, 0, HALF, TEX_SIZE, 1}, {1.0f, 0.0f, 0.0f, 1.0f});
+    }
+    CopyToBuffer(list, 10, BUFFER_POOL_VA);
+    rig.Run(std::move(list), {10, 11});
+    const auto stats = rig.context.Stats();
+    REQUIRE(stats.storages_reused == 1);
+    REQUIRE(stats.ops_failed == 0);
+    REQUIRE(stats.ops_unsupported == 0);
+    for (u32 y = 0; y < TEX_SIZE; ++y) {
+        for (u32 x = 0; x < TEX_SIZE; ++x) {
+            u64 texel{};
+            std::memcpy(&texel, rig.readback + (y * TEX_SIZE + x) * pair.texel_bytes,
+                        pair.texel_bytes);
+            const u64 expected = whole_level || x < TEX_SIZE / 2 ? pair.black : pair.red;
+            if (texel != expected) {
+                CAPTURE(x, y);
+                FAIL("clear produced " << texel << " instead of " << expected);
+            }
+        }
+    }
+}
+
+TEST_CASE("NVN ClearTexture addresses every R8 slice of a 3D image", "[nvn][clear-3d]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    Rig rig{*vulkan};
+    constexpr u32 DEPTH = 64;
+    constexpr u32 SLICE_BYTES = TEX_SIZE * TEX_SIZE;
+    auto image = Make3DTexture(30, 0);
+    image.format = 0x01;
+    image.depth = DEPTH;
+    rig.context.CreateTexture(image);
+    std::vector<u64> list;
+    for (u32 slice = 0; slice < DEPTH; ++slice) {
+        VC::ClearTexturePayload clear{};
+        clear.texture = {.serial = 30, .level = 0, .layer = slice};
+        clear.layer_count = 1;
+        clear.region = {0, 0, 0, TEX_SIZE, TEX_SIZE, 1};
+        const float red = static_cast<float>(5 + 3 * slice) / 255.0f;
+        std::memcpy(clear.color, &red, sizeof(red));
+        Push(list, VC::Op::ClearTexture, clear, {}, 0xf);
+    }
+    VC::CopyBufferTexturePayload copy{};
+    copy.buffer = BUFFER_POOL_VA;
+    copy.texture = {.serial = 30, .level = 0, .layer = 0};
+    copy.region = {0, 0, 0, TEX_SIZE, TEX_SIZE, DEPTH};
+    Push(list, VC::Op::CopyTextureToBuffer, copy);
+    rig.Run(std::move(list), {30});
+    REQUIRE(rig.context.Stats().ops_failed == 0);
+    REQUIRE(rig.context.Stats().ops_unsupported == 0);
+    for (u32 slice = 0; slice < DEPTH; ++slice) {
+        CAPTURE(slice);
+        const std::span<const u8> data{rig.readback + slice * SLICE_BYTES, SLICE_BYTES};
+        const auto expected = static_cast<u8>(5 + 3 * slice);
+        CHECK(std::ranges::all_of(data, [&](u8 value) { return value == expected; }));
+    }
+}
+
+TEST_CASE("NVN ClearTexture clips a 3D rectangle to its view and mip depth", "[nvn][clear-3d]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    Rig rig{*vulkan};
+    auto image = Make3DTexture(31, 0);
+    image.levels = 2;
+    rig.context.CreateTexture(image);
+    std::vector<u64> list;
+    const auto clear = [&](u32 mip, u32 layer, u32 count, const VC::CopyRegion& region,
+                           std::array<float, 4> color) {
+        VC::ClearTexturePayload fill{};
+        fill.texture = {.serial = 31, .level = mip, .layer = layer};
+        fill.layer_count = count;
+        fill.region = region;
+        std::memcpy(fill.color, color.data(), sizeof(fill.color));
+        Push(list, VC::Op::ClearTexture, fill, {}, 0xf);
+    };
+    constexpr u32 HALF = TEX_SIZE / 2;
+    clear(0, 0, 0, {0, 0, 0, TEX_SIZE, TEX_SIZE, SLICES}, {0.0f, 0.0f, 1.0f, 1.0f});
+    clear(1, 0, 0, {0, 0, 0, HALF, HALF, SLICES / 2}, {0.0f, 1.0f, 0.0f, 1.0f});
+    clear(0, 1, 2, {5, 7, 1, 8, 11, 3}, {1.0f, 0.0f, 0.0f, 1.0f});
+    clear(1, 1, 0, {0, 0, 0, HALF, HALF, 5}, {1.0f, 1.0f, 1.0f, 1.0f});
+    constexpr u32 MIP_OFFSET = TEX_SIZE * TEX_SIZE * SLICES * 4;
+    VC::CopyBufferTexturePayload copy{};
+    copy.texture = {.serial = 31, .level = 0, .layer = 0};
+    copy.buffer = BUFFER_POOL_VA;
+    copy.region = {0, 0, 0, TEX_SIZE, TEX_SIZE, SLICES};
+    Push(list, VC::Op::CopyTextureToBuffer, copy);
+    copy.texture.level = 1;
+    copy.buffer += MIP_OFFSET;
+    copy.region = {0, 0, 0, HALF, HALF, SLICES / 2};
+    Push(list, VC::Op::CopyTextureToBuffer, copy);
+    rig.Run(std::move(list), {31});
+    REQUIRE(rig.context.Stats().ops_failed == 0);
+    REQUIRE(rig.context.Stats().ops_unsupported == 0);
+    constexpr std::array<u8, 4> RED{255, 0, 0, 255};
+    constexpr std::array<u8, 4> BLUE{0, 0, 255, 255};
+    constexpr std::array<u8, 4> GREEN{0, 255, 0, 255};
+    constexpr std::array<u8, 4> WHITE{255, 255, 255, 255};
+    for (u32 mip = 0; mip < 2; ++mip) {
+        const u32 width = TEX_SIZE >> mip;
+        const u8* const pixels = rig.readback + (mip ? MIP_OFFSET : 0);
+        for (u32 slice = 0; slice < (SLICES >> mip); ++slice) {
+            u32 errors = 0;
+            for (u32 y = 0; y < width; ++y) {
+                for (u32 x = 0; x < width; ++x) {
+                    const bool inside = slice == 2 && x >= 5 && x < 13 && y >= 7 && y < 18;
+                    const auto& expected =
+                        mip == 0 ? (inside ? RED : BLUE) : (slice == 0 ? GREEN : WHITE);
+                    const u32 offset = ((slice * width + y) * width + x) * 4;
+                    errors += std::memcmp(pixels + offset, expected.data(), 4) != 0;
+                }
+            }
+            CAPTURE(mip, slice);
+            CHECK(errors == 0);
+        }
+    }
+}
+
+TEST_CASE("NVN ClearTexture rejects an out-of-range slice at a smaller mip", "[nvn][clear-3d]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    Rig rig{*vulkan};
+    auto image = Make3DTexture(32, 0);
+    image.levels = 2;
+    rig.context.CreateTexture(image);
+    std::vector<u64> list;
+    VC::ClearTexturePayload clear{};
+    clear.texture = {.serial = 32, .level = 1, .layer = SLICES / 2};
+    clear.layer_count = 1;
+    clear.region = {0, 0, 0, TEX_SIZE / 2, TEX_SIZE / 2, 1};
+    Push(list, VC::Op::ClearTexture, clear, {}, 0xf);
+    clear.texture.layer = 1;
+    clear.region.z = 1;
+    Push(list, VC::Op::ClearTexture, clear, {}, 0xf);
+    rig.Run(std::move(list), {32});
+    CHECK(rig.context.Stats().ops_failed == 2);
+    CHECK(rig.context.Stats().ops_unsupported == 0);
 }
 
 TEST_CASE("NVN draw: slices of a 3D texture are render targets", "[nvn]") {

@@ -264,6 +264,14 @@ struct PoolMirror {
     u64 ubo_thrash_present{~u64{0}};
     u64 ubo_thrash_epoch{0};
     u32 ubo_thrash_streak{0};
+    u32 ubo_write_streak{0};
+
+    [[nodiscard]] bool DetectDynamicUniform(u64 present);
+
+    [[nodiscard]] bool CurrentInOneWord(u64 offset, u64 size) const noexcept {
+        return write_epoch && pages.CoversSingleWord(offset, size) &&
+               write_epoch->load(std::memory_order_acquire) == epoch_clean;
+    }
 
     void InvalidateWanted() {
         wanted_dirty = true;

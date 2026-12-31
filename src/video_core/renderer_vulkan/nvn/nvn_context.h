@@ -80,6 +80,7 @@ public:
 
 struct ContextOptions {
     bool allow_host_import{true};
+    std::optional<u64> host_import_limit;
     bool background_backing{true};
     std::chrono::milliseconds parked_timeout{5000};
     bool allow_conditional_rendering{true};
@@ -158,6 +159,7 @@ struct ContextStats {
     u64 alias_events{};
     u64 storages_created{};
     u64 storages_recycled{};
+    u64 images_zeroed{};
     u64 storages_reused{};
     u64 storages_evicted{};
     u64 storages_superseded_evicted{};
@@ -268,9 +270,9 @@ public:
     [[nodiscard]] u64 GpuWriteMarker() override;
     [[nodiscard]] VideoCommon::Nvn::GpuWriteState PollGpuWrites(u64 marker, u64 guest_address,
                                                                 u64 size, u64 max_seq) override;
-    void NotifyTextureWritten(u64 texture_serial) override;
+    void NotifyTextureWritten(u64 texture_serial, u32 replacement_mask = 0) override;
     void NotifyEventCpu(u64 address, VideoCommon::Nvn::EventCpuChange change, u32 value) override;
-    bool FlushTextureToGuest(u64 texture_serial) override;
+    bool FlushTextureToGuest(u64 texture_serial, u32 replacement_mask = 0) override;
     [[nodiscard]] bool WaitsForGuest(std::chrono::nanoseconds timeout) override;
     bool WaitIdleForSaveState(std::chrono::nanoseconds timeout, std::string& reason) override;
     bool CaptureVirtualMappings(std::vector<VideoCommon::Nvn::VirtualPoolMapping>& out) override;

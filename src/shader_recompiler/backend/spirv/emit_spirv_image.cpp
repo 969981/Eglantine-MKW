@@ -245,8 +245,9 @@ private:
 Id BindlessIndex(EmitContext& ctx, Id handle, bool sampler) {
     const Id id{sampler ? ctx.OpShiftRightLogical(ctx.U32[1], handle, ctx.Const(20U))
                         : ctx.OpBitwiseAnd(ctx.U32[1], handle, ctx.Const(0xFFFFFU))};
-    const Id limit{ctx.Const((sampler ? BINDLESS_SAMPLER_CAPACITY : BINDLESS_TEXTURE_CAPACITY) -
-                             1)};
+    const u32 capacity{sampler ? BINDLESS_SAMPLER_CAPACITY
+                               : BindlessTextureCapacity(ctx.profile.nvn_bindless_table)};
+    const Id limit{ctx.Const(capacity - 1)};
     const Id clamped{ctx.OpUMin(ctx.U32[1], id, limit)};
     DecorateNonUniform(ctx, clamped);
     ctx.uses_nonuniform_sampled_image = true;

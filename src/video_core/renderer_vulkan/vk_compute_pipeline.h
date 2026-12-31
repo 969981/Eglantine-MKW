@@ -80,6 +80,10 @@ public:
         return shader_hash;
     }
 
+    [[nodiscard]] const Shader::Info& ShaderInfo() const noexcept {
+        return info;
+    }
+
     [[nodiscard]] std::span<const VideoCommon::ImageViewId> WrittenImages() const noexcept {
         return written_images;
     }

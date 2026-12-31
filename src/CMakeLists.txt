@@ -156,6 +156,12 @@ if(YUZU_STATIC_ROOM)
     return()
 endif()
 
+set(EMULATOR_PRECOMPILE_HEADERS OFF)
+if (NOT CMAKE_DISABLE_PRECOMPILE_HEADERS AND
+    ((WIN32 AND CXX_CLANG_CL) OR (LINUX AND NOT CMAKE_CXX_COMPILER_LAUNCHER)))
+    set(EMULATOR_PRECOMPILE_HEADERS ON)
+endif()
+
 add_subdirectory(core)
 add_subdirectory(audio_core)
 add_subdirectory(video_core)
@@ -182,6 +188,7 @@ if(ENABLE_QT)
     add_subdirectory(yuzu)
     if (WIN32 AND ENABLE_UPDATE_CHECKER)
         add_subdirectory(updater)
+        add_dependencies(yuzu eglantine-updater)
     endif()
 endif()
 
@@ -192,6 +199,28 @@ endif()
 if(ANDROID)
     add_subdirectory(android/app/src/main/jni)
     target_include_directories(yuzu-android PRIVATE android/app/src/main)
+endif()
+
+if (ENABLE_QT AND CMAKE_GENERATOR STREQUAL "Ninja")
+    set_target_properties(qt_common yuzu PROPERTIES AUTOGEN_ORIGIN_DEPENDS OFF)
+    if (TARGET yuzu-cmd)
+        set_target_properties(yuzu-cmd PROPERTIES AUTOGEN_ORIGIN_DEPENDS OFF)
+    endif()
+endif()
+
+if (ENABLE_SCARLETNX)
+    set_property(SOURCE common/settings.cpp TARGET_DIRECTORY common
+                 APPEND PROPERTY COMPILE_DEFINITIONS HAS_SCARLETNX=1)
+    if (ENABLE_QT)
+        set_property(SOURCE qt_common/config/shared_translation.cpp TARGET_DIRECTORY qt_common
+                     APPEND PROPERTY COMPILE_DEFINITIONS HAS_SCARLETNX=1)
+        set_property(SOURCE yuzu/configuration/configure_cpu.cpp TARGET_DIRECTORY yuzu
+                     APPEND PROPERTY COMPILE_DEFINITIONS HAS_SCARLETNX=1)
+    endif()
+endif()
+
+if (EMULATOR_PRECOMPILE_HEADERS)
+    include(PrecompiledHeaders)
 endif()
 
 include(GenerateDepHashes)

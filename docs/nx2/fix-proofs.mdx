@@ -40,6 +40,10 @@ alternate, three runs each by default. Each side keeps its own shader cache acro
 stops if an emulator is already running or less than 14 GiB of memory is free (`--min-free-gib`).
 `--ignore-pid` allows one named emulator process that you know is idle.
 
+To reproduce a problem that requires an existing shader cache, pass `--shader-cache-seed` with a
+shader directory. The tool copies it independently into both sides before the first run; subsequent
+runs retain their side's changes. The source directory is not modified.
+
 To compare profile-guided ScarletNX startup, pass `--scarletnx-profile-seed` with the title's
 saved `aot-profile-v2-<program id>.txt`. Each trial gets a fresh module cache and its own copy of
 that profile; the source stays unchanged. If `--shader-cache-seed` is also set, each trial gets a
@@ -76,6 +80,13 @@ Install the other build, repeat with `--side fixed` and the same folder. When bo
 with a different setting, pass `--label` with the setting. Restart the game between attempts, or they
 are not separate runs. `observe` needs `frame-check` from the same checkout (`ninja -C build frame-check`,
 or `--frame-check <path>` before `observe`). It has not been tried on Windows or macOS yet.
+
+Screenshots cost GPU time, which can hide a bug that depends on timing or dynamic resolution. Pass
+`--interval 0.5` with a larger `--frames` to spread them over the time the bug needs.
+
+`observe` refuses to record evidence while the debug adapter's live-change ledger for the running
+game is non-empty, naming the entries. Restore them (`restore_all`) first, or pass
+`--allow-changes "<reason>"`, which is saved in `results.json`.
 
 Combine the folders of several machines into one table:
 
@@ -114,12 +125,14 @@ with `gpu`, `env` and `ini`. They may be equal when the binaries differ.
 | `flicker` | Something wrong for single frames | Share of pixels that jump away and back |
 | `jump` | A picture that switches between two looks for several frames, such as a change of render resolution | Change from the previous frame above the usual change around it; `run` only |
 | `difference` | Missing or wrong content | Share of the picture that does not match `reference` |
+| `tint` | Wrong color or missing glow at a similar brightness | Largest change of the average red, green or blue from `reference` |
 | `fps` | Slow scene | Lowest rate held for two 2-second samples in a row during `measure`; use `below` |
+| `boot_seconds` | Slow arrival at the boot scene | Emulator uptime when the boot steps reach the scene; use `above`. Runs that never reach the scene are invalid; `run` only. |
 | `stops` | Crash or freeze after the scene is reached | Use without a threshold; `run` only |
 
 Image metrics take `above`, `frames` (how many frames must exceed it, default 1) and `region`
-(`[left, top, right, bottom]` from 0 to 1). `difference` needs `reference`, the path of a good image
-at the same camera position. `capture` is how many frames a run must record (default 40). Set it to at
+(`[left, top, right, bottom]` from 0 to 1). `difference` and `tint` need `reference`, the path of a good image
+at the same camera position. `difference` looks at brightness only; use `tint` with a small `region` when the color changes. `capture` is how many frames a run must record (default 40). Set it to at
 least two periods of a bug that repeats. A camera cut is one jump, so give `jump` a `frames` of 3 or more. Do not commit game images; keep them outside the repository.
 
 `seam` also reacts to straight edges in a scene, so its margin is the smallest. Check every detector
@@ -130,4 +143,4 @@ python3 -I tools/nx2/prove_fix.py calibrate <proof.json> --broken bad1.png bad2.
 ```
 
 The detectors are C++ in `src/tests/visual/`, with tests under the `[visual]` tag. The verdict rules are
-tested by `tools/nx2/test_prove_fix.py`.
+tested by `tools/tests/test_prove_fix.py`.

@@ -29,6 +29,7 @@ inline constexpr s32 kDeviceInfoLastNvn1 = 0x61;
 inline constexpr s32 kDeviceInfoLastNvn2 = 0xA9;
 
 
+#undef DIFFERENCE
 #include "video_core/nvn/nvn_enums.inc"
 
 

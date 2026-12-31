@@ -43,6 +43,7 @@
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/vulkan_common/vma.h"
 #include "tests/nvn/vulkan_fixture.h"
+#include "tests/require_fastmem.h"
 
 #ifdef _WIN32
 #include <psapi.h>
@@ -824,7 +825,7 @@ TEST_CASE("NVN Vulkan: host pointer import probe on Common::HostMemory", "[nvn]"
     constexpr size_t OFFSET = 0x1000'0000;
     constexpr size_t LENGTH = 2_MiB;
     Common::HostMemory memory(BACKING, VIRTUAL);
-    REQUIRE(memory.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(memory);
     memory.Map(OFFSET, 0, LENGTH, Common::MemoryPermission::ReadWrite, false);
     u8* const pointer = memory.VirtualBasePointer() + OFFSET;
     std::memset(pointer, 0, LENGTH);
@@ -877,6 +878,166 @@ TEST_CASE("NVN Vulkan: host pointer import probe on Common::HostMemory", "[nvn]"
     REQUIRE(stats.pools_imported + stats.pools_mirrored == 1);
 }
 
+namespace {
+
+class SharedBackingGuest final : public VC::GuestMemory {
+public:
+    explicit SharedBackingGuest(Common::HostMemory& memory_, u64 base_, size_t size_,
+                                size_t offset_ = 0)
+        : memory{memory_}, base{base_}, size{size_}, offset{offset_} {}
+
+    bool Read(u64 va, void* dst, size_t count) override {
+        const u8* const source = Locate(va, count);
+        if (source == nullptr) {
+            return false;
+        }
+        std::memcpy(dst, source, count);
+        return true;
+    }
+
+    bool Write(u64 va, const void* src, size_t count) override {
+        u8* const target = Locate(va, count);
+        if (target == nullptr) {
+            return false;
+        }
+        std::memcpy(target, src, count);
+        return true;
+    }
+
+    u8* Pointer(u64 va) override {
+        return Locate(va, 1);
+    }
+
+    Common::HostMemory* HostMemoryBacking() override {
+        return &memory;
+    }
+
+private:
+    u8* Locate(u64 va, size_t count) {
+        if (va < base || va - base > size || count > size - (va - base)) {
+            return nullptr;
+        }
+        return memory.BackingBasePointer() + offset + (va - base);
+    }
+
+    Common::HostMemory& memory;
+    u64 base;
+    size_t size;
+    size_t offset;
+};
+
+}
+
+TEST_CASE("HostMemory: a backing pointer maps to its file range", "[nvn][import]") {
+    constexpr size_t BACKING = 16_MiB;
+    const Common::HostMemory memory(BACKING, size_t{1} << 34);
+    const u8* const base = memory.BackingBasePointer();
+    const auto range = memory.FindBackingFileRange(base + 2_MiB, 1_MiB);
+    if (!range) {
+        SKIP("guest memory has no backing file on this platform");
+    }
+    CHECK(range->fd >= 0);
+    CHECK(range->offset == 2_MiB);
+    CHECK(memory.FindBackingFileRange(base, BACKING));
+    CHECK_FALSE(memory.FindBackingFileRange(base + 1, BACKING));
+    CHECK_FALSE(memory.FindBackingFileRange(base + BACKING, 1));
+    CHECK_FALSE(memory.FindBackingFileRange(base, 0));
+    CHECK_FALSE(memory.FindBackingFileRange(nullptr, 1));
+}
+
+TEST_CASE("NVN Vulkan: GPU writes reach shared guest memory without a copy", "[nvn][import]") {
+    auto vulkan = MakeHeadlessVulkan({.nvn_hle = true});
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    constexpr size_t BACKING = 64_MiB;
+    constexpr u64 BASE = 0x1000'0000;
+    constexpr size_t LENGTH = 32_MiB;
+    const size_t window_offset = GENERATE(size_t{0}, 20_MiB + 64_KiB);
+    const bool title_before_memory = GENERATE(false, true);
+    CAPTURE(window_offset, title_before_memory);
+    Common::HostMemory memory(BACKING, size_t{1} << 34);
+    u8* const pointer = memory.BackingBasePointer() + window_offset;
+    std::memset(memory.BackingBasePointer(), 0x11, BACKING);
+
+    bool importable = false;
+    VmaAllocator allocator = vulkan->device->CreateThreadSafeAllocator();
+    {
+        Vulkan::Nvn::HostImporter importer(*vulkan->device, allocator);
+        importer.SetGuestBacking(&memory, true);
+        std::string error;
+        VkResult result = VK_SUCCESS;
+        importable = importer.ProbeSharedMapping(Vulkan::Nvn::POOL_BUFFER_USAGE, error, result);
+        if (importable && importer.ImportsDmaBufs()) {
+            const auto import = [&](size_t offset, Vulkan::Nvn::ImportedBuffer& out) {
+                return importer.Import(pointer + offset, 4_MiB, Vulkan::Nvn::POOL_BUFFER_USAGE, out,
+                                       error);
+            };
+            {
+                Vulkan::Nvn::ImportedBuffer first;
+                Vulkan::Nvn::ImportedBuffer second;
+                REQUIRE(import(0, first) == VK_SUCCESS);
+                REQUIRE(import(8_MiB, second) == VK_SUCCESS);
+                CHECK(first.window == second.window);
+                CHECK(importer.GuestWindowsImported() == (first.window ? 1 : 0));
+            }
+            const u64 windows = importer.GuestWindowsImported();
+            {
+                Vulkan::Nvn::ImportedBuffer again;
+                REQUIRE(import(0, again) == VK_SUCCESS);
+                CHECK(importer.GuestWindowsImported() == windows * 2);
+            }
+            importer.SetGuestBacking(&memory, false);
+            Vulkan::Nvn::ImportedBuffer alone;
+            REQUIRE(import(0, alone) == VK_SUCCESS);
+            CHECK(alone.window == nullptr);
+        }
+        WARN("[nvn] shared guest memory import: "
+             << (importable ? (importer.ImportsDmaBufs() ? "dma-buf" : "host pointer") : error));
+    }
+    vmaDestroyAllocator(allocator);
+    if (!importable) {
+        SKIP("the device cannot import shared guest memory");
+    }
+
+    SharedBackingGuest guest(memory, BASE, LENGTH, window_offset);
+    Vulkan::Nvn::Context context(*vulkan->device, vulkan->submit_mutex, nullptr);
+    if (title_before_memory) {
+        context.SetTitleId(0, {});
+        std::vector<u64> empty;
+        PushEnd(empty);
+        context.Submit(MakeSubmission(1, 0, std::move(empty)));
+        REQUIRE(context.Wait(1, 20s));
+        context.SetGuestMemory(&guest);
+    } else {
+        context.SetGuestMemory(&guest);
+        context.SetTitleId(0, {});
+    }
+    context.CreatePool({.serial = 1, .guest_address = BASE, .size = LENGTH,
+                        .flags = POOL_CPU_CACHED});
+    std::vector<u64> list;
+    Push(list, VC::Op::ClearBuffer,
+         VC::ClearBufferPayload{.address = BASE + 4_MiB, .size = 8_MiB, .value = 0xA5A5A5A5});
+    PushEnd(list);
+    context.Submit(MakeSubmission(2, 0, std::move(list)));
+    REQUIRE(context.Wait(2, 20s));
+    const auto all = [&](size_t begin, size_t end, u8 value) {
+        return std::all_of(pointer + begin, pointer + end, [value](u8 b) { return b == value; });
+    };
+    CHECK(all(0, 4_MiB, 0x11));
+    CHECK(all(4_MiB, 12_MiB, 0xA5));
+    CHECK(all(12_MiB, LENGTH, 0x11));
+    const u8* const whole = memory.BackingBasePointer();
+    const auto untouched = [whole](size_t begin, size_t end) {
+        return std::all_of(whole + begin, whole + end, [](u8 b) { return b == 0x11; });
+    };
+    CHECK(untouched(0, window_offset));
+    CHECK(untouched(window_offset + LENGTH, BACKING));
+    const Vulkan::Nvn::ContextStats stats = context.Stats();
+    CHECK(stats.pools_imported == 1);
+    CHECK(stats.pools_mirrored == 0);
+}
+
 TEST_CASE("NVN Vulkan: pools in one 16 MiB window share a chunk; a pool across its end imports alone",
           "[nvn]") {
     auto vulkan = MakeHeadlessVulkan({.nvn_hle = true});
@@ -888,7 +1049,7 @@ TEST_CASE("NVN Vulkan: pools in one 16 MiB window share a chunk; a pool across i
     constexpr size_t OFFSET = 0x0FF0'0000;
     constexpr size_t LENGTH = 2_MiB;
     Common::HostMemory memory(BACKING, VIRTUAL);
-    REQUIRE(memory.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(memory);
     memory.Map(OFFSET, 0, LENGTH, Common::MemoryPermission::ReadWrite, false);
     u8* const pointer = memory.VirtualBasePointer() + OFFSET;
     std::memset(pointer, 0, LENGTH);
@@ -943,7 +1104,7 @@ TEST_CASE("NVN Vulkan: freeing a second import of guest memory leaves GPU writes
     constexpr size_t OFFSET = 0x1000'0000;
     constexpr u64 SLICE = 32_MiB;
     Common::HostMemory memory(512_MiB, VIRTUAL);
-    REQUIRE(memory.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(memory);
     memory.Map(OFFSET, 0, LENGTH, Common::MemoryPermission::ReadWrite, false);
     u8* const pointer = memory.VirtualBasePointer() + OFFSET;
     std::memset(pointer, 0, LENGTH);

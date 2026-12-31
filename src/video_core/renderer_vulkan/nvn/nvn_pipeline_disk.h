@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -30,6 +31,7 @@ enum class RecordType : u32 {
     Shader = 1,
     GraphicsPipeline = 2,
     ComputePipeline = 3,
+    EmulatedMeshPipeline = 4,
 };
 
 struct ContentId {
@@ -82,12 +84,31 @@ struct ShaderRecord {
     std::vector<TextureQuery> queries;
 };
 
+constexpr u32 MESH_EMULATION_BASE_BINDING = 512;
+
+struct EmulatedMeshArtifact {
+    bool has_task{};
+    u32 output_binding{};
+    u32 payload_binding{~0U};
+    u32 offsets_binding{~0U};
+    u32 args_binding{~0U};
+    u32 payload_stride{};
+    u32 block_words{};
+    u32 max_primitives{};
+    u32 primitive_vertices{};
+    u32 topology{};
+    std::vector<u32> vertex_spirv;
+
+    bool operator==(const EmulatedMeshArtifact&) const = default;
+};
+
 struct GraphicsPipelineRecord {
     std::array<ContentId, GRAPHICS_STAGE_COUNT> shaders{};
     GraphicsFixedState state{};
     RenderPassKey targets;
     u32 push_constant_size{};
     u32 viewport_count{1};
+    std::optional<EmulatedMeshArtifact> emulated_mesh;
 };
 
 struct ComputePipelineRecord {

@@ -19,6 +19,15 @@
   `src/tests/nvn/vulkan_fixture.cpp`
 - Android Gradle settings: `src/android/app/build.gradle.kts`
 
+## Compute ray query coverage
+
+`[nvn][acceleration]` checks guest geometry, bindings, copies and a native traversal in
+`src/tests/nvn/compute.cpp`, `src/tests/nvn/compute_vulkan.cpp` and
+`src/tests/nvn/gpu_conversions.cpp`. The GPU cases request NVN HLE and require
+`VK_KHR_acceleration_structure`, `VK_KHR_deferred_host_operations` and
+`VK_KHR_ray_query`, int64, buffer device addresses, descriptor aliasing and SPIR-V 1.4.
+Record skips separately when checking a device without those capabilities.
+
 ## Behavior and risk
 
 The Catch2 `tests` target compiles all NVN tests into one executable with
@@ -167,8 +176,8 @@ List capability-gated tests before running:
 | --- | --- | --- |
 | Device selection | `verified` on RTX 4070 SUPER and RADV RAPHAEL_MENDOCINO | the shared fixture selects device index, case-insensitive `deviceName` substring or `vendor:0x...` through `EDEN_TEST_VK_DEVICE`; every GPU test file uses it; `grep -rn "devices\[0\]\|EnumeratePhysicalDevices" src/tests/nvn` matches only `vulkan_fixture.cpp` |
 | Shared fixture | `verified` on RTX 4070 SUPER and RADV RAPHAEL_MENDOCINO | all NVN GPU tests use `src/tests/nvn/vulkan_fixture.*`; `HeadlessVulkanOptions` exposes `nvn_hle`, `graphics_path` and `nvn_pipeline_library`, applied before device creation and restored when the device is destroyed. A plain `[nvn]` run on RTX 4070 SUPER skips only `names.txt`, `EDEN_TEST_BC_ENCODER_BASE_SPV` and `EDEN_NX2_TEST_FILTER_*` |
-| Skip accounting | `gap` | partially done: 232 `SKIP("no Vulkan device")` sites; all GPU files honor `EDEN_TEST_REQUIRE_GPU=1` and can write `EDEN_TEST_VK_REPORT` plus the `nvn-test-device` stderr line; Catch2 still exits 0 on skips |
-| Buffer device address in tests | `verified` on RTX 4070 SUPER; `skipped` split raw import on RADV RAPHAEL_MENDOCINO | `Vulkan::Device` enables `VK_KHR_buffer_device_address` and `VK_EXT_external_memory_host` only when `Settings::ResolveNvnHle().hle` is true. The fixture `.nvn_hle = true` option opts in tests that need raw-global, BDA or host import, so a plain `[nvn]` run executes all 16 formerly skipped cases (8 raw-global, 5 pool mirror, 2 storage VRAM pool-size, 1 split raw import) without an environment variable. All pass on the RTX 4070 SUPER; RADV RAPHAEL_MENDOCINO reports host import unavailable, so the split raw import case skips there. The chunked-pool import test is `[!shouldfail]`; see `vulkan-memory-textures.md` |
+| Skip accounting | `gap` | partially done: GPU files call `SKIP("no Vulkan device")` when no device is available; all GPU files honor `EDEN_TEST_REQUIRE_GPU=1` and can write `EDEN_TEST_VK_REPORT` plus the `nvn-test-device` stderr line; Catch2 still exits 0 on skips |
+| Buffer device address in tests | `verified` on RTX 4070 SUPER; `skipped` split raw import on RADV RAPHAEL_MENDOCINO | `Vulkan::Device` enables `VK_KHR_buffer_device_address` and `VK_EXT_external_memory_host` only when `Settings::ResolveNvnHle().hle` is true. The fixture `.nvn_hle = true` option opts in tests that need raw-global, BDA or host import, so a plain `[nvn]` run executes all 16 formerly skipped cases (8 raw-global, 5 pool mirror, 2 storage VRAM pool-size, 1 split raw import) without an environment variable. All pass on the RTX 4070 SUPER; RADV RAPHAEL_MENDOCINO reports host import unavailable, so the split raw import case skips there. The chunked-pool import test is a plain `[nvn]` test; see `vulkan-memory-textures.md` |
 | Host import on Linux AMD | `skipped` on RADV RAPHAEL_MENDOCINO | amdgpu host-pointer import accepts only anonymous memory; `Common::HostMemory` maps guest memory from a memfd, so RADV returns `VK_ERROR_INVALID_EXTERNAL_HANDLE`, the context disables host import, and CPU pools use device-local mirrors. Two split-import tests and the chunk-import test skip there by design. NVIDIA imports both kinds |
 | Default paths | `cpu-only` | `raw_global.cpp` finds `spirv-val` on `PATH` and warns when it is missing; `compute_census.cpp` uses `EDEN_NVN_RESULTS_DIR` (default: system temp); `types.cpp` reads only `EDEN_NVN_NAMES`. `shaders_coverage.cpp` keeps its Windows paths because its cleanup is guarded to them |
 | Platform-only tests | `skipped` off their platform | `[.coverage]` needs Windows process APIs; Dynarmic scalar SVC tests in `bridge.cpp` are x86_64-only |

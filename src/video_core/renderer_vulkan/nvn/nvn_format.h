@@ -42,6 +42,8 @@ struct HostFormat {
 
 [[nodiscard]] VkFormat SameSizeUintFormat(u32 bytes);
 
+[[nodiscard]] u32 HostTexelBytes(const HostFormat& host);
+
 [[nodiscard]] VkFormat SrgbStorageViewFormat(VkFormat format);
 
 [[nodiscard]] std::optional<HostFormat> ResolveHostFormat(const Device& device, s32 nvn_format);

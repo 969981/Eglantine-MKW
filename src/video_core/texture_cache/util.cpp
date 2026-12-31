@@ -917,7 +917,7 @@ bool IsValidEntry(const Tegra::MemoryManager& gpu_memory, const TICEntry& config
     if (gpu_memory.GpuToCpuAddress(address).has_value()) {
         return true;
     }
-    const ImageInfo info{config};
+    const ImageInfo info{TextureViewHeader(config, gpu_memory.UsesNativeTiling())};
     const size_t guest_size_bytes = CalculateGuestSizeInBytes(info);
     return gpu_memory.GpuToCpuAddress(address, guest_size_bytes).has_value();
 }
@@ -1530,6 +1530,40 @@ boost::container::small_vector<BufferImageCopy, 16> FullDownloadCopies(const Ima
 
 Extent3D MipSize(Extent3D size, u32 level) {
     return AdjustMipSize(size, level);
+}
+
+// Adapted from https://github.com/zortos293/Lichii/commit/6bb6eb4bd8d32b3e995f62b0b4bab41891b82276
+void MarkSubresourcesWrittenWhole(const ImageBase& dst, const ImageBase& src,
+                                  std::span<const ImageCopy> copies, std::span<u8> written) {
+    constexpr ImageFlagBits excluded = ImageFlagBits::Rescaled | ImageFlagBits::TrimmedLevels |
+                                       ImageFlagBits::Unbacked | ImageFlagBits::UnwrittenSparse |
+                                       ImageFlagBits::SparseLayers | ImageFlagBits::SparseTiles;
+    if (dst.info.type != ImageType::e2D || src.info.type != ImageType::e2D ||
+        src.info.format != dst.info.format || src.info.astc_opaque != dst.info.astc_opaque ||
+        True((src.flags | dst.flags) & excluded)) {
+        return;
+    }
+    if (DefaultBlockWidth(dst.info.format) != 1 || DefaultBlockHeight(dst.info.format) != 1) {
+        return;
+    }
+    const s32 layers = dst.info.resources.layers;
+    for (const ImageCopy& copy : copies) {
+        const s32 level = copy.dst_subresource.base_level;
+        if (level < 0 || level >= dst.info.resources.levels) {
+            continue;
+        }
+        const Extent3D size = MipSize(dst.info.size, static_cast<u32>(level));
+        if (copy.dst_offset != Offset3D{} || copy.extent.width < size.width ||
+            copy.extent.height < size.height) {
+            continue;
+        }
+        const s32 first = (std::max)(copy.dst_subresource.base_layer, 0);
+        const s32 last =
+            (std::min)(copy.dst_subresource.base_layer + copy.dst_subresource.num_layers, layers);
+        for (s32 layer = first; layer < last; ++layer) {
+            written[static_cast<size_t>(level * layers + layer)] = 1;
+        }
+    }
 }
 
 Extent3D MipBlockSize(const ImageInfo& info, u32 level) {

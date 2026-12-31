@@ -26,4 +26,8 @@ namespace Vulkan {
     return instance;
 }
 
+[[nodiscard]] VkResult TryGetFirstPhysicalDevice(const Common::DynamicLibrary& library,
+                                                 vk::InstanceDispatch& dld, vk::Instance& instance,
+                                                 vk::PhysicalDevice& physical_device);
+
 }

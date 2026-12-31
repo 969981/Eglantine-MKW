@@ -12,6 +12,7 @@
 
 #include "audio_core/renderer/voice/voice_info.h"
 #include "audio_core/renderer/voice/voice_state.h"
+#include "audio_core/sink/output_cushion.h"
 #include "audio_core/sink/sink_stream.h"
 #include "core/core.h"
 
@@ -138,6 +139,47 @@ TEST_CASE("An oversized output buffer preserves the next buffer's channels and t
     CHECK(std::ranges::equal(std::span{output}.last(Channels), Expected));
     stream->ProcessAudioOutAndRender(next, TargetSampleCount);
     CHECK(stream->GetExpectedPlayedSampleCount() == TargetSampleCount * 6 + FirstFrames);
+}
+
+TEST_CASE("Audio output rebuilds its cushion after the guest was late", "[audio_core]") {
+    using AudioCore::Sink::FramesToQueue;
+    constexpr u32 Owed = 240;
+    constexpr u32 DeviceFrames = 480;
+    constexpr u32 Cushion = Owed * 4;
+    CHECK(FramesToQueue(Owed, Cushion, Cushion) == Owed);
+    CHECK(FramesToQueue(Owed, Cushion * 2, Cushion) == Owed);
+    CHECK(FramesToQueue(Owed, 0, Cushion) == Cushion);
+
+    Core::System system;
+    auto stream = std::make_unique<TestOutputStream>(system);
+    const auto queue = [&stream](u32 frames) {
+        std::vector<s16> samples(frames * 2, 1000);
+        SinkBuffer buffer{.frames = frames};
+        stream->AppendBuffer(buffer, samples);
+    };
+    const auto play = [&stream] {
+        std::vector<s16> output(DeviceFrames * 2);
+        const bool full = stream->GetQueuedFrames() >= DeviceFrames;
+        stream->ProcessAudioOutAndRender(output, DeviceFrames);
+        return full;
+    };
+    queue(Cushion);
+    CHECK(stream->GetQueuedFrames() == Cushion);
+    CHECK(play());
+    CHECK(play());
+    CHECK_FALSE(play());
+    CHECK(stream->GetQueuedFrames() == 0);
+
+    u32 most = 0;
+    for (u32 tick = 0; tick < 200; ++tick) {
+        queue(FramesToQueue(Owed, stream->GetQueuedFrames(), Cushion));
+        most = (std::max)(most, stream->GetQueuedFrames());
+        CHECK(stream->GetQueuedFrames() >= Cushion);
+        if (tick % 2 == 1) {
+            CHECK(play());
+        }
+    }
+    CHECK(most <= Cushion + DeviceFrames);
 }
 
 TEST_CASE("Audio output delay stays short after the device stalls", "[audio_core]") {

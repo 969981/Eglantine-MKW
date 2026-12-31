@@ -22,10 +22,10 @@ void main() {
     if (id.x >= int(p.dispatch_size.x) || id.y >= int(p.dispatch_size.y)) {
         return;
     }
-    const vec2 scale = vec2(p.source_size) / vec2(p.destination_size);
     const ivec2 last = p.source_origin + p.source_size - ivec2(1);
     vec4 value;
     if (p.linear_filter != 0u) {
+        const vec2 scale = vec2(p.source_size) / vec2(p.destination_size);
         const vec2 position = clamp((vec2(id.xy) + vec2(0.5)) * scale - vec2(0.5),
                                     vec2(0.0), vec2(p.source_size - ivec2(1)));
         const ivec2 base = ivec2(floor(position));
@@ -40,7 +40,8 @@ void main() {
         const vec4 v11 = texelFetch(source_image, ivec3(p11, id.z), 0);
         value = mix(mix(v00, v10, fraction.x), mix(v01, v11, fraction.x), fraction.y);
     } else {
-        const ivec2 offset = ivec2(floor((vec2(id.xy) + vec2(0.5)) * scale));
+        const ivec2 offset = ivec2((2u * uvec2(id.xy) + 1u) * uvec2(p.source_size) /
+                                   (2u * uvec2(p.destination_size)));
         const ivec2 coord = clamp(p.source_origin + offset, p.source_origin, last);
         value = texelFetch(source_image, ivec3(coord, id.z), 0);
     }

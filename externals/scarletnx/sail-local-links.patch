@@ -5,7 +5,7 @@ diff --git a/src/common/cpu/recompiler/snx_recompiler.h b/src/common/cpu/recompi
  SNX_RECOMPILER_API void snx_recompiler_set_live_code(struct snx_recompiler* r, int enabled);
  /* Route calls between recompiled functions through CPU.disp so code invalidation can retire callees safely */
  SNX_RECOMPILER_API void snx_recompiler_set_hook_direct_calls(struct snx_recompiler* r, int enabled);
-+/* With direct call hooks enabled, allow guarded links inside a snx_recompile_from batch.
++/* With direct call hooks enabled, allow guarded links inside a recompiled batch.
 +   The caller must not install replacement functions inside the batch through CPU.disp. */
 +SNX_RECOMPILER_API void snx_recompiler_set_local_links(struct snx_recompiler* r, int enabled);
  /* Progress lines on stdout, as the scarletnx command prints them; off by default */
@@ -85,7 +85,7 @@ diff --git a/src/common/cpu/recompiler/library.c b/src/common/cpu/recompiler/lib
      m->hook_direct_calls = codegen->hook_direct_calls;
 +    /* Keep the invalidation map and stale bytes. Only fixed calls to other functions
 +       discovered together may bypass dispatch. Singletons keep their old cache key. */
-+    if (incremental && r->local_links && m->hook_direct_calls && codegen->function_count > 1) {
++    if (r->local_links && m->hook_direct_calls && codegen->function_count > 1) {
 +        codegen->guarded_links = 1;
 +        codegen->hook_direct_calls = 0;
 +    }

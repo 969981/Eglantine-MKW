@@ -44,6 +44,7 @@ constexpr s32 NVN_FORMAT_R8 = 0x01;
 constexpr s32 NVN_FORMAT_RGBA8 = 0x25;
 constexpr s32 NVN_FORMAT_BPTC_UNORM = 0x4D;
 constexpr s32 NVN_FORMAT_ASTC_4x4 = 0x79;
+constexpr s32 NVN_FORMAT_ASTC_6x6 = 0x7D;
 constexpr s32 NVN_FORMAT_ASTC_8x8 = 0x80;
 constexpr s32 FLAG_LINEAR = 0x10;
 constexpr s32 FLAG_SPARSE = 0x20;
@@ -479,7 +480,7 @@ TEST_CASE("nvn hle texture: the replay lays textures out in the size the SDK rep
                                                     {1024, 1024, 1},
                                                     {1280, 25, 5},
                                                     {1920, 1080, 3}}};
-    for (const s32 flags : {0, FLAG_SPARSE}) {
+    for (const s32 flags : {0, FLAG_SPARSE, 0x200, 0x2000, 0x2200, FLAG_SPARSE | 0x2000}) {
         for (const s32 target : {NVN_TARGET_2D, NVN_TARGET_2D_ARRAY, NVN_TARGET_CUBEMAP, NVN_TARGET_3D}) {
             for (const s32 format : formats) {
                 for (const auto& [width, height, depth] : sizes) {
@@ -497,6 +498,39 @@ TEST_CASE("nvn hle texture: the replay lays textures out in the size the SDK rep
                         CHECK(layout.size == reported);
                     }
                 }
+            }
+        }
+    }
+}
+
+TEST_CASE("nvn hle texture: a single GOB layout keeps every level at the SDK's offset", "[nvn]") {
+    Rig rig;
+    constexpr s32 SingleGob = Vulkan::Nvn::TexFlag::SingleGobLayout;
+    const TexSpec atlas{.format = 0x86, .flags = SingleGob, .width = 2048, .height = 1024};
+    REQUIRE(Vulkan::Nvn::FormatBlockInfo(atlas.format).width == 12);
+    CHECK(Vulkan::Nvn::ComputeTextureLayout(LayoutOf(atlas)).tile_h == 0);
+    CHECK(Vulkan::Nvn::ComputeTextureLayout(LayoutOf(atlas)).size == 43 * 11 * 0x200);
+
+    for (const s32 format : {0x01, 0x25, 0x2E, 0x45, NVN_FORMAT_BPTC_UNORM, NVN_FORMAT_ASTC_4x4,
+                             NVN_FORMAT_ASTC_8x8, 0x86}) {
+        for (const auto& [width, height] : {std::array{2048, 1024}, std::array{1024, 1024},
+                                            std::array{512, 512}, std::array{300, 200},
+                                            std::array{128, 128}, std::array{32, 32}}) {
+            const TexSpec spec{.format = format, .flags = SingleGob, .width = width,
+                               .height = height, .levels = 6};
+            const auto desc = LayoutOf(spec);
+            for (u32 level = 1; level < 6; ++level) {
+                TexSpec shorter = spec;
+                shorter.levels = static_cast<s32>(level);
+                Build(rig, BUILDER, shorter);
+                CAPTURE(format, width, height, level);
+                CHECK(Vulkan::Nvn::TextureLevelOffset(desc, level) ==
+                      rig.Call("nvnTextureBuilderGetStorageSize", {I(BUILDER)}));
+                u32 tile_h = 1;
+                u32 tile_d = 1;
+                Vulkan::Nvn::TextureLevelTiles(desc, level, tile_h, tile_d);
+                CHECK(tile_h == 0);
+                CHECK(tile_d == 0);
             }
         }
     }
@@ -825,6 +859,83 @@ TEST_CASE("nvn hle texture: texel access tells the replay which guest bytes it w
         rig.Call("nvnTextureWriteTexels", {I(TEXTURE), I(0), I(REGION), I(DATA)});
         CHECK(rig.sink.host_writes.empty());
     }
+}
+
+TEST_CASE("nvn hle texture: only complete compressed mip writes waive readback",
+          "[nvn][compressed-mip-write]") {
+    Rig rig;
+    MakePool(rig);
+    const TexSpec spec{.format = NVN_FORMAT_ASTC_4x4, .width = 32, .height = 32, .levels = 2};
+    REQUIRE(MakeTexture(rig, TEXTURE, BUILDER, spec, 0x2000) == 1);
+    const auto layout = Vulkan::Nvn::ComputeTextureLayout(LayoutOf(spec));
+    const u64 mip = Vulkan::Nvn::TextureLevelOffset(LayoutOf(spec), 1);
+    const u64 storage = Rig::STORAGE + 0x2000;
+    REQUIRE(layout.size >= mip + 256);
+    Fill(rig, storage, layout.size, 0xBC);
+    Fill(rig, DATA, 256, 0x4A);
+    rig.Call("nvnTextureViewSetDefaults", {I(VIEW)});
+    rig.Call("nvnTextureViewSetLevels", {I(VIEW), I(1), I(1)});
+    rig.memory.Put(REGION, std::array<s32, 6>{0, 0, 0, 16, 16, 1});
+
+    SECTION("a complete second mip preserves level zero and GOB padding") {
+        rig.Call("nvnTextureWriteTexels", {I(TEXTURE), I(VIEW), I(REGION), I(DATA)});
+        CHECK(rig.sink.flush_masks == std::vector<u32>{2});
+        CHECK(rig.sink.written_masks == std::vector<u32>{2});
+        CHECK(Bytes(rig, storage, mip) == std::vector<u8>(mip, 0xBC));
+        const auto bytes = Bytes(rig, storage + mip, layout.size - mip);
+        CHECK(std::ranges::count(bytes, 0x4A) == 256);
+        CHECK(std::ranges::count(bytes, 0xBC) == static_cast<s64>(bytes.size()) - 256);
+    }
+    SECTION("a partial write needs the other blocks") {
+        rig.memory.Put(REGION, std::array<s32, 6>{0, 0, 0, 12, 16, 1});
+        rig.Call("nvnTextureWriteTexels", {I(TEXTURE), I(VIEW), I(REGION), I(DATA)});
+        CHECK(rig.sink.flush_masks == std::vector<u32>{0});
+        CHECK(rig.sink.written_masks == std::vector<u32>{0});
+    }
+    SECTION("a source in the same storage needs the old contents") {
+        rig.Call("nvnTextureWriteTexels", {I(TEXTURE), I(VIEW), I(REGION), I(storage)});
+        CHECK(rig.sink.flush_masks == std::vector<u32>{0});
+    }
+    SECTION("a read always needs the old contents") {
+        rig.Call("nvnTextureReadTexels", {I(TEXTURE), I(VIEW), I(REGION), I(DATA)});
+        CHECK(rig.sink.flush_masks == std::vector<u32>{0});
+        CHECK(rig.sink.written_masks.empty());
+    }
+}
+
+TEST_CASE("nvn hle texture: strided ASTC writes protect adjacent mips and partial edge blocks",
+          "[nvn][compressed-mip-write]") {
+    Rig rig;
+    MakePool(rig);
+    const TexSpec spec{.format = NVN_FORMAT_ASTC_6x6, .width = 128, .height = 128, .levels = 8};
+    REQUIRE(MakeTexture(rig, TEXTURE, BUILDER, spec, 0x2000) == 1);
+    const auto desc = LayoutOf(spec);
+    const auto layout = Vulkan::Nvn::ComputeTextureLayout(desc);
+    const u64 begin = Vulkan::Nvn::TextureLevelOffset(desc, 1);
+    const u64 end = Vulkan::Nvn::TextureLevelOffset(desc, 2);
+    const u64 storage = Rig::STORAGE + 0x2000;
+    constexpr u32 ROWS = 11;
+    constexpr u32 BYTES = ROWS * 16;
+    constexpr u32 PITCH = BYTES + 16;
+    REQUIRE(end >= begin + ROWS * BYTES);
+    REQUIRE(layout.size > end);
+    Fill(rig, storage, layout.size, 0xBC);
+    Fill(rig, DATA, ROWS * PITCH, 0xEE);
+    for (u32 row = 0; row < ROWS; ++row) {
+        Fill(rig, DATA + row * PITCH, BYTES, 0x4A);
+    }
+    rig.Call("nvnTextureViewSetDefaults", {I(VIEW)});
+    rig.Call("nvnTextureViewSetLevels", {I(VIEW), I(1), I(1)});
+    rig.memory.Put(REGION, std::array<s32, 6>{0, 0, 0, 64, 64, 1});
+    rig.Call("nvnTextureWriteTexelsStrided",
+             {I(TEXTURE), I(VIEW), I(REGION), I(DATA), I(PITCH), I(0)});
+    CHECK(rig.sink.flush_masks == std::vector<u32>{2});
+    CHECK(rig.sink.written_masks == std::vector<u32>{2});
+    CHECK(Bytes(rig, storage, begin) == std::vector<u8>(begin, 0xBC));
+    const auto bytes = Bytes(rig, storage + begin, end - begin);
+    CHECK(std::ranges::count(bytes, 0x4A) == ROWS * BYTES);
+    CHECK(std::ranges::count(bytes, 0xBC) == static_cast<s64>(bytes.size()) - ROWS * BYTES);
+    CHECK(Bytes(rig, storage + end, layout.size - end) == std::vector<u8>(layout.size - end, 0xBC));
 }
 
 TEST_CASE("nvn hle texture: WriteTexels and ReadTexels on a block-linear texture", "[nvn]") {

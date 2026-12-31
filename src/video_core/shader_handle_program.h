@@ -65,7 +65,7 @@ void EvaluateTextureHandles(const Shader::Info& info, u32 program, Memory& gpu_m
     };
     std::array<CbufWord, 16> words;
     size_t num_words{};
-    std::array<GPUVAddr, Shader::Info::MAX_SSBOS> bases{};
+    std::array<GPUVAddr, Shader::Info::MAX_SSBOS> bases;
     u64 known_bases{};
     const auto read_cbuf = [&](u32 index, u32 offset) -> u32 {
         for (size_t word = 0; word < num_words; ++word) {
@@ -96,6 +96,110 @@ void EvaluateTextureHandles(const Shader::Info& info, u32 program, Memory& gpu_m
                                                       read_storage, element)
                             .value_or(0U));
     }
+}
+
+struct HandleProgramSnapshot {
+    struct CbufInput {
+        u32 index;
+        GPUVAddr address;
+    };
+    struct MemoryInput {
+        GPUVAddr address;
+        const u8* pointer;
+        u64 value;
+        u8 size;
+    };
+    std::vector<CbufInput> cbufs;
+    std::vector<MemoryInput> memory;
+    u32 value{};
+    bool valid{};
+};
+
+template <typename Memory>
+[[nodiscard]] const u8* HandleProgramHostPointer(Memory& memory, GPUVAddr address,
+                                                 size_t size) noexcept {
+    if constexpr (requires { memory.GetPointer(address); }) {
+        constexpr GPUVAddr PageSize = 0x1000;
+        const GPUVAddr offset = address & (PageSize - 1);
+        if (offset + size <= PageSize) {
+            return static_cast<const u8*>(memory.GetPointer(address));
+        }
+    }
+    return nullptr;
+}
+
+namespace handle_program_detail {
+
+template <typename Memory>
+struct HandleProgramRecordingMemory {
+    Memory& memory;
+    std::vector<HandleProgramSnapshot::MemoryInput>& memory_inputs;
+
+    template <typename T>
+    T Read(GPUVAddr address) const {
+        const T value = memory.template Read<T>(address);
+        memory_inputs.push_back({
+            .address = address,
+            .pointer = HandleProgramHostPointer(memory, address, sizeof(T)),
+            .value = static_cast<u64>(value),
+            .size = static_cast<u8>(sizeof(T)),
+        });
+        return value;
+    }
+};
+
+}
+
+template <typename Memory, typename CbufAddress>
+[[nodiscard]] HandleProgramSnapshot RecordHandleProgram(const Shader::Info& info, u32 program,
+                                                        Memory& memory, CbufAddress&& cbuf_address,
+                                                        u64 storage_alignment, u32 element = 0) {
+    HandleProgramSnapshot snapshot;
+    handle_program_detail::HandleProgramRecordingMemory<Memory> recording{memory,
+                                                                          snapshot.memory};
+    snapshot.value = EvaluateTextureHandle(
+        info, program, recording,
+        [&](u32 index) -> GPUVAddr {
+            const GPUVAddr address = cbuf_address(index);
+            snapshot.cbufs.push_back({index, address});
+            return address;
+        },
+        storage_alignment, element);
+    snapshot.valid = true;
+    return snapshot;
+}
+
+template <typename Memory, typename CbufAddress>
+[[nodiscard]] bool HandleProgramSnapshotMatches(const HandleProgramSnapshot& snapshot,
+                                                Memory& memory, CbufAddress&& cbuf_address) {
+    if (!snapshot.valid) {
+        return false;
+    }
+    for (const auto& cbuf : snapshot.cbufs) {
+        if (cbuf_address(cbuf.index) != cbuf.address) {
+            return false;
+        }
+    }
+    for (const auto& input : snapshot.memory) {
+        u64 value{};
+        if (input.pointer != nullptr) {
+            if (input.size == sizeof(u32)) {
+                u32 word{};
+                std::memcpy(&word, input.pointer, sizeof(word));
+                value = word;
+            } else {
+                std::memcpy(&value, input.pointer, sizeof(value));
+            }
+        } else if (input.size == sizeof(u32)) {
+            value = memory.template Read<u32>(input.address);
+        } else {
+            value = memory.template Read<u64>(input.address);
+        }
+        if (value != input.value) {
+            return false;
+        }
+    }
+    return true;
 }
 
 class TextureHandleCache {

@@ -29,19 +29,19 @@ constexpr u8 RENDER_TARGET_SWIZZLE = (std::numeric_limits<u8>::max)();
 
 }
 
-ImageViewInfo::ImageViewInfo(const TICEntry& config, s32 base_layer) noexcept
+ImageViewInfo::ImageViewInfo(const TICEntry& config, SubresourceBase base) noexcept
     : format{PixelFormatFromTIC(config)},
       x_source{CastSwizzle(config.x_source)},
       y_source{CastSwizzle(config.y_source)},
       z_source{CastSwizzle(config.z_source)},
       w_source{CastSwizzle(config.w_source)} {
     range.base = SubresourceBase{
-        .level = static_cast<s32>(config.res_min_mip_level),
-        .layer = base_layer,
+        .level = base.level + static_cast<s32>(config.res_min_mip_level),
+        .layer = base.layer,
     };
     range.extent.levels = config.res_max_mip_level - config.res_min_mip_level + 1;
     TextureType tex_type = config.texture_type;
-    if (config.Depth() > 1 || base_layer != 0) {
+    if (config.Depth() > 1 || base.layer != 0) {
         switch (tex_type) {
         case TextureType::Texture1D:
             tex_type = TextureType::Texture1DArray;

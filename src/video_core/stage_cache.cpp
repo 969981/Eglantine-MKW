@@ -15,6 +15,7 @@
 #include "common/cityhash.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/switches.h"
 #include "shader_recompiler/exception.h"
 #include "video_core/stage_cache.h"
 
@@ -147,7 +148,7 @@ void StageCache::Recorder::Dump(u64 pipeline_hash, u64 shader_hash) {
 }
 
 StageCache::StageCache() {
-    const char* const value = std::getenv("EDEN_NX2_STAGE_CACHE");
+    const char* const value = Common::Switch::Get("EDEN_NX2_STAGE_CACHE");
     enabled = value == nullptr || value[0] != '0';
     verify = enabled && value != nullptr && std::string_view{value} == "verify";
     if (verify) {
@@ -460,6 +461,7 @@ std::vector<u8> StageCache::RuntimeKey(const Shader::RuntimeInfo& info,
     }
     writer.Put(info.convert_depth_mode);
     writer.Put(info.force_early_z);
+    writer.Put(info.alpha_to_coverage);
     writer.Put(info.fragment_depth_clamp_range);
     writer.Put(info.use_array_instance_id);
     writer.Put(info.tess_primitive);
@@ -474,7 +476,6 @@ std::vector<u8> StageCache::RuntimeKey(const Shader::RuntimeInfo& info,
     writer.Put(info.alpha_test_reference_offset.has_value());
     writer.Put(info.alpha_test_reference_offset.value_or(0));
     writer.Put(info.y_negate);
-    writer.Put(info.glasm_use_storage_buffers);
     writer.Put(info.xfb_count);
     for (u32 index = 0; index < info.xfb_count && index < info.xfb_varyings.size(); ++index) {
         const auto& varying = info.xfb_varyings[index];

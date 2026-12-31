@@ -15,6 +15,14 @@
 
 namespace VideoCommon::Nvn {
 
+[[nodiscard]] constexpr u32 GuestSamplerWord(u32 word, u32 base) noexcept {
+    const u32 id = word >> 20;
+    if (id == 0) {
+        return word;
+    }
+    return id > base ? SeparateSamplerWord(id - base) : 0;
+}
+
 struct HandleProgramBuffer {
     u64 address{};
     u64 size{};
@@ -62,7 +70,12 @@ template <typename ReadUniform, typename Storage, typename ReadMemory>
             }
             return read_memory(base + offset).value_or(0);
         },
-        element);
+        element, [&](u64 address) -> std::optional<u32> {
+            if (address == 0 || address > ~u64{0} - (sizeof(u32) - 1)) {
+                return std::nullopt;
+            }
+            return read_memory(address);
+        });
 }
 
 }

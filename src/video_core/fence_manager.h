@@ -23,13 +23,17 @@
 #include <queue>
 
 #include "common/common_types.h"
+#include "common/core_pinning.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/switches.h"
 #include "common/thread.h"
 #include "video_core/delayed_destruction_ring.h"
 #include "video_core/gpu.h"
+#include "video_core/gpu_split.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/syncpoint_manager.h"
+#include "video_core/nx2.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/rasterizer_interface.h"
@@ -75,9 +79,18 @@ public:
         SignalFence(std::move(do_nothing));
     }
 
+    static std::function<void()> TrackFencedOperation(std::function<void()>&& func) {
+        Tegra::g_nx2_async_reports_pending.fetch_add(1, std::memory_order_release);
+        return [operation = std::move(func)]() mutable {
+            operation();
+            Tegra::g_nx2_async_reports_pending.fetch_sub(1, std::memory_order_release);
+        };
+    }
+
     void SyncOperation(std::function<void()>&& func) {
         std::scoped_lock lock{uncommitted_guard};
-        uncommitted_operations.emplace_back(std::move(func));
+        uncommitted_operations.emplace_back(TrackFencedOperation(std::move(func)));
+        HoldUncommitted();
     }
 
     void SignalFence(std::function<void()>&& func, bool force_completion = false) {
@@ -96,17 +109,58 @@ public:
         skipped_fences = 0;
         should_flush |= force_completion || query_cache.HasUncommittedFlushes();
         query_cache.CommitAsyncFlushes();
+        if constexpr (can_async_check) {
+            if (delay_fence && !should_flush && committed_flushes == 0) {
+                OperationList inline_ops;
+                VideoCommon::GpuSplit::FencedHold inline_hold;
+                bool inline_ok = false;
+                {
+                    std::scoped_lock lock{guard};
+                    if (fences.empty() && fence_thread_waiting) {
+                        std::scoped_lock ulock{uncommitted_guard};
+                        inline_ops = std::move(uncommitted_operations);
+                        inline_hold = std::move(uncommitted_hold);
+                        if (!operation_lists.empty()) {
+                            uncommitted_operations = std::move(operation_lists.back());
+                            operation_lists.pop_back();
+                        } else {
+                            uncommitted_operations = OperationList{};
+                            uncommitted_operations.reserve(64);
+                        }
+                        inline_ok = true;
+                    }
+                }
+                if (inline_ok) {
+                    VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
+                    query_cache.PopAsyncFlushes();
+                    for (auto& operation : inline_ops) {
+                        operation();
+                    }
+                    func();
+                    inline_hold.Release();
+                    VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
+                    if (inline_ops.capacity() != 0) {
+                        inline_ops.clear();
+                        std::scoped_lock ulock{uncommitted_guard};
+                        RecycleOperations(std::move(inline_ops));
+                    }
+                    rasterizer.InvalidateGPUCache();
+                    return;
+                }
+            }
+        }
         TFence new_fence = CreateFence(!should_flush);
         if constexpr (can_async_check) {
             guard.lock();
         }
-        const bool queue_was_empty = fences.empty();
         {
             std::scoped_lock lock{uncommitted_guard};
             if (delay_fence) {
-                uncommitted_operations.emplace_back(std::move(func));
+                uncommitted_operations.emplace_back(TrackFencedOperation(std::move(func)));
+                HoldUncommitted();
             }
             pending_operations.emplace_back(std::move(uncommitted_operations));
+            pending_holds.emplace_back(std::move(uncommitted_hold));
             uncommitted_operations.clear();
             if (ReuseOperationLists() && !operation_lists.empty()) {
                 uncommitted_operations = std::move(operation_lists.back());
@@ -125,11 +179,9 @@ public:
             rasterizer.FlushCommands();
         }
         if constexpr (can_async_check) {
+            const bool wake = fence_thread_waiting;
             guard.unlock();
-            static constexpr bool notify_empty = true;
-            if (!notify_empty) {
-                cv.notify_all();
-            } else if (queue_was_empty) {
+            if (wake) {
                 cv.notify_one();
             }
         }
@@ -144,6 +196,40 @@ public:
         syncpoint_manager.IncrementGuest(value);
         std::function<void()> func([this, value] { syncpoint_manager.IncrementHost(value); });
         SignalFence(std::move(func));
+    }
+
+    void KickPendingFences() {
+        if constexpr (!can_async_check) {
+            TryReleasePendingFences<false>();
+            return;
+        }
+        bool has_uncommitted = false;
+        {
+            std::scoped_lock lock{uncommitted_guard};
+            has_uncommitted = !uncommitted_operations.empty();
+        }
+        bool has_flushes = query_cache.HasUncommittedFlushes();
+        if (!has_flushes) {
+            std::scoped_lock lock{texture_cache.mutex};
+            has_flushes = texture_cache.HasUncommittedFlushes() ||
+                          texture_cache.HasAsyncFlushWork();
+        }
+        if (!has_flushes) {
+            std::scoped_lock lock{buffer_cache.mutex};
+            has_flushes = buffer_cache.HasUncommittedFlushes();
+        }
+        if (has_uncommitted || has_flushes) {
+            SignalFence([] {});
+        }
+        SubmitDeferred();
+        bool wake = false;
+        {
+            std::scoped_lock lock{guard};
+            wake = !fences.empty() && fence_thread_waiting;
+        }
+        if (wake) {
+            cv.notify_one();
+        }
     }
 
     void WaitPendingFences([[maybe_unused]] bool force) {
@@ -241,9 +327,12 @@ private:
             pending_flushes.pop_front();
             auto operations = std::move(pending_operations.front());
             pending_operations.pop_front();
+            auto hold = std::move(pending_holds.front());
+            pending_holds.pop_front();
             for (auto& operation : operations) {
                 operation();
             }
+            hold.Release();
             if (ReuseOperationLists()) {
                 operations.clear();
                 RecycleOperations(std::move(operations));
@@ -260,29 +349,36 @@ private:
         Common::SetCurrentThreadName("GPUFencingThread");
         Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
         Common::SetCurrentThreadToPerformanceCores();
+        Common::PinCurrentThread(Common::PinnedRole::GpuWorker);
 
         static const size_t MaxBatch = [] {
-            const char* value = std::getenv("EDEN_NX2_FENCE_BATCH");
+            const char* value = Common::Switch::Get("EDEN_NX2_FENCE_BATCH");
             return value != nullptr && value[0] == '0' ? size_t{1} : size_t{64};
         }();
         struct Released {
             TFence fence;
             OperationList operations;
+            VideoCommon::GpuSplit::FencedHold hold;
             u8 flushes;
         };
         std::vector<Released> batch;
         batch.reserve(MaxBatch);
         const auto take_front = [&] {
             batch.push_back({std::move(fences.front()), std::move(pending_operations.front()),
-                             pending_flushes.front()});
+                             std::move(pending_holds.front()), pending_flushes.front()});
             fences.pop();
             pending_operations.pop_front();
+            pending_holds.pop_front();
             pending_flushes.pop_front();
         };
         while (!stop_token.stop_requested()) {
             {
                 std::unique_lock lock(guard);
-                cv.wait(lock, [&] { return stop_token.stop_requested() || !fences.empty(); });
+                cv.wait(lock, [&] {
+                    fence_thread_waiting = !stop_token.stop_requested() && fences.empty();
+                    return !fence_thread_waiting;
+                });
+                fence_thread_waiting = false;
                 if (stop_token.stop_requested()) [[unlikely]] {
                     return;
                 }
@@ -330,6 +426,7 @@ private:
                 for (auto& operation : released.operations) {
                     operation();
                 }
+                released.hold.Release();
                 if (ReuseOperationLists()) {
                     released.operations.clear();
                 }
@@ -338,7 +435,7 @@ private:
                 VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
             }
             if (ReuseOperationLists()) {
-                std::scoped_lock lock{guard};
+                std::scoped_lock lock{uncommitted_guard};
                 for (Released& released : batch) {
                     RecycleOperations(std::move(released.operations));
                 }
@@ -426,6 +523,10 @@ private:
         }
     }
 
+    void HoldUncommitted() {
+        VideoCommon::GpuSplit::Get().TrackFencedWrite(uncommitted_hold);
+    }
+
     static bool ReuseOperationLists() {
         static constexpr bool enabled = true;
         return enabled;
@@ -442,6 +543,8 @@ private:
     OperationList uncommitted_operations;
     std::vector<OperationList> operation_lists;
     std::deque<OperationList> pending_operations;
+    VideoCommon::GpuSplit::FencedHold uncommitted_hold;
+    std::deque<VideoCommon::GpuSplit::FencedHold> pending_holds;
     std::deque<u8> pending_flushes;
     u32 skipped_fences{};
 
@@ -449,6 +552,7 @@ private:
     std::mutex ring_guard;
     std::mutex uncommitted_guard;
     std::condition_variable cv;
+    bool fence_thread_waiting{};
 
     std::jthread fence_thread;
 

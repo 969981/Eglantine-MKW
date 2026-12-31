@@ -403,6 +403,9 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, Id vertex) {
     case IR::Attribute::BaseVertex:
         return ctx.OpBitcast(ctx.F32[1], ctx.OpLoad(ctx.U32[1], ctx.base_vertex));
     case IR::Attribute::DrawID:
+        if (ctx.runtime_info.mesh_as_compute) {
+            return ctx.f32_zero_value;
+        }
         return ctx.OpBitcast(ctx.F32[1], ctx.OpLoad(ctx.U32[1], ctx.draw_index));
     case IR::Attribute::FrontFace:
         return ctx.OpSelect(ctx.F32[1], ctx.OpLoad(ctx.U1, ctx.front_face),
@@ -451,6 +454,9 @@ Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, Id) {
     case IR::Attribute::BaseVertex:
         return ctx.OpLoad(ctx.U32[1], ctx.base_vertex);
     case IR::Attribute::DrawID:
+        if (ctx.runtime_info.mesh_as_compute) {
+            return ctx.u32_zero_value;
+        }
         return ctx.OpLoad(ctx.U32[1], ctx.draw_index);
     default:
         throw NotImplementedException("Read U32 attribute {}", attr);

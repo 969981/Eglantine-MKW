@@ -3,11 +3,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <tuple>
@@ -15,6 +17,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "common/frame_stats.h"
 #include "common/literals.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -26,6 +29,8 @@
 #include "video_core/nvn/sink.h"
 #include "video_core/renderer_vulkan/nvn/nvn_compute_chain.h"
 #include "video_core/renderer_vulkan/nvn/nvn_context.h"
+#include "video_core/renderer_vulkan/nvn/nvn_fsr3_gpu.h"
+#include "video_core/renderer_vulkan/nvn/nvn_rescale.h"
 #include "video_core/upscaler.h"
 
 namespace {
@@ -43,8 +48,12 @@ using VideoCore::Upscaler::DlaaRequestStage;
 using VideoCore::Upscaler::GameRect;
 using VideoCore::Upscaler::Rect;
 
+constexpr u32 NVN_FORMAT_R32F = 0x0A;
+constexpr u32 NVN_FORMAT_RG16F = 0x11;
 constexpr u32 NVN_FORMAT_RGBA8 = 0x25;
 constexpr u32 NVN_FORMAT_RGBA8_SRGB = 0x37;
+constexpr u32 NVN_FORMAT_RGB10A2 = 0x3D;
+constexpr u32 NVN_FORMAT_R11G11B10F = 0x3F;
 constexpr u32 POOL_CPU_NO_ACCESS = 1;
 constexpr u32 POOL_CPU_CACHED = 4;
 constexpr u64 TEXTURE_POOL_VA = 0x1000'0000;
@@ -355,6 +364,46 @@ u8 LinearByte(u8 srgb) {
 
 }
 
+TEST_CASE("NVN upscale: scaled temporal inputs use guest clipping offsets",
+          "[nvn][upscale][temporal-offset]") {
+    using VideoCore::Upscaler::ClipUpscaleRects;
+    constexpr Vulkan::Nvn::Rescale::Factor factor{.up = 2};
+    constexpr GameRect input{8, 3, 8, 8};
+
+    SECTION("an inset without clipping applies the scale once") {
+        const auto rects = ClipUpscaleRects(input, {0, 0, 16, 16}, 32, 32, 32, 32);
+        REQUIRE(rects);
+        REQUIRE_FALSE(rects->clipped);
+        const auto [dx, dy] = rects->InputOffset(input);
+        CHECK(dx == 0);
+        CHECK(dy == 0);
+        CHECK(factor.ScaleEdge(8 + dx, false) == 16);
+        CHECK(factor.ScaleEdge(3 + dy, false) == 6);
+    }
+    SECTION("output clipping shifts each auxiliary image from its own base") {
+        const auto rects = ClipUpscaleRects(input, {-4, -6, 16, 16}, 32, 32, 32, 32);
+        REQUIRE(rects);
+        REQUIRE(rects->clipped);
+        CHECK(RectEq(rects->input, Rect{10, 6, 6, 5}));
+        CHECK(RectEq(rects->output, Rect{0, 0, 12, 10}));
+        const auto [dx, dy] = rects->InputOffset(input);
+        CHECK(dx == 2);
+        CHECK(dy == 3);
+        CHECK(factor.ScaleEdge(7 + dx, false) == 18);
+        CHECK(factor.ScaleEdge(2 + dy, false) == 10);
+    }
+    SECTION("negative input origins keep their clipped distance") {
+        constexpr GameRect negative{-2, 3, 8, 8};
+        const auto rects = ClipUpscaleRects(negative, {0, 0, 16, 16}, 32, 32, 32, 32);
+        REQUIRE(rects);
+        CHECK(RectEq(rects->input, Rect{0, 3, 6, 8}));
+        const auto [dx, dy] = rects->InputOffset(negative);
+        CHECK(dx == 2);
+        CHECK(dy == 0);
+        CHECK(factor.ScaleEdge(2 + dx, false) == 8);
+    }
+}
+
 TEST_CASE("NVN upscale: rectangle clipping keeps the visible input and output rectangles",
           "[nvn][upscale]") {
     const auto identity = VideoCore::Upscaler::ClipUpscaleRects(
@@ -395,6 +444,42 @@ TEST_CASE("NVN upscale: rectangle clipping keeps the visible input and output re
         GameRect{0, 0, std::int64_t{INT32_MAX} + 1, 8}, GameRect{0, 0, 8, 8}, 8, 8, 8, 8));
     CHECK_FALSE(VideoCore::Upscaler::ClipUpscaleRects(GameRect{8, 0, 8, 8},
                                                       GameRect{0, 0, 8, 8}, 8, 8, 8, 8));
+}
+
+TEST_CASE("NVN upscale: route temporal inputs according to available backends", "[nvn][upscale]") {
+    using Settings::Upscaler;
+    using VideoCore::Upscaler::NvnUpscaleInputs;
+    using VideoCore::Upscaler::SelectNvnUpscale;
+    constexpr NvnUpscaleInputs temporal{.temporal = true, .dlss_available = true};
+    for (const auto mode : {Upscaler::Auto, Upscaler::Game, Upscaler::Dlss}) {
+        const auto dlss = SelectNvnUpscale(mode, temporal);
+        CHECK(dlss.backend == Backend::Dlss);
+        CHECK(dlss.allow_fsr3);
+        auto native = temporal;
+        native.native_size = true;
+        CHECK(SelectNvnUpscale(mode, native).backend == Backend::Dlaa);
+        for (const bool same_size : {true, false}) {
+            const auto fsr =
+                SelectNvnUpscale(mode, {.temporal = true, .native_size = same_size});
+            CHECK(fsr.backend == Backend::Fsr);
+            CHECK(fsr.allow_fsr3);
+        }
+        const auto spatial = SelectNvnUpscale(mode, {.dlss_available = true});
+        CHECK(spatial.backend == Backend::Fsr);
+        CHECK_FALSE(spatial.allow_fsr3);
+    }
+    const auto forced = SelectNvnUpscale(Upscaler::Fsr, temporal);
+    CHECK(forced.backend == Backend::Fsr);
+    CHECK(forced.allow_fsr3);
+    CHECK(SelectNvnUpscale(Upscaler::Dlaa, temporal).backend == Backend::Dlaa);
+    const auto linear = SelectNvnUpscale(Upscaler::Bilinear, temporal);
+    CHECK(linear.backend == Backend::Bilinear);
+    CHECK_FALSE(linear.allow_fsr3);
+    auto legacy = temporal;
+    legacy.fsr1_only = true;
+    const auto fsr1 = SelectNvnUpscale(Upscaler::Auto, legacy);
+    CHECK(fsr1.backend == Backend::Fsr);
+    CHECK_FALSE(fsr1.allow_fsr3);
 }
 
 TEST_CASE("NVN upscale: DLAA request staging and promotion boundary rules", "[nvn][upscale]") {
@@ -722,6 +807,185 @@ TEST_CASE("NVN upscale: EvaluateDlss rejects an empty rectangle without touching
     CHECK(stats.ops_unsupported == 0);
 }
 
+TEST_CASE("NVN temporal upscale preserves HDR through the requested output view",
+          "[nvn][upscale][fsr3]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan || !Vulkan::Nvn::Fsr3Gpu::Supported(*vulkan->device)) {
+        SKIP("FSR 3.1 requires a supported Vulkan device");
+    }
+    bool alias{};
+    SECTION("native R11G11B10F output") {}
+    SECTION("R11G11B10F view over RGB10A2 storage") {
+        alias = true;
+    }
+
+    const auto saved_upscaler = Settings::values.upscaler.GetValue();
+    const auto saved_sharpening = Settings::values.fsr_sharpening_slider.GetValue();
+    Settings::values.upscaler.SetValue(Settings::Upscaler::Fsr);
+    Settings::values.fsr_sharpening_slider.SetValue(200);
+    SCOPE_EXIT {
+        Settings::values.upscaler.SetValue(saved_upscaler);
+        Settings::values.fsr_sharpening_slider.SetValue(saved_sharpening);
+    };
+
+    constexpr u32 side = 64;
+    constexpr u32 border = 4;
+    constexpr u32 extent = side + 2 * border;
+    Rig rig{*vulkan};
+    const auto storage = alias ? NVN_FORMAT_RGB10A2 : NVN_FORMAT_R11G11B10F;
+    rig.context.CreateTexture(MakeTexture(10, NVN_FORMAT_R11G11B10F, side, side, 0));
+    rig.context.CreateTexture(MakeTexture(11, storage, extent, extent, 4_MiB));
+    rig.context.CreateTexture(MakeTexture(12, NVN_FORMAT_R32F, side, side, 8_MiB));
+    rig.context.CreateTexture(MakeTexture(13, NVN_FORMAT_RG16F, side, side, 12_MiB));
+
+    std::vector<u64> list;
+    auto scene = ClearRect(10, 0, 0, side, side, {});
+    constexpr std::array<f32, 4> colour{2.0f, 0.5f, 0.25f, 1.0f};
+    std::memcpy(scene.color, colour.data(), sizeof(colour));
+    Push(list, VC::Op::ClearTexture, scene, {}, 0xF);
+    Push(list, VC::Op::ClearTexture, ClearRect(11, 0, 0, extent, extent, {}), {}, 0xF);
+    Push(list, VC::Op::ClearTexture, ClearRect(12, 0, 0, side, side, {128, 0, 0, 0}), {}, 0xF);
+    Push(list, VC::Op::ClearTexture, ClearRect(13, 0, 0, side, side, {}), {}, 0xF);
+    auto payload = DlssRequest(10, 11, side, side, side, side);
+    payload.depth.texture.serial = 12;
+    payload.motion_vectors.texture.serial = 13;
+    payload.output.view.set_format = 1;
+    payload.output.view.format = NVN_FORMAT_R11G11B10F;
+    payload.output_base = {border, border};
+    payload.flags = VC::DLSS_FLAG_DEPTH_INVERTED;
+    payload.history_reset = 1;
+    Push(list, VC::Op::EvaluateDlss, payload);
+    Push(list, VC::Op::CopyTextureToBuffer, CopyToBuffer(BUFFER_POOL_VA, 11, extent, extent));
+
+    namespace Stats = Common::FrameStats;
+    auto& count = Stats::Detail::g_counters[static_cast<size_t>(Stats::Counter::UpscaleFsr3)];
+    const auto before = count.load();
+    const bool enabled = Stats::Detail::g_enabled.exchange(true);
+    SCOPE_EXIT {
+        Stats::Detail::g_enabled.store(enabled);
+        count.store(before);
+    };
+    rig.Submit(std::move(list), {10, 11, 12, 13});
+    REQUIRE(count.load() == before + 1);
+    CHECK(rig.context.Stats().ops_failed == 0);
+    CHECK(rig.context.Stats().ops_unsupported == 0);
+
+    const auto pixel = [&](u32 x, u32 y) {
+        u32 bits{};
+        std::memcpy(&bits, rig.readback + (y * extent + x) * 4, sizeof(bits));
+        return bits;
+    };
+    for (const u32 at : {border, extent / 2, extent - border - 1}) {
+        INFO("diagonal " << at);
+        const u32 bits = pixel(at, at);
+        CHECK(std::abs(static_cast<int>(bits & 2047u) - (16 << 6)) <= 8);
+        CHECK(std::abs(static_cast<int>((bits >> 11) & 2047u) - (14 << 6)) <= 8);
+        CHECK(std::abs(static_cast<int>(bits >> 22) - (13 << 5)) <= 4);
+        CHECK(pixel(at, border - 1) == 0);
+        CHECK(pixel(at, extent - border) == 0);
+        CHECK(pixel(border - 1, at) == 0);
+        CHECK(pixel(extent - border, at) == 0);
+    }
+}
+
+TEST_CASE("NVN upscale: NDSR samples and writes RGB10A2 views over RGBA8 storage",
+          "[nvn][upscale]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    bool input_view{};
+    bool integer_output{};
+    u32 side{};
+    SECTION("the input is a view") {
+        input_view = true;
+        side = 8;
+    }
+    SECTION("a packed integer destination keeps the storage copy") {
+        input_view = true;
+        integer_output = true;
+        side = 8;
+    }
+    SECTION("the output is a view at equal size") {
+        side = 8;
+    }
+    SECTION("the output is a view after scaling") {
+        side = 16;
+    }
+
+    Rig rig{*vulkan};
+    const auto source = MakeTexture(10, NVN_FORMAT_RGBA8, 8, 8, 0);
+    const auto destination = MakeTexture(11, NVN_FORMAT_RGBA8, side, side, 4_MiB);
+    rig.context.CreateTexture(source);
+    rig.context.CreateTexture(destination);
+    auto view = input_view ? source : destination;
+    view.view_of = view.serial;
+    view.serial = 12;
+    view.view.set_format = 1;
+    view.view.format = NVN_FORMAT_RGB10A2;
+    rig.context.CreateTexture(view);
+    std::vector<u64> retained{100, 10, 11, 12, 1, 2};
+    u64 output_id = input_view ? destination.serial : view.serial;
+    if (integer_output) {
+        auto packed = destination;
+        packed.view_of = destination.serial;
+        packed.serial = 13;
+        packed.view.set_format = 1;
+        packed.view.format = 0x0B;
+        rig.context.CreateTexture(packed);
+        retained.push_back(packed.serial);
+        output_id = packed.serial;
+    }
+    rig.context.CreateProgram(MakeProgram(ProgramSpec{
+        .serial = 100,
+        .threads = {128, 1, 1},
+        .textures = 1,
+        .images = 2,
+        .push_words = 8,
+        .code_words = TensorCode(),
+    }));
+
+    constexpr u32 rgb10a2 = 1023u | (512u << 10) | (256u << 20) | (3u << 30);
+    const Color bytes = input_view ? std::bit_cast<Color>(rgb10a2) : Color{255, 128, 64, 255};
+    std::vector<u64> list;
+    Push(list, VC::Op::ClearTexture, ClearRect(10, 0, 0, 8, 8, bytes), {}, 0xF);
+    BindComputeProgram(list, 100);
+    const std::array<u32, 8> words{0, 0, 7, 7, 0, 0, side - 1, side - 1};
+    Push(list, VC::Op::PushConstants,
+         VC::PushConstantsPayload{.compute = 1, .offset = 0, .size = sizeof(words)}, Bytes(words));
+    BindTexture(list, 1);
+    BindImages(list, {0, 2});
+    Dispatch(list);
+    Push(list, VC::Op::CopyTextureToBuffer, CopyToBuffer(BUFFER_POOL_VA, 11, side, side));
+    rig.Submit(std::move(list), std::move(retained),
+               {0, input_view ? view.serial : source.serial, output_id});
+
+    const auto stats = rig.context.Stats();
+    CHECK(stats.ops_failed == 0);
+    CHECK(stats.ops_unsupported == 0);
+    for (u32 pixel : {0u, (side + 1) * (side / 2), side * side - 1}) {
+        INFO("pixel " << pixel);
+        const u8* data = rig.readback + pixel * 4;
+        if (integer_output) {
+            u32 packed{};
+            std::memcpy(&packed, data, sizeof(packed));
+            CHECK(packed == rgb10a2);
+        } else if (input_view) {
+            CHECK(Near(data[0], 255, 1));
+            CHECK(Near(data[1], 128, 1));
+            CHECK(Near(data[2], 64, 1));
+            CHECK(data[3] == 255);
+        } else {
+            u32 packed{};
+            std::memcpy(&packed, data, sizeof(packed));
+            CHECK((packed & 1023u) >= 1015);
+            CHECK(std::abs(static_cast<int>((packed >> 10) & 1023u) - 514) <= 8);
+            CHECK(std::abs(static_cast<int>((packed >> 20) & 1023u) - 257) <= 8);
+            CHECK((packed >> 30) == 3);
+        }
+    }
+}
+
 TEST_CASE("NVN upscale: an NDSR dispatch decodes sRGB into a linear output", "[nvn][upscale]") {
     auto vulkan = MakeHeadlessVulkan();
     if (!vulkan) {
@@ -841,6 +1105,109 @@ TEST_CASE("NVN upscale: a dispatch that does not write the network input leaves 
     }
 }
 
+TEST_CASE("NVN upscale: NDSR follows a packed view to the sampled scene view",
+          "[nvn][upscale][ndsr-chain]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    Rig rig{*vulkan};
+    const auto scene = MakeTexture(10, NVN_FORMAT_RGBA8, 8, 8, 0);
+    const auto packed = MakeTexture(11, NVN_FORMAT_RGBA8, 8, 8, 4_MiB);
+    const auto output = MakeTexture(12, NVN_FORMAT_RGBA8, 8, 8, 8_MiB);
+    rig.context.CreateTexture(scene);
+    rig.context.CreateTexture(packed);
+    rig.context.CreateTexture(output);
+    const auto register_view = [&](VC::TextureDesc texture, u64 serial, u16 format) {
+        texture.view_of = texture.serial;
+        texture.serial = serial;
+        texture.view.set_format = 1;
+        texture.view.format = format;
+        rig.context.CreateTexture(texture);
+    };
+    register_view(scene, 13, 0x3D);
+    register_view(packed, 14, 0x0B);
+    register_view(packed, 15, NVN_FORMAT_RGBA8);
+    rig.context.CreateProgram(MakeProgram(ProgramSpec{
+        .serial = 99,
+        .threads = {1, 1, 1},
+        .textures = 1,
+        .images = 1,
+        .code_words = {
+            0xff007810, 0,          0x07ffe0ff, 0x000fe200,
+            0xff017810, 0,          0x07ffe0ff, 0x000fe200,
+            0xff037810, 0x3f000000, 0x07ffe0ff, 0x000fe200,
+            0xff047810, 0x3f000000, 0x07ffe0ff, 0x000fe200,
+            0x04047b60, 0x30000403, 0x049e01ff, 0x000f4800,
+            0x00007b9b, 0x60000604, 0x00100f00, 0x000fe200,
+            0x0000794d, 0,          0x03800000, 0x000fea00,
+        },
+    }));
+    rig.context.CreateProgram(MakeProgram(ProgramSpec{
+        .serial = 100,
+        .threads = {128, 1, 1},
+        .textures = 1,
+        .images = 2,
+        .push_words = 8,
+        .code_words = TensorSrgbDecodeCode(),
+    }));
+    std::vector<u64> list;
+    Push(list, VC::Op::ClearTexture, ClearRect(10, 0, 0, 8, 8, {255, 3, 8, 208}), {}, 0xF);
+    Push(list, VC::Op::ClearTexture, ClearRect(11, 0, 0, 8, 8, {0, 0, 0, 255}), {}, 0xF);
+    BindComputeProgram(list, 99);
+    BindTexture(list, 1);
+    BindImages(list, {2});
+    Dispatch(list);
+    BindComputeProgram(list, 100);
+    const std::array<u32, 8> words{0, 0, 7, 7, 0, 0, 7, 7};
+    Push(list, VC::Op::PushConstants,
+         VC::PushConstantsPayload{.compute = 1, .offset = 0, .size = sizeof(words)}, Bytes(words));
+    BindTexture(list, 3);
+    BindImages(list, {0, 4});
+    Dispatch(list);
+    Push(list, VC::Op::CopyTextureToBuffer, CopyToBuffer(BUFFER_POOL_VA, 12, 8, 8));
+    rig.Submit(std::move(list), {99, 100, 10, 11, 12, 13, 14, 15, 1, 2}, {0, 13, 14, 15, 12});
+
+    const auto stats = rig.context.Stats();
+    CHECK(stats.ops_failed == 0);
+    CHECK(stats.ops_unsupported == 0);
+    for (u32 pixel : {0u, 36u, 63u}) {
+        INFO("pixel " << pixel);
+        const u8* data = rig.readback + pixel * 4;
+        CHECK(Near(data[0], 255, 1));
+        CHECK(Near(data[1], LinearByte(128), 2));
+        CHECK(Near(data[2], LinearByte(64), 2));
+        CHECK(data[3] == 255);
+    }
+}
+
+TEST_CASE("NVN upscale: the movie input is chosen by who wrote it and by its area",
+          "[nvn][upscale][movie-network]") {
+    using VideoCore::Upscaler::ChooseMovieInput;
+    using VideoCore::Upscaler::MovieInputCandidate;
+    constexpr MovieInputCandidate Film{1920, 1080, true, true};
+    constexpr MovieInputCandidate Portrait{512, 608, true, false};
+    constexpr MovieInputCandidate Small{480, 270, true, true};
+    constexpr MovieInputCandidate SmallUnwritten{480, 270, true, false};
+    constexpr MovieInputCandidate Noise{64, 64, true, true};
+    constexpr MovieInputCandidate Strip{4096, 64, true, true};
+    constexpr MovieInputCandidate History{2560, 1440, true, false};
+    constexpr MovieInputCandidate Unusable{1920, 1080, false, true};
+    const auto choose = [](std::vector<MovieInputCandidate> candidates) {
+        return ChooseMovieInput(candidates);
+    };
+    CHECK(choose({}) == std::nullopt);
+    CHECK(choose({Portrait}) == 0);
+    CHECK(choose({Noise, Portrait}) == 1);
+    CHECK(choose({History, Film}) == 1);
+    CHECK(choose({History, Portrait}) == 0);
+    CHECK(choose({Small, History}) == 1);
+    CHECK(choose({Noise, Small}) == 1);
+    CHECK(choose({{640, 360, true, false}}) == 0);
+    CHECK(choose({SmallUnwritten}) == std::nullopt);
+    CHECK(choose({Noise, Strip, Unusable}) == std::nullopt);
+}
+
 TEST_CASE("NVN upscale: a movie tensor network upscales into the output extent",
           "[nvn][upscale]") {
     auto vulkan = MakeHeadlessVulkan();
@@ -889,6 +1256,92 @@ TEST_CASE("NVN upscale: a movie tensor network upscales into the output extent",
     Dispatch(list);
     Push(list, VC::Op::CopyTextureToBuffer, CopyToBuffer(BUFFER_POOL_VA, 21, OUT_W, OUT_H));
     rig.Submit(std::move(list), {200, 201, 20, 21, 1, 2}, {0, 20, 21});
+
+    const std::vector<u8> output(rig.readback, rig.readback + size_t{OUT_W} * OUT_H * 4);
+    const auto check_point = [&](u32 x, u32 y, const Color& source, int tolerance) {
+        const size_t at = (static_cast<size_t>(y) * OUT_W + x) * 4;
+        INFO("pixel " << x << "," << y << " actual " << int(output[at]) << ","
+                      << int(output[at + 1]) << "," << int(output[at + 2]) << ","
+                      << int(output[at + 3]) << " expected " << int(source.r) << ","
+                      << int(source.g) << "," << int(source.b) << "," << int(source.a));
+        CHECK(Near(output[at], source.r, tolerance));
+        CHECK(Near(output[at + 1], source.g, tolerance));
+        CHECK(Near(output[at + 2], source.b, tolerance));
+        CHECK(Near(output[at + 3], source.a, tolerance));
+    };
+    for (size_t index = 0; index < QuadrantColors.size(); ++index) {
+        const u32 cx = (index % 2 == 0) ? 2 : OUT_W - 3;
+        const u32 cy = (index / 2 == 0) ? 2 : OUT_H - 3;
+        check_point(cx, cy, QuadrantColors[index], 24);
+    }
+    check_point(OUT_W / 2 - 40, OUT_H / 2 - 40, QuadrantColors[0], 40);
+    check_point(OUT_W / 2 + 40, OUT_H / 2 + 40, QuadrantColors[3], 40);
+    const Vulkan::Nvn::ContextStats stats = rig.context.Stats();
+    CHECK(stats.ops_failed == 0);
+    CHECK(stats.ops_unsupported == 0);
+}
+
+TEST_CASE("NVN upscale: a small portrait movie is upscaled past ordinary dispatches",
+          "[nvn][upscale]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    const int saved_sharpening = Settings::values.fsr_sharpening_slider.GetValue();
+    Settings::values.fsr_sharpening_slider.SetValue(0);
+    SCOPE_EXIT { Settings::values.fsr_sharpening_slider.SetValue(saved_sharpening); };
+
+    constexpr u32 IN_W = 512;
+    constexpr u32 IN_H = 608;
+    constexpr u32 OUT_W = 1024;
+    constexpr u32 OUT_H = 1216;
+    Rig rig{*vulkan};
+    rig.context.CreateTexture(MakeTexture(20, NVN_FORMAT_RGBA8, IN_W, IN_H, 0));
+    rig.context.CreateTexture(MakeTexture(21, NVN_FORMAT_RGBA8_SRGB, OUT_W, OUT_H, 4_MiB));
+    rig.context.CreateProgram(MakeProgram(ProgramSpec{
+        .serial = 200,
+        .threads = {32, 1, 1},
+        .textures = 1,
+        .images = 0,
+        .push_words = 0,
+        .code_words = TensorCode(),
+    }));
+    rig.context.CreateProgram(MakeProgram(ProgramSpec{
+        .serial = 201,
+        .threads = {128, 1, 1},
+        .textures = 1,
+        .images = 1,
+        .push_words = 0,
+        .code_words = TensorCode(),
+    }));
+
+    rig.context.CreateProgram(MakeProgram(ProgramSpec{
+        .serial = 202,
+        .threads = {8, 8, 1},
+        .textures = 1,
+        .images = 0,
+        .push_words = 0,
+        .code_words = {0x0000794d, 0, 0x03800000, 0x000fea00},
+    }));
+
+    constexpr u64 INPUT_ID = 1;
+    constexpr u64 OUTPUT_ID = 2;
+    std::vector<u64> list;
+    ClearQuadrants(list, 20, IN_W, IN_H);
+    Push(list, VC::Op::ClearTexture, ClearRect(21, 0, 0, OUT_W, OUT_H, {255, 0, 255, 255}), {},
+         0xF);
+    BindComputeProgram(list, 200);
+    BindTexture(list, INPUT_ID);
+    Dispatch(list);
+    BindComputeProgram(list, 202);
+    for (u32 index = 0; index < 3; ++index) {
+        Dispatch(list);
+    }
+    BindComputeProgram(list, 201);
+    BindImages(list, {OUTPUT_ID});
+    Dispatch(list);
+    Push(list, VC::Op::CopyTextureToBuffer, CopyToBuffer(BUFFER_POOL_VA, 21, OUT_W, OUT_H));
+    rig.Submit(std::move(list), {200, 201, 202, 20, 21, 1, 2}, {0, 20, 21});
 
     const std::vector<u8> output(rig.readback, rig.readback + size_t{OUT_W} * OUT_H * 4);
     const auto check_point = [&](u32 x, u32 y, const Color& source, int tolerance) {

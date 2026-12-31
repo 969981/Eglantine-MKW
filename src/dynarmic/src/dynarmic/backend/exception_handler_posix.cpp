@@ -143,7 +143,6 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
             return;
         }
     }
-    LOG_ERROR(Core, "Unhandled {} at {:#018x}\n", sig == SIGSEGV ? "SIGSEGV" : "SIGBUS", CTX_PC);
 
     struct sigaction* retry_sa = sig == SIGSEGV ? &sig_handler->old_sa_segv : &sig_handler->old_sa_bus;
     if (retry_sa->sa_flags & SA_SIGINFO) {
@@ -151,6 +150,7 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
         return;
     }
     if (retry_sa->sa_handler == SIG_DFL) {
+        LOG_ERROR(Core, "Unhandled {} at {:#018x}", sig == SIGSEGV ? "SIGSEGV" : "SIGBUS", CTX_PC);
         signal(sig, SIG_DFL);
         return;
     }

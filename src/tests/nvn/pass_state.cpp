@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -14,6 +15,7 @@
 #include <span>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -32,6 +34,124 @@
 namespace {
 
 using Vulkan::Nvn::PassBoundState;
+
+TEST_CASE("NVN texture slots recheck new submissions, collisions and destroyed textures",
+          "[nvn][pass_state]") {
+    using namespace Vulkan::Nvn;
+    const auto table = [](u64 serial) {
+        auto ids = std::make_shared<std::vector<u64>>(4098);
+        (*ids)[1] = serial;
+        (*ids)[4097] = 55;
+        return VC::IdSnapshot{std::move(ids)};
+    };
+    TextureSlot slot{.id = 1, .snapshot = 7, .texture = std::make_shared<Texture>()};
+    slot.texture->serial = 44;
+    const auto first = table(44);
+    u64 missing = 0;
+    CHECK(slot.Serves(1, 7, first, missing, true));
+    CHECK(missing == 0);
+    CHECK_FALSE(slot.Serves(4097, 7, first, missing, true));
+    CHECK(missing == 55);
+    CHECK(slot.Serves(1, 8, table(44), missing));
+    CHECK(slot.snapshot == 8);
+    CHECK_FALSE(slot.Serves(1, 9, table(66), missing));
+    CHECK(missing == 66);
+    CHECK_FALSE(slot.Serves(1, 10, table(0), missing));
+    CHECK(missing == 0);
+    CHECK_FALSE(slot.Serves(1, 11, {}, missing));
+    CHECK(missing == 0);
+    CHECK(slot.Serves(1, 12, first, missing));
+    slot.texture->live = false;
+    CHECK_FALSE(slot.Serves(1, 12, first, missing));
+    CHECK(missing == 44);
+    slot.texture.reset();
+    CHECK_FALSE(slot.Serves(1, 12, first, missing));
+}
+
+TEST_CASE("NVN target membership follows active views, scale changes and unbinding",
+          "[nvn][pass_state]") {
+    using namespace Vulkan::Nvn;
+    const auto make_texture = [] {
+        auto texture = std::make_shared<Texture>();
+        texture->storage = std::make_shared<Storage>();
+        return texture;
+    };
+    TargetStorages targets;
+    std::array<TargetBinding, MAX_COLOR_TARGETS> colors{};
+    TargetBinding depth;
+    const auto native = make_texture();
+    const auto scaled = make_texture();
+    const auto alias = std::make_shared<Texture>();
+    alias->storage = native->storage;
+    colors[1].texture = alias;
+    colors.back().texture = make_texture();
+    depth.texture = make_texture();
+    const auto* const depth_storage = depth.texture->storage.get();
+    CHECK_FALSE(targets.Contains(native->storage.get()));
+    targets.Reset(colors, 2, depth);
+    CHECK(targets.Contains(native->storage.get()));
+    CHECK_FALSE(targets.Contains(colors.back().texture->storage.get()));
+    CHECK(targets.Contains(depth_storage));
+    colors[1].native = native;
+    colors[1].texture = scaled;
+    targets.Reset(colors, 2, depth);
+    CHECK(targets.Contains(scaled->storage.get()));
+    CHECK_FALSE(targets.Contains(native->storage.get()));
+    colors[1].texture = std::move(colors[1].native);
+    targets.Reset(colors, 2, {});
+    CHECK_FALSE(targets.Contains(scaled->storage.get()));
+    CHECK(targets.Contains(native->storage.get()));
+    CHECK_FALSE(targets.Contains(depth_storage));
+    targets.Reset(colors, 0, {});
+    CHECK_FALSE(targets.Contains(native->storage.get()));
+}
+
+TEST_CASE("NVN target membership resolves address collisions exactly", "[nvn][pass_state]") {
+    using namespace Vulkan::Nvn;
+    TargetStorages targets;
+    std::array<TargetBinding, MAX_COLOR_TARGETS> colors{};
+    std::array<std::shared_ptr<Texture>, 65> textures;
+    for (auto& texture : textures) {
+        texture = std::make_shared<Texture>();
+        texture->storage = std::make_shared<Storage>();
+    }
+    for (const auto& bound : textures) {
+        colors.front().texture = bound;
+        targets.Reset(colors, 1, {});
+        for (const auto& candidate : textures) {
+            REQUIRE(targets.Contains(candidate->storage.get()) == (candidate == bound));
+        }
+    }
+    for (size_t i = 0; i < colors.size(); ++i) {
+        colors[i].texture = textures[i];
+    }
+    TargetBinding depth;
+    depth.texture = textures.back();
+    targets.Reset(colors, MAX_COLOR_TARGETS, depth);
+    for (const auto& color : colors) {
+        CHECK(targets.Contains(color.texture->storage.get()));
+    }
+    CHECK(targets.Contains(depth.texture->storage.get()));
+    CHECK_FALSE(targets.Contains(textures[MAX_COLOR_TARGETS]->storage.get()));
+}
+
+TEST_CASE("NVN split vertex mirror: a page written every few frames rests in guest memory",
+          "[nvn][pass_state]") {
+    Vulkan::Nvn::MirrorPageHeat page;
+    CHECK_FALSE(page.Rests(100));
+    page.NoteUpload(65530);
+    CHECK_FALSE(page.Rests(65530));
+    page.NoteUpload(65530);
+    page.NoteUpload(65532);
+    page.NoteUpload(65535);
+    CHECK_FALSE(page.Rests(65535));
+    page.NoteUpload(65537);
+    CHECK(page.Rests(65537));
+    CHECK(page.Rests(65537 + 239));
+    CHECK_FALSE(page.Rests(65537 + 240));
+    page.NoteUpload(65537 + 240);
+    CHECK_FALSE(page.Rests(65537 + 240));
+}
 
 TEST_CASE("NVN device fault: the address names every range it touches", "[nvn]") {
     using Vulkan::Nvn::FaultRange;
@@ -119,7 +239,7 @@ T Handle(std::uintptr_t value) {
 struct Descriptors {
     std::vector<PassBoundState::WriteSig> writes{{0, 6, 1}, {1, 1, 2}};
     std::vector<VkDescriptorBufferInfo> buffers{{Handle<VkBuffer>(0x10), 0, 256}};
-    std::vector<PassBoundState::ImageSig> images{
+    std::vector<VkDescriptorImageInfo> images{
         {Handle<VkSampler>(0x20), Handle<VkImageView>(0x30),
          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {Handle<VkSampler>(0x21), Handle<VkImageView>(0x31),
@@ -280,11 +400,11 @@ TEST_CASE("NVN pass state: descriptors are skipped only when identical on the sa
         buffers[0].range = 512;
         REQUIRE_FALSE(state.TakeDescriptors(layout, d.writes, buffers, d.images));
         auto images = d.images;
-        images[1].view = Handle<VkImageView>(0x99);
+        images[1].imageView = Handle<VkImageView>(0x99);
         REQUIRE_FALSE(state.TakeDescriptors(layout, d.writes, buffers, images));
         images[1].sampler = Handle<VkSampler>(0x98);
         REQUIRE_FALSE(state.TakeDescriptors(layout, d.writes, buffers, images));
-        images[1].layout = VK_IMAGE_LAYOUT_GENERAL;
+        images[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         REQUIRE_FALSE(state.TakeDescriptors(layout, d.writes, buffers, images));
     }
     SECTION("a different write shape records again") {
@@ -304,9 +424,107 @@ TEST_CASE("NVN pass state: descriptors are skipped only when identical on the sa
         state.OnPipelineBind(layout, true);
         REQUIRE_FALSE(state.TakeDescriptors(layout, d.writes, d.buffers, d.images));
     }
+    SECTION("a template and an explicit write invalidate each other") {
+        CHECK_FALSE(state.TakeTemplateDescriptors(layout, d.buffers, d.images));
+        CHECK(state.TakeTemplateDescriptors(layout, d.buffers, d.images));
+        CHECK_FALSE(state.TakeDescriptors(layout, d.writes, d.buffers, d.images));
+        CHECK_FALSE(state.HoldsTemplateDescriptors(layout, false));
+        CHECK_FALSE(state.TakeTemplateDescriptors(layout, d.buffers, d.images));
+    }
     SECTION("an uncomparable push forgets the descriptors") {
         state.ForgetDescriptors();
         REQUIRE_FALSE(state.TakeDescriptors(layout, d.writes, d.buffers, d.images));
+    }
+}
+
+TEST_CASE("NVN pass state: a kept descriptor set is found by its bound images",
+          "[nvn][pass_state]") {
+    struct Bound {
+        u32 index;
+    };
+    const auto sampler = Handle<VkSampler>(0x20);
+    const auto dummy = Handle<VkImageView>(0x30);
+    std::vector<VkDescriptorImageInfo> images(
+        600, {sampler, dummy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+    images[7].imageView = Handle<VkImageView>(0x31);
+    images[400].imageView = Handle<VkImageView>(0x32);
+    std::vector<Bound> bound{{7}, {400}};
+    std::vector<VkDescriptorBufferInfo> buffers{{Handle<VkBuffer>(0x10), 0, 256}};
+    std::vector<PassBoundState::WriteSig> writes{{0, 6, 1}, {1, 1, 600}};
+    Vulkan::Nvn::DescriptorSetCache cache;
+    const auto set = Handle<VkDescriptorSet>(0x500);
+    const auto key = [&](u64 flight = 1, u64 layout = 0x100) {
+        return Vulkan::Nvn::DescriptorSetKey{.layout = Handle<VkDescriptorSetLayout>(layout),
+                                             .flight = flight,
+                                             .writes = writes,
+                                             .buffers = buffers,
+                                             .images = images};
+    };
+    const u64 hash = key().Hash(bound);
+    CHECK(cache.Find(key(), hash) == VK_NULL_HANDLE);
+    cache.Keep(key(), hash, set);
+    REQUIRE(cache.Find(key(), hash) == set);
+
+    SECTION("the hash reads the bound images only") {
+        images[8].imageView = Handle<VkImageView>(0x99);
+        CHECK(key().Hash(bound) == hash);
+        CHECK(cache.Find(key(), hash) == VK_NULL_HANDLE);
+        images[8].imageView = dummy;
+        CHECK(cache.Find(key(), hash) == set);
+    }
+    SECTION("a changed fallback descriptor replaces its slot only after a miss") {
+        images.back().sampler = Handle<VkSampler>(0x22);
+        REQUIRE(key().Hash(bound) == hash);
+        REQUIRE(cache.Find(key(), hash) == VK_NULL_HANDLE);
+        const auto replacement = Handle<VkDescriptorSet>(0x501);
+        cache.Keep(key(), hash, replacement);
+        CHECK(cache.Find(key(), hash) == replacement);
+        images.back().sampler = sampler;
+        CHECK(cache.Find(key(), hash) == VK_NULL_HANDLE);
+    }
+    SECTION("a changed bound image gets another hash") {
+        images[400].imageView = Handle<VkImageView>(0x33);
+        CHECK(key().Hash(bound) != hash);
+        images[400].imageView = Handle<VkImageView>(0x32);
+        images[400].sampler = Handle<VkSampler>(0x21);
+        CHECK(key().Hash(bound) != hash);
+        images[400].sampler = sampler;
+        images[400].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        CHECK(key().Hash(bound) != hash);
+        CHECK(cache.Find(key(), hash) == VK_NULL_HANDLE);
+    }
+    SECTION("the same image at another place gets another hash") {
+        std::swap(images[7], images[9]);
+        bound[0].index = 9;
+        CHECK(key().Hash(bound) != hash);
+    }
+    SECTION("a changed buffer, write, layout or submission finds nothing") {
+        CHECK(cache.Find(key(2), hash) == VK_NULL_HANDLE);
+        CHECK(cache.Find(key(1, 0x200), hash) == VK_NULL_HANDLE);
+        buffers[0].offset = 256;
+        CHECK(key().Hash(bound) != hash);
+        CHECK(cache.Find(key(), hash) == VK_NULL_HANDLE);
+        buffers[0].offset = 0;
+        buffers[0].range = 512;
+        CHECK(cache.Find(key(), hash) == VK_NULL_HANDLE);
+        buffers[0].range = 256;
+        writes[1].count = 599;
+        CHECK(cache.Find(key(), hash) == VK_NULL_HANDLE);
+    }
+    SECTION("a template with no explicit writes still checks the whole table") {
+        writes.clear();
+        bound.clear();
+        images[7].imageView = dummy;
+        images[400].imageView = dummy;
+        const u64 empty_hash = key().Hash(bound);
+        cache.Keep(key(), empty_hash, set);
+        CHECK(cache.Find(key(), empty_hash) == set);
+        images.pop_back();
+        CHECK(cache.Find(key(), empty_hash) == VK_NULL_HANDLE);
+        images.push_back({sampler, dummy, VK_IMAGE_LAYOUT_GENERAL});
+        CHECK(cache.Find(key(), empty_hash) == VK_NULL_HANDLE);
+        images.back().imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        CHECK(cache.Find(key(), empty_hash) == set);
     }
 }
 
@@ -586,6 +804,25 @@ TEST_CASE("NVN pass state: a mip chain copies the freshly rendered mip, repeat d
     REQUIRE_FALSE(scratch.Serves(replacement, &context_a, epoch.value, all_mips));
 }
 
+TEST_CASE("NVN pass state: a copy of unchanged contents serves later epochs",
+          "[nvn][pass_state][feedback-contents]") {
+    using namespace Vulkan::Nvn;
+    FeedbackSnapshot<int> snapshot;
+    const auto source = std::make_shared<int>(1);
+    const auto other = std::make_shared<int>(1);
+    const int context = 0;
+    const SubresourceSpan slice{0, 1, 0, 1};
+    snapshot.Record(source, &context, 1, slice, 7);
+    CHECK_FALSE(snapshot.Serves(source, &context, 2, slice));
+    CHECK(snapshot.HoldsContents(source, &context, 7, slice));
+    CHECK_FALSE(snapshot.HoldsContents(source, &context, 8, slice));
+    CHECK_FALSE(snapshot.HoldsContents(other, &context, 7, slice));
+    CHECK_FALSE(snapshot.HoldsContents(source, &other, 7, slice));
+    CHECK_FALSE(snapshot.HoldsContents(source, &context, 7, {0, 2, 0, 1}));
+    snapshot.Record(source, &context, 3, slice);
+    CHECK_FALSE(snapshot.HoldsContents(source, &context, 0, slice));
+}
+
 TEST_CASE("NVN pass state: vertex and index bindings", "[nvn][pass_state]") {
     PassBoundState state;
     const auto layout = Handle<VkPipelineLayout>(0x100);
@@ -755,6 +992,7 @@ TEST_CASE("NVN vertex staging: segments scanned ahead give the same scan", "[nvn
         lists[0] = list.words;
         Vulkan::Nvn::PassSegments segments{lists, NO_INDICES};
         segments.Run(KeepsPass);
+        auto cursor = segments.CursorOf(0, lists[0]);
         for (const size_t start : starts) {
             const auto records = std::span<const u64>{lists[0]}.subspan(start);
             const std::array<VC::BufferRange, 1> bound{{{0x50000, 0x80}}};
@@ -765,7 +1003,7 @@ TEST_CASE("NVN vertex staging: segments scanned ahead give the same scan", "[nvn
             Vulkan::Nvn::ScanPassVertexRanges(records, bound, limits, NO_INDICES,
                                               Vulkan::Nvn::SpanWindow{KeepsPass}, ahead,
                                               Vulkan::Nvn::ScanEveryRange{},
-                                              segments.CursorOf(0, lists[0]));
+                                              cursor.From(records.data()));
             REQUIRE(ahead.draws == plain.draws);
             REQUIRE(ahead.end == plain.end);
             REQUIRE(ahead.bytes == plain.bytes);
@@ -779,6 +1017,100 @@ TEST_CASE("NVN vertex staging: segments scanned ahead give the same scan", "[nvn
         CHECK(segments.CursorOf(1, lists[0]).At(lists[0].data()) == nullptr);
         CHECK(segments.CursorOf(0, list.words).At(list.words.data()) == nullptr);
     }
+}
+
+TEST_CASE("NVN vertex staging: speculative scans do not advance replay past later publications",
+          "[nvn][pass_state]") {
+    using Vulkan::Nvn::PassSegment;
+    using Vulkan::Nvn::PassSegmentCursor;
+    std::array<u64, 8> words{};
+    PassSegment first{.begin = words.data(), .end = words.data() + 2};
+    PassSegment second{.begin = words.data() + 3, .end = words.data() + 5};
+    PassSegment third{.begin = words.data() + 5, .end = words.data() + 7};
+    std::atomic<const PassSegment*> head{};
+    PassSegmentCursor replay{&head};
+    CHECK(replay.From(first.begin).At(first.begin) == nullptr);
+    head.store(&first, std::memory_order_release);
+    auto ahead = replay.From(first.begin);
+    CHECK(ahead.At(first.begin) == &first);
+    CHECK(ahead.At(second.begin) == nullptr);
+    first.next.store(&second, std::memory_order_release);
+    second.next.store(&third, std::memory_order_release);
+    CHECK(ahead.At(third.begin) == &third);
+    CHECK(replay.From(first.begin).At(first.begin) == &first);
+    CHECK(replay.From(first.end).At(first.end) == nullptr);
+    CHECK(replay.From(second.begin).At(second.begin) == &second);
+    CHECK(replay.From(third.begin).At(third.begin) == &third);
+    PassSegmentCursor resumed{&head};
+    CHECK(resumed.From(second.begin).At(second.begin) == &second);
+}
+
+TEST_CASE("NVN pass scan counts draws and finds the next sample counter across lists",
+          "[nvn][pass_state][counters]") {
+    using Vulkan::Nvn::PassSegments;
+    constexpr u32 samples = 1;
+    Records a;
+    a.Add(VC::Op::Draw, VC::DrawPayload{});
+    a.Draws(PassSegments::MAX_DRAWS + 2);
+    a.Add(VC::Op::ReportCounter, VC::ReportCounterPayload{.counter_type = 0});
+    const size_t reset = a.words.size();
+    a.Add(VC::Op::ResetCounter, VC::ResetCounterPayload{.counter_type = samples});
+    const size_t after_reset = a.words.size();
+    a.Add(VC::Op::DrawMeshTasks, VC::DrawMeshTasksPayload{});
+    a.End();
+    a.Draws(3);
+    a.Add(VC::Op::ResetCounter, VC::ResetCounterPayload{.counter_type = samples});
+    Records b;
+    b.Add(VC::Op::ReportCounter, VC::ReportCounterPayload{.counter_type = samples});
+    const size_t after_report = b.words.size();
+    b.Add(VC::Op::ResetCounter, VC::ResetCounterPayload{.counter_type = samples});
+    b.Draws(1);
+    std::vector<std::vector<u64>> lists{a.words, {}, b.words};
+    PassSegments scan{lists, NO_INDICES};
+    CHECK_FALSE(scan.DrawCount().has_value());
+    CHECK_FALSE(scan.ReportFollows(0, lists[0], 0, samples).has_value());
+    scan.Run([](VC::Op op) { return op != VC::Op::DrawMeshTasks; });
+    REQUIRE(scan.DrawCount() == PassSegments::MAX_DRAWS + 5);
+    CHECK(scan.ReportFollows(0, lists[0], 0, samples) == false);
+    CHECK(scan.ReportFollows(0, lists[0], reset, samples) == false);
+    CHECK(scan.ReportFollows(0, lists[0], after_reset, samples) == true);
+    CHECK(scan.ReportFollows(2, lists[2], 0, samples) == true);
+    CHECK(scan.ReportFollows(2, lists[2], after_report, samples) == false);
+    CHECK(scan.ReportFollows(2, lists[2], lists[2].size(), samples) == true);
+    CHECK_FALSE(scan.ReportFollows(0, a.words, 0, samples).has_value());
+    CHECK_FALSE(scan.ReportFollows(2, lists[2], lists[2].size() + 1, samples).has_value());
+    scan.Stop();
+    CHECK_FALSE(scan.DrawCount().has_value());
+    CHECK_FALSE(scan.ReportFollows(0, lists[0], reset, samples).has_value());
+}
+
+TEST_CASE("NVN pass scan publishes only complete and valid submission data",
+          "[nvn][pass_state][counters]") {
+    using Vulkan::Nvn::PassSegments;
+    Records a;
+    a.Draws(2);
+    Records b;
+    b.Add(VC::Op::ResetCounter, VC::ResetCounterPayload{.counter_type = 1});
+    auto* header = reinterpret_cast<VC::RecordHeader*>(b.words.data());
+    SECTION("missing counter payload") {
+        header->size = sizeof(VC::RecordHeader);
+        b.words.resize(1);
+    }
+    SECTION("unaligned record") {
+        --header->size;
+    }
+    SECTION("record extends beyond list") {
+        header->size += sizeof(u64);
+    }
+    std::vector<std::vector<u64>> lists{a.words, b.words};
+    PassSegments scan{lists, NO_INDICES};
+    scan.Run(KeepsPass);
+    CHECK_FALSE(scan.DrawCount().has_value());
+    CHECK_FALSE(scan.ReportFollows(0, lists[0], 0, 1).has_value());
+    PassSegments cancelled{lists, NO_INDICES};
+    cancelled.Stop();
+    cancelled.Run(KeepsPass);
+    CHECK_FALSE(cancelled.DrawCount().has_value());
 }
 
 TEST_CASE("NVN vertex staging: a scan ahead stops before its records go away",
@@ -967,6 +1299,57 @@ TEST_CASE("NVN vertex staging: a mesh indirect conversion break keeps the copies
     CHECK(StagedVertexSurvives(BreakCause::SetRenderTargets, false, false, true));
 }
 
+TEST_CASE("NVN render conditions preserve only a fully mirrored vertex scan",
+          "[nvn][pass_state]") {
+    using namespace Vulkan::Nvn;
+    Records list;
+    list.BindVertex(0, {{0x10000, 0x100}, {0x10200, 0x100}});
+    list.Draws(1);
+    list.Add(VC::Op::SetRenderCondition, u64{0});
+    list.BindVertex(0, {{0x20000, 0x100}});
+    list.Draws(1);
+    list.End();
+
+    std::vector<std::vector<u64>> lists{list.words};
+    PassSegments segments{lists, NO_INDICES};
+    segments.Run(KeepsPass);
+    VertexStageScan scan;
+    const auto check = [&](bool all, const VertexStageLimits& limits) {
+        const auto served = [&](const VC::BufferRange& range) {
+            return all || range.address < 0x20000;
+        };
+        const auto served_run = [&](const VertexRun& run) { return run.address < 0x20000; };
+        ScanPassVertexRanges(lists[0], {}, limits, NO_INDICES, SpanWindow{KeepsPass}, scan,
+                             served, segments.CursorOf(0, lists[0]), served_run);
+    };
+    check(true, LIMITS);
+    REQUIRE(scan.draws == 2);
+    REQUIRE(scan.served_ranges == 3);
+    REQUIRE(scan.MirrorsOnly());
+    constexpr auto cause = BreakCause::RenderCondition;
+    CHECK(StagedVertexSurvives(cause, false, false, true, scan.MirrorsOnly()));
+    CHECK_FALSE(StagedVertexSurvives(cause, false, false, true, false));
+    CHECK_FALSE(StagedVertexSurvives(cause, false, false, false, true));
+    CHECK_FALSE(StagedVertexSurvives(cause, false, true, true, true));
+    CHECK_FALSE(StagedVertexSurvives(cause, true, false, true, true));
+    CHECK_FALSE(StagedVertexSurvives(BreakCause::SegmentEnd, false, false, true, true));
+    CHECK_FALSE(StagedVertexSurvives(BreakCause::Barrier, false, false, true, true));
+
+    check(false, LIMITS);
+    CHECK(scan.served_ranges == 2);
+    REQUIRE(scan.ranges.size() == 1);
+    CHECK(scan.ranges.front().address == 0x20000);
+    CHECK_FALSE(scan.MirrorsOnly());
+    auto capped = LIMITS;
+    capped.max_total_bytes = 0;
+    check(false, capped);
+    CHECK(scan.ranges.empty());
+    CHECK(scan.capped);
+    CHECK_FALSE(scan.MirrorsOnly());
+    scan.Clear();
+    CHECK_FALSE(scan.MirrorsOnly());
+}
+
 TEST_CASE("NVN vertex staging span: the window goes on past render target changes",
           "[nvn][pass_state]") {
     Records list;
@@ -1081,6 +1464,9 @@ TEST_CASE("NVN pass state: state ops keep the pass, the provoking vertex too",
     CHECK(DrawContext::OpKeepsPass(VC::Op::SetProvokingVertex));
     CHECK_FALSE(DrawContext::OpKeepsPass(VC::Op::Dispatch));
     CHECK_FALSE(DrawContext::OpKeepsPass(VC::Op::EvaluateDlss));
+    CHECK(DrawContext::OpKeepsPass(VC::Op::BindAccelerationStructures));
+    CHECK_FALSE(DrawContext::OpKeepsPass(VC::Op::BuildAccelerationStructure));
+    CHECK_FALSE(DrawContext::OpKeepsPass(VC::Op::CopyAccelerationStructure));
 }
 
 TEST_CASE("NVN draw plan: collisions preserve separate images and merge repeated uses",
@@ -1280,6 +1666,26 @@ TEST_CASE("NVN draw buffers: a range in the pool of the last draw needs no looku
     pool.upload_pending = false;
     pool.backing = Pool::Backing::Mirror;
     CHECK_FALSE(RebaseInPool(known, 0x10100, 0x200, out));
+}
+
+TEST_CASE("NVN mirror reads require a covering split with no pending GPU writes",
+          "[nvn][pass_state]") {
+    Vulkan::Nvn::Pool pool;
+    pool.backing = Vulkan::Nvn::Pool::Backing::Mirror;
+    CHECK(pool.FindReadableSplitRun(0x400, 0x100) == nullptr);
+    auto& run = pool.split_runs.emplace_back();
+    run.offset = 0x300;
+    run.size = 0x300;
+    CHECK(pool.FindReadableSplitRun(0x300, 0x300) == &run);
+    CHECK(pool.FindReadableSplitRun(0x300, 0) == nullptr);
+    CHECK(pool.FindReadableSplitRun(0x400, 0x201) == nullptr);
+    CHECK(pool.FindReadableSplitRun(~u64{0}, 2) == nullptr);
+    pool.gpu_dirty.push_back({0x500, 0x520, 1});
+    CHECK(pool.FindReadableSplitRun(0x400, 0x100) == &run);
+    CHECK(pool.FindReadableSplitRun(0x400, 0x101) == nullptr);
+    CHECK(pool.FindReadableSplitRun(0x520, 0x80) == &run);
+    pool.gpu_dirty.clear();
+    CHECK(pool.FindReadableSplitRun(0x400, 0x101) == &run);
 }
 
 TEST_CASE("NVN vertex staging: merged runs cover only the pages of their ranges",

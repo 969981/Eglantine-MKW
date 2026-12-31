@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -22,6 +23,7 @@ struct Region {
 
 struct Frame {
     std::vector<float> luma = std::vector<float>(FrameWidth * FrameHeight);
+    std::array<float, 3> color{};
 
     [[nodiscard]] float At(std::size_t x, std::size_t y) const {
         return luma[y * FrameWidth + x];
@@ -39,6 +41,7 @@ struct Frame {
 [[nodiscard]] float Stripes(const Frame& frame);
 [[nodiscard]] float Seam(const Frame& frame);
 [[nodiscard]] float Difference(const Frame& frame, const Frame& reference);
+[[nodiscard]] float Tint(const Frame& frame, const Frame& reference);
 [[nodiscard]] std::vector<float> Flicker(const std::vector<Frame>& frames);
 [[nodiscard]] std::vector<float> Jump(const std::vector<Frame>& frames);
 

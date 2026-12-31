@@ -29,6 +29,9 @@ struct Rules {
     bool release_after_fence{};
     bool check_run{true};
     bool check_release{};
+    bool cache_flush_forces_live{};
+    bool known_releases{true};
+    bool resume_without_release{};
 };
 
 enum class Guest {
@@ -74,6 +77,7 @@ public:
         bool suspended{};
         int awaited{};
         int suspensions{};
+        int queued_semaphore{};
         int semaphore{};
         int fence{};
         int queued_releases{};
@@ -108,6 +112,11 @@ public:
     void Steps(const State& s, const Emit& emit) const {
         GameSteps(s, emit);
         DisplaySteps(s, emit);
+        if (s.semaphore < s.queued_semaphore) {
+            State n = s;
+            ++n.semaphore;
+            emit("the release for frame " + std::to_string(n.semaphore) + " lands in memory", n);
+        }
         GpuSteps(s, emit);
     }
 
@@ -218,8 +227,9 @@ private:
     }
 
     [[nodiscard]] Words Parsed(const State& s, const List& list) const {
-        const bool use_copy = !rules.suspension_check ||
-                              (list.snapshot == s.suspensions && list.snapshot % 2 == 0);
+        const bool use_copy = !rules.cache_flush_forces_live &&
+                              (!rules.suspension_check ||
+                               (list.snapshot == s.suspensions && list.snapshot % 2 == 0));
         return use_copy ? list.words : s.memory[Slot(list.frame)];
     }
 
@@ -248,6 +258,10 @@ private:
         }
     }
 
+    [[nodiscard]] bool Reached(const State& s, int value) const {
+        return s.semaphore >= value || (rules.known_releases && s.queued_semaphore >= value);
+    }
+
     template <typename Emit>
     void GpuIdleSteps(const State& s, const Emit& emit) const {
         if (!s.gpu_queue.empty()) {
@@ -256,11 +270,11 @@ private:
             n.gpu_queue.erase(n.gpu_queue.begin());
             const std::string f = std::to_string(list.frame);
             if (list.releaser) {
-                n.semaphore = list.frame;
+                n.queued_semaphore = list.frame;
                 if (!rules.fence_after_all_work) {
                     n.fence = list.frame;
                 }
-                emit("GPU thread releases the semaphore for frame " + f, n);
+                emit("GPU thread queues the semaphore release for frame " + f, n);
             } else {
                 if (rules.resnapshot && s.suspensions % 2 == 0 &&
                     list.snapshot != s.suspensions) {
@@ -272,7 +286,7 @@ private:
                 emit("GPU thread takes the list of frame " + f, n);
             }
         }
-        if (s.suspended && s.semaphore >= s.awaited) {
+        if (s.suspended && (Reached(s, s.awaited) || rules.resume_without_release)) {
             State n = s;
             n.suspended = false;
             ++n.suspensions;
@@ -294,7 +308,7 @@ private:
             n.ran_word = words.acquire;
             n.awaited = words.acquire;
             n.channel.front().next = Entry::Draw;
-            if (s.semaphore < words.acquire) {
+            if (!Reached(s, words.acquire)) {
                 n.suspended = true;
                 ++n.suspensions;
                 n.gpu = Gpu::Idle;
@@ -349,6 +363,7 @@ TEST_CASE("Frame handoff: waiting for the current frame protects its command mem
           "[formal][frame_handoff]") {
     REQUIRE_HOLDS(Rules{.check_release = true});
     REQUIRE_HOLDS(Rules{.late_draw = true, .check_release = true});
+    REQUIRE_HOLDS(Rules{.late_draw = true, .check_release = true, .known_releases = false});
     REQUIRE_HOLDS(Rules{.late_draw = true, .resnapshot = false});
 }
 
@@ -392,4 +407,10 @@ TEST_CASE("Frame handoff: removing a guard is caught", "[formal][frame_handoff][
     REQUIRE_BREAKS(Rules{.present = PresentWait::None});
     REQUIRE_BREAKS(Rules{.present = PresentWait::None, .check_run = false, .check_release = true});
     REQUIRE_BREAKS(Rules{.late_draw = true, .resnapshot = false, .suspension_check = false});
+    REQUIRE_BREAKS(Rules{.late_draw = true, .resume_without_release = true});
+}
+
+TEST_CASE("Frame handoff: a flushed cache list reads live memory",
+          "[formal][frame_handoff]") {
+    REQUIRE_HOLDS(Rules{.check_release = true, .cache_flush_forces_live = true});
 }

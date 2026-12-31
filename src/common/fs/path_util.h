@@ -19,6 +19,7 @@ namespace Common::FS {
 enum class EdenPath {
     EdenDir,
     AmiiboDir,
+    ApexNrDir,
     CacheDir,
     ConfigDir,
     CrashDumpsDir,
@@ -65,8 +66,6 @@ enum EmuPath {
     LichiiDir,
     LichiiConfigDir,
     LichiiCacheDir,
-
-    RyujinxDir,
 };
 
 [[nodiscard]] bool ValidatePath(const std::filesystem::path& path);

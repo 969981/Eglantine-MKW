@@ -21,6 +21,8 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include "yuzu/configuration/settings_theme.h"
+
 namespace {
 
 constexpr int DialogWidth = 520;
@@ -31,37 +33,6 @@ QColor Blend(const QColor& foreground, const QColor& background, double alpha) {
     return QColor::fromRgbF(foreground.redF() * alpha + background.redF() * (1.0 - alpha),
                             foreground.greenF() * alpha + background.greenF() * (1.0 - alpha),
                             foreground.blueF() * alpha + background.blueF() * (1.0 - alpha));
-}
-
-struct ThemeColors {
-    QColor text;
-    QColor muted;
-    QColor track;
-    QColor accent;
-    QColor accent_warm;
-    QColor ok;
-};
-
-ThemeColors ColorsFor(const QPalette& palette) {
-    const QColor window = palette.color(QPalette::Window);
-    const QColor text = palette.color(QPalette::WindowText);
-    const bool dark = qGray(window.rgb()) < qGray(text.rgb());
-    QColor track = palette.color(QPalette::Midlight);
-    if (!track.isValid() || track == window) {
-        track = Blend(palette.color(QPalette::Button), window, 0.75);
-    }
-    const QColor accent = palette.color(QPalette::Highlight);
-    QColor accent_warm = accent;
-    int hue = 0;
-    int saturation = 0;
-    int value = 0;
-    int alpha = 0;
-    accent_warm.getHsv(&hue, &saturation, &value, &alpha);
-    if (hue >= 0) {
-        accent_warm.setHsv((hue + 35) % 360, saturation, std::min(255, value + 8), alpha);
-    }
-    const QColor ok = dark ? QColor(QStringLiteral("#3ddc97")) : QColor(QStringLiteral("#157a4e"));
-    return {text, Blend(text, window, 0.68), track, accent, accent_warm, ok};
 }
 
 double MemoryRatio(u64 bytes, u64 target_gib) {
@@ -143,18 +114,19 @@ protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
-        const ThemeColors colors = ColorsFor(palette());
+        SettingsTheme colors;
+        colors.Update(palette());
 
         const QRectF ring = QRectF(rect()).adjusted(8.0, 8.0, -8.0, -8.0);
         constexpr qreal thickness = 10.0;
 
-        painter.setPen(QPen(colors.track, thickness, Qt::SolidLine, Qt::RoundCap));
+        painter.setPen(QPen(colors.midlight(), thickness, Qt::SolidLine, Qt::RoundCap));
         painter.drawEllipse(ring);
 
         QLinearGradient gradient(ring.topRight(), ring.bottomLeft());
-        gradient.setColorAt(0.0, colors.accent);
-        gradient.setColorAt(0.5, Blend(colors.accent, colors.accent_warm, 0.5));
-        gradient.setColorAt(1.0, colors.accent_warm);
+        gradient.setColorAt(0.0, colors.highlight());
+        gradient.setColorAt(0.5, Blend(colors.highlight(), colors.highlightPressed(), 0.5));
+        gradient.setColorAt(1.0, colors.highlightPressed());
         painter.setPen(QPen(QBrush(gradient), thickness, Qt::SolidLine, Qt::RoundCap));
 
         const qreal fraction = std::clamp(percent_, 0, 100) / 100.0;
@@ -168,14 +140,14 @@ protected:
         percent_font.setPixelSize(24);
         percent_font.setBold(true);
         painter.setFont(percent_font);
-        painter.setPen(colors.text);
+        painter.setPen(colors.text());
         const QRectF percent_rect(ring.left(), ring.top() + 31.0, ring.width(), 32.0);
         painter.drawText(percent_rect, Qt::AlignCenter, QStringLiteral("%1%").arg(percent_));
 
         QFont target_font = font();
         target_font.setPixelSize(11);
         painter.setFont(target_font);
-        painter.setPen(colors.muted);
+        painter.setPen(colors.muted());
         const QRectF target_rect(ring.left(), ring.top() + 63.0, ring.width(), 18.0);
         painter.drawText(target_rect, Qt::AlignCenter, QObject::tr("of target"));
     }
@@ -197,24 +169,25 @@ protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
-        const ThemeColors colors = ColorsFor(palette());
+        SettingsTheme colors;
+        colors.Update(palette());
         const qreal width = static_cast<qreal>(this->width());
         constexpr qreal track_height = 6.0;
         const qreal track_y = (height() - track_height) / 2.0;
         const QRectF track(0.0, track_y, width, track_height);
         painter.setPen(Qt::NoPen);
-        painter.setBrush(colors.track);
+        painter.setBrush(colors.midlight());
         painter.drawRoundedRect(track, track_height / 2.0, track_height / 2.0);
 
         const qreal fill_width = std::clamp(value_ratio_, 0.0, 1.0) * width;
         if (fill_width > 0.0) {
             QLinearGradient fill(track.topLeft(), track.topRight());
             if (ok_) {
-                fill.setColorAt(0.0, colors.ok);
-                fill.setColorAt(1.0, Blend(colors.ok, palette().color(QPalette::Window), 0.7));
+                fill.setColorAt(0.0, colors.success());
+                fill.setColorAt(1.0, Blend(colors.success(), colors.window(), 0.7));
             } else {
-                fill.setColorAt(0.0, colors.accent);
-                fill.setColorAt(1.0, colors.accent_warm);
+                fill.setColorAt(0.0, colors.highlight());
+                fill.setColorAt(1.0, colors.highlightPressed());
             }
             painter.setBrush(fill);
             const qreal radius = track_height / 2.0;
@@ -224,8 +197,8 @@ protected:
         }
 
         const qreal marker_x = std::clamp(target_ratio_, 0.0, 1.0) * (width - 1.0);
-        painter.setPen(QPen(Blend(colors.text, colors.track, 0.75), 2.0, Qt::SolidLine,
-                            Qt::RoundCap));
+        painter.setPen(QPen(Blend(colors.text(), colors.midlight(), 0.75), 2.0,
+                            Qt::SolidLine, Qt::RoundCap));
         painter.drawLine(QPointF(marker_x, 0.5), QPointF(marker_x, height() - 0.5));
     }
 
@@ -239,7 +212,8 @@ void AddRequirement(QVBoxLayout* layout, const QString& name, const QString& sta
                     const QString& detail, double value_ratio, bool ok, QWidget* parent) {
     auto* row = new QWidget(parent);
     row->setAttribute(Qt::WA_TranslucentBackground);
-    const ThemeColors colors = ColorsFor(row->palette());
+    SettingsTheme colors;
+    colors.Update(row->palette());
     auto* row_layout = new QVBoxLayout(row);
     row_layout->setContentsMargins(0, 0, 0, 0);
     row_layout->setSpacing(4);
@@ -252,7 +226,7 @@ void AddRequirement(QVBoxLayout* layout, const QString& name, const QString& sta
     name_font.setPixelSize(13);
     name_font.setBold(true);
     name_label->setFont(name_font);
-    name_label->setStyleSheet(QStringLiteral("color: %1;").arg(colors.text.name()));
+    name_label->setStyleSheet(QStringLiteral("color: %1;").arg(colors.text().name()));
     auto* status_label = new QLabel(status, row);
     QFont status_font = status_label->font();
     status_font.setPixelSize(10);
@@ -260,7 +234,7 @@ void AddRequirement(QVBoxLayout* layout, const QString& name, const QString& sta
     status_font.setLetterSpacing(QFont::AbsoluteSpacing, 0.7);
     status_label->setFont(status_font);
     status_label->setStyleSheet(
-        QStringLiteral("color: %1;").arg(ok ? colors.ok.name() : colors.accent.name()));
+        QStringLiteral("color: %1;").arg(ok ? colors.success().name() : colors.highlight().name()));
     header->addWidget(name_label);
     header->addStretch(1);
     header->addWidget(status_label);
@@ -270,7 +244,7 @@ void AddRequirement(QVBoxLayout* layout, const QString& name, const QString& sta
     QFont detail_font = detail_label->font();
     detail_font.setPixelSize(12);
     detail_label->setFont(detail_font);
-    detail_label->setStyleSheet(QStringLiteral("color: %1;").arg(colors.muted.name()));
+    detail_label->setStyleSheet(QStringLiteral("color: %1;").arg(colors.muted().name()));
     detail_label->setWordWrap(true);
     row_layout->addWidget(detail_label);
 
@@ -284,9 +258,12 @@ QLabel* MakeChip(const QString& text, QWidget* parent) {
     QFont chip_font = chip->font();
     chip_font.setPixelSize(11);
     chip->setFont(chip_font);
+    SettingsTheme colors;
+    colors.Update(parent->palette());
     chip->setStyleSheet(
-        QStringLiteral("QLabel { color: palette(window-text); background: palette(button); "
-                       "border: 1px solid palette(mid); border-radius: 8px; padding: 6px 12px; }"));
+        QStringLiteral("QLabel { color: %1; background: %2; border: 1px solid %3; "
+                       "border-radius: 8px; padding: 6px 12px; }")
+            .arg(colors.text().name(), colors.button().name(), colors.mid().name()));
     return chip;
 }
 
@@ -318,8 +295,9 @@ HardwareWarningDialog::HardwareWarningDialog(const HardwareWarning::HardwareInfo
     heading_font.setPixelSize(22);
     heading_font.setBold(true);
     heading->setFont(heading_font);
-    const ThemeColors colors = ColorsFor(palette());
-    heading->setStyleSheet(QStringLiteral("color: %1;").arg(colors.accent.name()));
+    SettingsTheme colors;
+    colors.Update(palette());
+    heading->setStyleSheet(QStringLiteral("color: %1;").arg(colors.highlight().name()));
     header_text->addWidget(heading);
 
     auto* subtitle = new QLabel(
@@ -327,7 +305,7 @@ HardwareWarningDialog::HardwareWarningDialog(const HardwareWarning::HardwareInfo
     QFont subtitle_font = subtitle->font();
     subtitle_font.setPixelSize(13);
     subtitle->setFont(subtitle_font);
-    subtitle->setStyleSheet(QStringLiteral("color: %1;").arg(colors.muted.name()));
+    subtitle->setStyleSheet(QStringLiteral("color: %1;").arg(colors.muted().name()));
     subtitle->setWordWrap(true);
     header_text->addWidget(subtitle);
     header_text->addStretch(1);
@@ -376,7 +354,7 @@ HardwareWarningDialog::HardwareWarningDialog(const HardwareWarning::HardwareInfo
     QFont note_font = note->font();
     note_font.setPixelSize(12);
     note->setFont(note_font);
-    note->setStyleSheet(QStringLiteral("color: %1;").arg(colors.muted.name()));
+    note->setStyleSheet(QStringLiteral("color: %1;").arg(colors.muted().name()));
     layout->addWidget(note);
 
     skip_check = new QCheckBox(tr("Don't show this warning again"), this);

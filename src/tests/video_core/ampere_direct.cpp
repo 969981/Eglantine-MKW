@@ -11,6 +11,7 @@
 #include <spirv/unified1/spirv.hpp11>
 
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/bindless_table.h"
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/frontend/ampere/control_flow.h"
 #include "shader_recompiler/frontend/ampere/instruction.h"
@@ -735,6 +736,56 @@ TEST_CASE("Direct Ampere BRX finds a jump table loaded before an if/else",
     }
 }
 
+TEST_CASE("Direct Ampere BRX finds a jump table bounded before an if/else",
+          "[ampere_direct][video_core]") {
+    const auto program = [](u32 branch_at, u32 skipped) {
+        std::vector<Instruction> code{
+            NOP,
+            NOP,
+            {{0x04047817U, 1U, 0x03800000U, Sched}},
+            NOP,
+            NOP,
+            {{0x00007941U, 0U, 0x03800000U, Sched}},
+            {{0x04047819U, 2U, 0x000006ffU, Sched}},
+            {{0x04047b82U, (1U << 22), 0x00000800U, Sched}},
+            NOP,
+        };
+        const auto skip_rel = Rel50(static_cast<s64>(skipped) * 16);
+        code[branch_at] = {{0x00000947U, skip_rel[0], 0x03800000U | skip_rel[1], Sched}};
+        const auto brx_rel = Rel50(-10 * 16);
+        code.push_back({{0x04007949U, brx_rel[0], 0x03800000U | brx_rel[1], Sched}});
+        code.push_back({{0x00057802U, 11U, 0xf00U, Sched}});
+        code.push_back(EXIT);
+        code.push_back({{0x00057802U, 22U, 0xf00U, Sched}});
+        code.push_back(EXIT);
+        const auto self_rel = Rel50(-16);
+        code.push_back({{0x00007947U, self_rel[0], 0x03800000U | self_rel[1], Sched}});
+        return code;
+    };
+    const std::vector<u32> targets{10U * 16U, 12U * 16U};
+    const auto translate = [&](const std::vector<Instruction>& code) {
+        IrPools pools;
+        return CountSyntaxNodes(TranslateDirect(pools, code, targets),
+                                Shader::IR::AbstractSyntaxNode::Type::If);
+    };
+    SECTION("the branch joins between the bound and the shift") {
+        CHECK(translate(program(3U, 1U)) >= 2);
+    }
+    SECTION("a branch skips the bound") {
+        CHECK_THROWS_AS(translate(program(0U, 2U)), Shader::NotImplementedException);
+    }
+    SECTION("a branch skips the shift") {
+        CHECK_THROWS_AS(translate(program(3U, 3U)), Shader::NotImplementedException);
+    }
+    SECTION("a sync before the bound joins after it") {
+        auto code = program(4U, 0U);
+        const auto join_rel = Rel50(3 * 16);
+        code[0] = {{0x00007945U, join_rel[0], 0x03800000U | join_rel[1], Sched}};
+        code[1] = {{0x00000941U, 0U, 0x03800000U, Sched}};
+        CHECK_THROWS_AS(translate(code), Shader::NotImplementedException);
+    }
+}
+
 TEST_CASE("Direct Ampere BRX keeps its table next to a narrow surface load",
           "[ampere_direct][video_core]") {
     const auto code_with_load = [](u32 rd, u32 mask) {
@@ -933,6 +984,55 @@ TEST_CASE("Direct Ampere translates SGXT with a register bit count", "[ampere_di
     CHECK_FALSE(static_cast<bool>(AnalyzeProgram(wrap_mode)));
 }
 
+TEST_CASE("Direct Ampere shifts a constant buffer value by a register",
+          "[ampere_direct][video_core]") {
+    const Instruction shift{{0xff071619U, 0x00c00700U, 0x00010606U, 0x080fe400U}};
+    const std::array<Instruction, 3> code{{
+        shift,
+        {{0x06007386U, (8U << 8) | 7U, 0x0010a900U, Sched}},
+        EXIT,
+    }};
+    IrPools pools;
+    const auto program = TranslateDirect(pools, code);
+    CHECK(CountOpcode(program, Shader::IR::Opcode::GetCbufU32) == 1);
+    CHECK(CountOpcode(program, Shader::IR::Opcode::ShiftLeftLogical32) == 1);
+
+    for (const Instruction& rejected :
+         {Instruction{{0x08071619U, 0x00c00700U, 0x00010606U, 0x080fe400U}},
+          Instruction{{0xff071619U, 0x00c00700U, 0x00011606U, 0x080fe400U}},
+          Instruction{{0xff071619U, 0x00c00700U, 0x00000606U, 0x080fe400U}},
+          Instruction{{0xff071619U, 0x40c00700U, 0x00010606U, 0x080fe400U}}}) {
+        CAPTURE(rejected.words[0], rejected.words[1], rejected.words[2]);
+        const std::array<Instruction, 2> other{{rejected, EXIT}};
+        CHECK_FALSE(static_cast<bool>(AnalyzeProgram(other)));
+    }
+}
+
+TEST_CASE("Direct Ampere translates the uniform SGXT", "[ampere_direct][video_core]") {
+    const std::array<Instruction, 7> code{{
+        {{0x00047ab9U, 0x100U << 6, 4U << 9, Sched}},
+        {{0x0405789aU, 1U, 0x08000000U, Sched}},
+        {{0x0406789aU, 12U, 0x08000200U, Sched}},
+        {{0x00107c02U, 5U, 0x08000f00U, Sched}},
+        {{0x00117c02U, 6U, 0x08000f00U, Sched}},
+        {{0x06007386U, (8U << 8) | 16U, 0x0010ab00U, Sched}},
+        EXIT,
+    }};
+    IrPools pools;
+    const auto program = TranslateDirect(pools, code);
+    CHECK(CountOpcode(program, Shader::IR::Opcode::BitFieldUExtract) == 1);
+    CHECK(CountOpcode(program, Shader::IR::Opcode::BitFieldSExtract) == 1);
+
+    for (const Instruction& rejected : {Instruction{{0x0405789aU, 1U, 0x08000800U, Sched}},
+                                        Instruction{{0x0405789aU, 1U, 0U, Sched}},
+                                        Instruction{{0x0440789aU, 1U, 0x08000000U, Sched}},
+                                        Instruction{{0x0405789aU, 33U, 0x08000000U, Sched}}}) {
+        CAPTURE(rejected.words[0], rejected.words[1], rejected.words[2]);
+        const std::array<Instruction, 2> other{{rejected, EXIT}};
+        CHECK_FALSE(static_cast<bool>(AnalyzeProgram(other)));
+    }
+}
+
 TEST_CASE("Direct Ampere reads unpacked TEX operands after the coordinates",
           "[ampere_direct][video_core]") {
     const auto mov = [](u32 rd, f32 value) -> Instruction {
@@ -1068,6 +1168,99 @@ TEST_CASE("Direct Ampere translates Batch B1 FP16, conversions, IPA.SC, and FSWZ
     CHECK(CountOpcode(sc_prog, Shader::IR::Opcode::FPMul32) == 0);
 }
 
+TEST_CASE("Direct Ampere preserves packed half reductions with and without native FP16",
+          "[ampere_direct][video_core][ampere_reduction]") {
+    using Shader::IR::Opcode;
+    const std::array<Instruction, 5> code{{
+        {{0x00067919U, 0U, 0x25U << 8, Sched}},
+        {{0x00077802U, 0x10U, 0x00000f00U, Sched}},
+        {{0x00087802U, 0xbc003800U, 0x00000f00U, Sched}},
+        {{0x0600798eU, (4U << 8) | 8U, 0x0010e900U, Sched}},
+        EXIT,
+    }};
+    const auto analysis = AnalyzeProgram(code, {});
+    INFO(analysis.error);
+    REQUIRE(static_cast<bool>(analysis));
+    for (const bool native_half : {true, false}) {
+        IrPools pools;
+        TestEnv env;
+        auto host = MakeHostInfo();
+        host.nvn_raw_global_memory = true;
+        host.nvn_raw_global_table_ssbo = true;
+        host.support_float16 = native_half;
+        Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow;
+        auto program = TranslateProgram(pools.inst, pools.block, flow, env, code, {},
+                                        analysis.uses_async_copy, &analysis.branch_targets, host);
+        Shader::Optimization::VerificationPass(program);
+        const Opcode expected{native_half ? Opcode::GlobalAtomicAddF16x2
+                                          : Opcode::GlobalAtomicAddF32x2};
+        CHECK(CountOpcode(program, expected) == 1);
+        auto profile = MakeProfile();
+        profile.support_raw_global_memory = true;
+        CHECK_FALSE(Shader::Backend::SPIRV::EmitSPIRV(profile, program).empty());
+    }
+    for (const u32 mode : {0x0090e900U, 0x0010eb00U}) {
+        auto unsupported = code;
+        unsupported[3].words[2] = mode;
+        CHECK_FALSE(static_cast<bool>(AnalyzeProgram(unsupported, {})));
+    }
+}
+
+TEST_CASE("Direct Ampere LDG.STRONG.SM separates descriptor and uniform addresses",
+          "[ampere_direct][video_core][ldg-address]") {
+    namespace IR = Shader::IR;
+    const auto check = [](u32 mode, bool adds_uniform) {
+        INFO("LDG mode " << mode);
+        const std::array code{Instruction{{0x08107981U, 0xffffe00aU, mode, Sched}}, EXIT};
+        const auto analysis = AnalyzeProgram(code);
+        INFO(analysis.error);
+        REQUIRE(static_cast<bool>(analysis));
+        TestEnv env{{}, 2U, Shader::Stage::Compute};
+        Shader::ObjectPool<IR::Inst> pool;
+        IR::Block block{pool};
+        u32 texture_buffer = ~0U;
+        Shader::Ampere::TranslateBlock(env, &block, code, Shader::Ampere::LocationOf(0).Offset(),
+                                       Shader::Ampere::LocationOf(1).Offset(), {},
+                                       analysis.uses_async_copy, texture_buffer,
+                                       &analysis.branch_targets);
+        std::vector<IR::Reg> reads;
+        u32 offsets{};
+        u32 loads{};
+        for (const auto& inst : block.Instructions()) {
+            if (inst.GetOpcode() == IR::Opcode::GetRegister) {
+                reads.push_back(inst.Arg(0).Reg());
+            } else if (inst.GetOpcode() == IR::Opcode::IAdd64) {
+                REQUIRE(inst.Arg(1).IsImmediate());
+                CHECK(inst.Arg(1).U64() == u64{0} - 32);
+                ++offsets;
+            } else if (inst.GetOpcode() == IR::Opcode::LoadGlobal128) {
+                ++loads;
+            }
+        }
+        CHECK(loads == 1);
+        CHECK(offsets == 1);
+        CHECK(std::ranges::count(reads, IR::Reg::R8) == 1);
+        CHECK(std::ranges::count(reads, IR::Reg::R9) == 1);
+        CHECK(reads.size() == (adds_uniform ? 4U : 2U));
+    };
+    check(0x0c1ebd00U, false);
+    check(0x0c1e1d00U, false);
+    check(0x0c1ead00U, true);
+
+    for (u32 width = 0; width <= 6; ++width) {
+        const std::array code{
+            Instruction{{0x08107981U, 0x200aU, 0x0c1eb100U | (width << 9), Sched}}, EXIT};
+        CHECK(static_cast<bool>(AnalyzeProgram(code)));
+    }
+    for (const Instruction& invalid : std::array{
+             Instruction{{0x09107981U, 0x200aU, 0x0c1ebd00U, Sched}},
+             Instruction{{0x08107981U, 0x200aU, 0x0c1ebf00U, Sched}},
+             Instruction{{0x08107981U, 0x200aU, 0x081ebd00U, Sched}},
+         }) {
+        CHECK_FALSE(static_cast<bool>(AnalyzeProgram(std::array{invalid, EXIT})));
+    }
+}
+
 TEST_CASE("Direct Ampere translates Batch B2 memory, atomics, barriers, LDGSTS, and local spill",
           "[ampere_direct][video_core]") {
     const std::array<Instruction, 21> code{{
@@ -1191,12 +1384,90 @@ TEST_CASE("Direct Ampere translates Batch B2 ALD/AST, OUT, and ISBERD/ISBEWR",
     CHECK(CountOpcode(mesh, Shader::IR::Opcode::IsbeWriteAttribute) == 1);
 }
 
-TEST_CASE("Direct Ampere translates surface stores and atomics with a register handle",
+TEST_CASE("Direct Ampere selects unsigned halves of stage buffer attributes",
+          "[ampere_direct][isbe][video_core]") {
+    using Shader::IR::Opcode;
+    for (const bool high : {false, true}) {
+        const u32 read_offset{high ? 2U : 24U};
+        const u32 write_offset{high ? 24U : 26U};
+        const std::array<Instruction, 3> code{{
+            {{0xff057923U, read_offset << 8, high ? 0x3400U : 0xb400U, Sched}},
+            {{0xff007927U, (write_offset << 8) | 5U, 0xb400U, Sched}},
+            EXIT,
+        }};
+        const auto analysis = AnalyzeProgram(code, {});
+        INFO(analysis.error);
+        REQUIRE(static_cast<bool>(analysis));
+        IrPools pools;
+        TestEnv env{{}, 2U, Shader::Stage::Task};
+        Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow;
+        const auto program =
+            TranslateProgram(pools.inst, pools.block, flow, env, code, {}, analysis.uses_async_copy,
+                             &analysis.branch_targets, MakeHostInfo());
+        REQUIRE(CountOpcode(program, Opcode::IsbeWriteAttribute) == 1);
+        for (const Shader::IR::Block* block : program.blocks) {
+            for (const Shader::IR::Inst& inst : block->Instructions()) {
+                if (inst.GetOpcode() != Opcode::IsbeWriteAttribute) {
+                    continue;
+                }
+                CHECK(inst.Flags<bool>());
+                REQUIRE(inst.Arg(0).IsImmediate());
+                CHECK(inst.Arg(0).U32() == write_offset);
+                REQUIRE_FALSE(inst.Arg(1).IsImmediate());
+                const auto* extract = inst.Arg(1).InstRecursive();
+                REQUIRE(extract->GetOpcode() == Opcode::BitFieldUExtract);
+                REQUIRE(extract->Arg(1).IsImmediate());
+                REQUIRE(extract->Arg(2).IsImmediate());
+                CHECK(extract->Arg(1).U32() == (high ? 16U : 0U));
+                CHECK(extract->Arg(2).U32() == 16U);
+                REQUIRE_FALSE(extract->Arg(0).IsImmediate());
+                const auto* read = extract->Arg(0).InstRecursive();
+                REQUIRE(read->GetOpcode() == (high ? Opcode::IsbeRead : Opcode::IsbeReadOutput));
+                REQUIRE(read->Arg(0).IsImmediate());
+                CHECK(read->Arg(0).U32() == (read_offset & ~3U));
+            }
+        }
+    }
+}
+
+TEST_CASE("Direct Ampere rejects unsupported stage buffer write modes",
+          "[ampere_direct][isbe][video_core]") {
+    for (const u32 mode : {0x8400U, 0x3400U, 0xbc00U, 0xf400U}) {
+        const std::array<Instruction, 2> code{{{{0xff007927U, 5U, mode, Sched}}, EXIT}};
+        CHECK_FALSE(static_cast<bool>(AnalyzeProgram(code, {})));
+    }
+}
+
+TEST_CASE("Direct Ampere exchanges a surface word through a bound handle",
           "[ampere_direct][video_core]") {
+    const std::array<Instruction, 3> code{{
+        {{0x10ff7593U, 0x20001c03U, 0x041ee000U, 0x0001e200U}},
+        {{0x10007593U, 0x20001c03U, 0x011ee000U, 0x0001e200U}},
+        EXIT,
+    }};
+    const auto analysis = AnalyzeProgram(code, {});
+    INFO(analysis.error);
+    REQUIRE(static_cast<bool>(analysis));
+    IrPools pools;
+    const auto program = TranslateDirect(pools, code);
+    CHECK(CountOpcode(program, Shader::IR::Opcode::ImageAtomicExchange32) == 1U);
+    CHECK(CountOpcode(program, Shader::IR::Opcode::ImageAtomicUMax32) == 1U);
+    for (const u32 operation : {1U, 3U, 4U, 9U, 15U}) {
+        CAPTURE(operation);
+        const std::array<Instruction, 2> other{{
+            {{0x10ff7593U, 0x20001c03U, 0x001ee000U | (operation << 23), 0x0001e200U}},
+            EXIT,
+        }};
+        CHECK_FALSE(static_cast<bool>(AnalyzeProgram(other, {})));
+    }
+}
+
+TEST_CASE("Direct Ampere translates surface stores and atomics with a register handle",
+          "[ampere_direct][video_core][storage-image-type]") {
     const auto mov_cbuf = [](u32 rd, u32 byte_off) -> Instruction {
         return {{0xff007a02U | (rd << 16), (2U << 22) | (byte_off << 6), 0x00000f00U, Sched}};
     };
-    const std::array<Instruction, 13> code{{
+    const std::array<Instruction, 14> code{{
         {{0x00007919U, 0U, 0x25U << 8, Sched}},
         {{0x00017802U, 0U, 0x00000f00U, Sched}},
         {{0x00027802U, 1U, 0x00000f00U, Sched}},
@@ -1205,6 +1476,7 @@ TEST_CASE("Direct Ampere translates surface stores and atomics with a register h
         mov_cbuf(10U, 0x18U),
         mov_cbuf(15U, 0x1cU),
         {{0x02027394U, 0x20000001U, 0x001ee008U, Sched}},
+        {{0x04127394U, 0x6000000cU, 0x011ee00aU, Sched}},
         {{0x08107394U, 0x2000000fU, 0x041ee00eU, Sched}},
         {{0x0400799cU, 0x6000000cU, 0x00100f0aU, Sched}},
         {{0x1000799cU, 0xa0000000U, 0x00100f0fU, Sched}},
@@ -1215,7 +1487,11 @@ TEST_CASE("Direct Ampere translates surface stores and atomics with a register h
     INFO(analysis.error);
     REQUIRE(static_cast<bool>(analysis));
     IrPools pools;
-    const auto prog = TranslateDirect(pools, code);
+    TestEnv env{{}, analysis.required_texture_buffer != ~0U ? analysis.required_texture_buffer : 2U};
+    Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_pool;
+    auto prog = TranslateProgram(pools.inst, pools.block, flow_pool, env, code, {},
+                                 analysis.uses_async_copy, &analysis.branch_targets, MakeHostInfo());
+    Shader::Optimization::VerificationPass(prog);
     CHECK(CountOpcode(prog, Shader::IR::Opcode::ImageAtomicIAdd32) == 1U);
     CHECK(CountOpcode(prog, Shader::IR::Opcode::ImageAtomicExchange32) == 1U);
     CHECK(CountOpcode(prog, Shader::IR::Opcode::ImageWrite) == 3U);
@@ -1243,10 +1519,50 @@ TEST_CASE("Direct Ampere translates surface stores and atomics with a register h
     };
     using Shader::TextureType;
     CHECK(uses_handle(Shader::IR::Opcode::ImageAtomicIAdd32, TextureType::Buffer, 0x10U));
+    CHECK(uses_handle(Shader::IR::Opcode::ImageAtomicUMax32, TextureType::Color2D, 0x18U));
     CHECK(uses_handle(Shader::IR::Opcode::ImageAtomicExchange32, TextureType::Buffer, 0x14U));
     CHECK(uses_handle(Shader::IR::Opcode::ImageWrite, TextureType::Color2D, 0x18U));
     CHECK(uses_handle(Shader::IR::Opcode::ImageWrite, TextureType::Color3D, 0x1cU));
     CHECK(uses_handle(Shader::IR::Opcode::ImageWrite, TextureType::Buffer, 0x18U));
+
+    const auto spirv = Shader::Backend::SPIRV::EmitSPIRV(MakeProfile(), prog);
+    REQUIRE(spirv.size() > 5);
+    u32 u32_type{};
+    u32 f32_type{};
+    bool atomic_buffer{};
+    bool atomic_2d{};
+    bool typeless_buffer{};
+    u32 texel_pointers{};
+    for (size_t at = 5; at < spirv.size(); at += spirv[at] >> 16) {
+        const u32 words = spirv[at] >> 16;
+        REQUIRE(words != 0);
+        REQUIRE(words <= spirv.size() - at);
+        const auto op = static_cast<spv::Op>(spirv[at] & 0xffffU);
+        if (op == spv::Op::OpTypeInt && words == 4 && spirv[at + 2] == 32 &&
+            spirv[at + 3] == 0) {
+            u32_type = spirv[at + 1];
+        } else if (op == spv::Op::OpTypeFloat && words == 3 && spirv[at + 2] == 32) {
+            f32_type = spirv[at + 1];
+        } else if (op == spv::Op::OpTypeImage && words >= 9 && spirv[at + 7] == 2) {
+            const auto dim = static_cast<spv::Dim>(spirv[at + 3]);
+            const auto format = static_cast<spv::ImageFormat>(spirv[at + 8]);
+            if (format == spv::ImageFormat::R32ui) {
+                CHECK(spirv[at + 2] == u32_type);
+                atomic_buffer |= dim == spv::Dim::Buffer;
+                atomic_2d |= dim == spv::Dim::Dim2D;
+            } else if (format == spv::ImageFormat::Unknown) {
+                CHECK(spirv[at + 2] == f32_type);
+                typeless_buffer |= dim == spv::Dim::Buffer;
+            }
+        } else if (op == spv::Op::OpImageTexelPointer) {
+            ++texel_pointers;
+        }
+    }
+    CHECK(atomic_buffer);
+    CHECK(atomic_2d);
+    CHECK(typeless_buffer);
+    CHECK(texel_pointers == 3U);
+
     const auto rejects = [](Instruction insn) {
         const std::array<Instruction, 2> program{insn, EXIT};
         return !AnalyzeProgram(program, {});
@@ -1254,6 +1570,127 @@ TEST_CASE("Direct Ampere translates surface stores and atomics with a register h
     CHECK(rejects({{0x0400799cU, 0x6000000cU, 0x00100fffU, Sched}}));
     CHECK(rejects({{0x0400799cU, 0x6000000cU, 0x0010000aU, Sched}}));
     CHECK(rejects({{0x02027394U, 0x20000001U, 0x009ee008U, Sched}}));
+}
+
+TEST_CASE("Direct Ampere reads a fragment sample index with PIXLD.MY_INDEX",
+          "[ampere_direct][video_core][pixld]") {
+    const std::array<Instruction, 4> code{{
+        {{0x00007925U, 0U, 0x000ec000U, 0x000e2200U}},
+        {{0x00017925U, 0U, 0x000ec000U, 0x000e6200U}},
+        {{0x00027925U, 0U, 0x000ec000U, 0x000e6200U}},
+        EXIT,
+    }};
+    IrPools pools;
+    const auto program = TranslateDirect(pools, code, {}, {}, Shader::Stage::Fragment);
+    CHECK(program.info.uses_sample_id);
+    CHECK(CountOpcode(program, Shader::IR::Opcode::SampleId) >= 1);
+    auto variant = code;
+    variant[0].words[2] ^= 1U << 14;
+    CHECK_FALSE(static_cast<bool>(AnalyzeProgram(variant)));
+    variant = code;
+    variant[0].words[2] ^= 1U << 17;
+    CHECK_FALSE(static_cast<bool>(AnalyzeProgram(variant)));
+}
+
+TEST_CASE("Direct Ampere reads signed 2D offsets after a uniform-handle coordinate pair",
+          "[ampere_direct][video_core][tld]") {
+    using Shader::IR::Opcode;
+    using Shader::IR::Value;
+    const std::array<Instruction, 7> code{{
+        {{0xff067ab9U, 0x00800800U, 0x00000800U, Sched}},
+        {{0x001c7802U, 23U, 0x00000f00U, Sched}},
+        {{0x001d7802U, 42U, 0x00000f00U, Sched}},
+        {{0x000c7802U, 0x8765ff7dU, 0x00000f00U, Sched}},
+        {{0x1c0c7f66U, 0x3000060cU, 0x0c9e1715U, 0x00214200U}},
+        {{0xff007388U, 12U, 4U << 9, Sched}},
+        EXIT,
+    }};
+    IrPools pools;
+    const auto program = TranslateDirect(pools, code);
+    REQUIRE(CountOpcode(program, Opcode::ImageFetch) == 1);
+    for (const auto* block : program.blocks) {
+        for (const auto& inst : block->Instructions()) {
+            if (inst.GetOpcode() != Opcode::ImageFetch) {
+                continue;
+            }
+            const auto* coords = inst.Arg(1).TryInstRecursive();
+            REQUIRE(coords);
+            REQUIRE(coords->GetOpcode() == Opcode::CompositeConstructU32x2);
+            CHECK(coords->Arg(0) == Value{23U});
+            CHECK(coords->Arg(1) == Value{42U});
+            const auto* offset = inst.Arg(2).TryInstRecursive();
+            REQUIRE(offset);
+            REQUIRE(offset->GetOpcode() == Opcode::CompositeConstructU32x2);
+            CHECK(offset->Arg(0) == Value{static_cast<u32>(-3)});
+            CHECK(offset->Arg(1) == Value{7U});
+            CHECK(inst.Arg(3) == Value{0U});
+        }
+    }
+    auto variant = code;
+    variant[4] = Instruction{{0x14047f66U, 0x30000611U, 0x0c9e1711U, 0x002f4200U}};
+    CHECK(static_cast<bool>(AnalyzeProgram(variant)));
+    variant[4].words[0] |= 1U << 24;
+    CHECK_FALSE(static_cast<bool>(AnalyzeProgram(variant)));
+    variant = code;
+    variant[4].words[1] |= 255U;
+    CHECK_FALSE(static_cast<bool>(AnalyzeProgram(variant)));
+    for (const u32 bit : {13U, 14U, 15U, 16U, 24U}) {
+        variant = code;
+        variant[4].words[2] |= 1U << bit;
+        CHECK_FALSE(static_cast<bool>(AnalyzeProgram(variant)));
+    }
+    variant = code;
+    variant[4].words[1] |= 1U << 31;
+    CHECK_FALSE(static_cast<bool>(AnalyzeProgram(variant)));
+}
+
+TEST_CASE("Direct Ampere offsets the texel coordinates of a 2D array fetch",
+          "[ampere_direct][video_core][ampere_array_fetch]") {
+    using Shader::IR::Opcode;
+    using Shader::IR::Value;
+    const std::array<Instruction, 7> code{{
+        {{0x00087802U, 0x12340003U, 0x00000f00U, Sched}},
+        {{0x00097802U, 23U, 0x00000f00U, Sched}},
+        {{0x000c7802U, 42U, 0x00000f00U, Sched}},
+        {{0x000d7802U, 0x8765ff7dU, 0x00000f00U, Sched}},
+        {{0x08107b66U, 0xb000040cU, 0x009e11ffU, Sched}},
+        {{0xff007388U, 16U, 4U << 9, Sched}},
+        EXIT,
+    }};
+    IrPools pools;
+    const auto program = TranslateDirect(pools, code);
+    REQUIRE(CountOpcode(program, Opcode::ImageFetch) == 1);
+    for (const Shader::IR::Block* block : program.blocks) {
+        for (const Shader::IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() != Opcode::ImageFetch) {
+                continue;
+            }
+            const auto info = inst.Flags<Shader::IR::TextureInstInfo>();
+            CHECK(info.type == Shader::TextureType::ColorArray2D);
+            const auto* coords = inst.Arg(1).TryInstRecursive();
+            REQUIRE(coords);
+            REQUIRE(coords->GetOpcode() == Opcode::CompositeConstructU32x3);
+            CHECK(coords->Arg(0) == Value{23U});
+            CHECK(coords->Arg(1) == Value{42U});
+            CHECK(coords->Arg(2) == Value{3U});
+            const auto* offset = inst.Arg(2).TryInstRecursive();
+            REQUIRE(offset);
+            REQUIRE(offset->GetOpcode() == Opcode::CompositeConstructU32x2);
+            CHECK(offset->Arg(0) == Value{static_cast<u32>(-3)});
+            CHECK(offset->Arg(1) == Value{7U});
+            CHECK(inst.Arg(3) == Value{0U});
+        }
+    }
+    auto variant = code;
+    variant[4].words[2] |= 1U << 26;
+    CHECK(static_cast<bool>(AnalyzeProgram(variant, {})));
+    variant[4].words[2] |= 1U << 24;
+    CHECK_FALSE(static_cast<bool>(AnalyzeProgram(variant, {})));
+    for (const u32 source : {13U, 254U, 255U}) {
+        variant = code;
+        variant[4].words[1] = 0xb0000400U | source;
+        CHECK_FALSE(static_cast<bool>(AnalyzeProgram(variant, {})));
+    }
 }
 
 TEST_CASE("Direct Ampere translates Batch B3 textures, gathers, fetches, queries, and surfaces",
@@ -1677,6 +2114,29 @@ TEST_CASE("Native Ampere tessellation uses patch inputs and outputs in Vulkan",
     CHECK_FALSE(AnalyzeProgram(std::array{read_coords, EXIT}, control));
 }
 
+TEST_CASE("NVN bindless arrays cover sampled image types within the original descriptor budget",
+          "[ampere_direct][video_core][bindless]") {
+    CHECK(Shader::BindlessTextureCapacity(false) == 32768U);
+    CHECK(Shader::BindlessTextureCapacity(true) == 36864U);
+    CHECK(Shader::BINDLESS_NVN_IMAGE_COUNT <= 786432U);
+    CHECK_FALSE(Shader::BindlessSupportsType(Shader::TextureType::Buffer));
+    CHECK_FALSE(Shader::BindlessSupportsType(Shader::TextureType::Color2DRect));
+    std::array<bool, Shader::BINDLESS_BINDING_COUNT> used{};
+    used[Shader::BINDLESS_SAMPLER_BINDING] = true;
+    for (u32 klass = 0; klass < Shader::BINDLESS_CLASS_COUNT; ++klass) {
+        for (u32 type = 0; type < Shader::BINDLESS_TYPE_COUNT; ++type) {
+            const auto image = static_cast<Shader::TextureType>(type);
+            CHECK(Shader::BindlessSupportsType(image));
+            CHECK(Shader::BindlessTextureBinding(image, klass) == 1 + type + 8 * klass);
+            const u32 binding = Shader::NvnBindlessTextureBinding(image, klass);
+            REQUIRE(binding < used.size());
+            REQUIRE_FALSE(used[binding]);
+            used[binding] = true;
+        }
+    }
+    CHECK(std::ranges::all_of(used, [](bool set) { return set; }));
+}
+
 TEST_CASE("SPIR-V backend deduplicates bindless texture lookups per basic block",
           "[ampere_direct][video_core]") {
     const auto mov_cbuf = [](u32 rd, u32 bank, u32 byte_off) -> Instruction {
@@ -1726,6 +2186,7 @@ TEST_CASE("SPIR-V backend deduplicates bindless texture lookups per basic block"
     auto host = MakeHostInfo();
     host.nvn_bindless_table = true;
     auto profile = MakeProfile();
+    profile.nvn_bindless_table = true;
     profile.support_sampled_image_array_nonuniform_indexing = true;
 
     IrPools pools;
@@ -1744,6 +2205,22 @@ TEST_CASE("SPIR-V backend deduplicates bindless texture lookups per basic block"
     REQUIRE(!spirv.empty());
     CHECK(count_spv_op(spirv, spv::Op::OpImageSampleExplicitLod) == 3U);
     CHECK(count_spv_op(spirv, spv::Op::OpSampledImage) == 2U);
+    const auto has_constant = [&](u32 value) {
+        for (size_t at = 5; at < spirv.size(); at += spirv[at] >> 16) {
+            const u32 words = spirv[at] >> 16;
+            if (words == 0 || words > spirv.size() - at) {
+                return false;
+            }
+            if (words == 4 && (spirv[at] & 0xffffU) == static_cast<u32>(spv::Op::OpConstant) &&
+                spirv[at + 3] == value) {
+                return true;
+            }
+        }
+        return false;
+    };
+    CHECK(has_constant(Shader::BINDLESS_NVN_TEXTURE_CAPACITY));
+    CHECK(has_constant(Shader::BINDLESS_NVN_TEXTURE_CAPACITY - 1));
+    CHECK(has_constant(Shader::BINDLESS_SAMPLER_CAPACITY - 1));
 }
 
 TEST_CASE("Emulated bindless table takes run-time depth-compare samples only",

@@ -36,7 +36,6 @@ public:
 
 private:
     void EnableInterrupt(s64 wakeup_time);
-    void DisableInterrupt();
     bool GetInterruptEnabled();
     void DoTask();
 

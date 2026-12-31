@@ -46,6 +46,7 @@ struct ImageViewBase {
 
     u64 invalidation_tick = 0;
     u64 modification_tick = 0;
+    u64 serial = 0;
 };
 
 }

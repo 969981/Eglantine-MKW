@@ -147,10 +147,12 @@ public:
     void NotifyHostWrite(u64 address, u64 size) override {
         host_writes.emplace_back(address, size);
     }
-    void NotifyTextureWritten(u64 texture_serial) override {
+    void NotifyTextureWritten(u64 texture_serial, u32 replacement_mask = 0) override {
+        written_masks.push_back(replacement_mask);
         texture_writes.push_back(texture_serial);
     }
-    bool FlushTextureToGuest(u64 texture_serial) override {
+    bool FlushTextureToGuest(u64 texture_serial, u32 replacement_mask = 0) override {
+        flush_masks.push_back(replacement_mask);
         flushed.push_back(texture_serial);
         return true;
     }
@@ -192,6 +194,8 @@ public:
     std::vector<std::pair<u64, u64>> host_writes;
     std::vector<u64> texture_writes;
     std::vector<u64> flushed;
+    std::vector<u32> written_masks;
+    std::vector<u32> flush_masks;
     std::vector<EventCpuNote> event_cpu;
 };
 

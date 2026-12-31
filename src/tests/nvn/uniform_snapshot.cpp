@@ -490,6 +490,62 @@ TEST_CASE("nvn uniform snapshot: PeekWritten avoids intra-frame re-arm and rearm
     CHECK(capture() == nullptr);
 }
 
+TEST_CASE("NVN snapshot rearm follows tracked pool removal and address reuse",
+          "[nvn][nvn-uniform][snapshot-rearm]") {
+    constexpr u64 base = TrackingMemory::BASE;
+    constexpr u64 stride = 0x1000;
+    TrackingMemory memory;
+    UniformSnapshotPools pools;
+    for (u64 i = 0; i < 128; ++i) {
+        const u64 address = base + i * stride;
+        pools.emplace(address, UniformSnapshotPool{address + stride});
+    }
+    UniformSnapshotCpuPages cpu;
+    UniformSnapshotShared shared;
+    shared.Reset(UniformSnapshotMode::Strict);
+    UniformSnapshotScratch scratch;
+    UniformSnapshotTotals totals;
+    const auto capture = [&](u64 address) {
+        const auto list = BindList({{address, 256}});
+        CHECK_FALSE(CaptureUniformSnapshot(list, pools, cpu, shared, memory, 0, scratch, totals));
+    };
+    const auto rearm = [&] {
+        const size_t before = memory.take_calls;
+        RearmUniformSnapshotPools(pools, cpu, memory, scratch.runs, cpu.presents + 1);
+        ++cpu.presents;
+        cpu.last_rearm_presents = cpu.presents;
+        return memory.take_calls - before;
+    };
+    constexpr u64 first = base + 3 * stride;
+    constexpr u64 second = base + 90 * stride;
+    CHECK(rearm() == 0);
+    capture(second);
+    capture(first);
+    capture(first);
+    CHECK(rearm() == 2);
+    pools.erase(first);
+    pools[second] = UniformSnapshotPool{second + stride};
+    capture(second);
+    CHECK(rearm() == 1);
+    pools[first] = UniformSnapshotPool{first + stride};
+    capture(first);
+    CHECK(rearm() == 2);
+    pools[second] = UniformSnapshotPool{second + stride};
+    memory.Fill(first, 256, 0x5a);
+    CHECK(rearm() == 1);
+    const auto list = BindList({{first, 256}});
+    const auto snapshot =
+        CaptureUniformSnapshot(list, pools, cpu, shared, memory, 0, scratch, totals);
+    REQUIRE(snapshot);
+    REQUIRE(snapshot->ranges.size() == 1);
+    CHECK(snapshot->ranges.front().begin == first);
+    REQUIRE(snapshot->bytes.size() == 256);
+    CHECK(snapshot->bytes.front() == 0x5a);
+    pools.clear();
+    CHECK(rearm() == 0);
+    CHECK(cpu.tracked_pools.empty());
+}
+
 TEST_CASE("nvn uniform snapshot: pages rewritten every few frames stay writable between probes",
           "[nvn]") {
     constexpr u64 B = TrackingMemory::BASE;

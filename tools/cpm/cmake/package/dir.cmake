@@ -24,7 +24,7 @@ parse_script_args(args)
 foreach(key ${args})
     parse_key(${key})
 
-    get_cache_path(${package} ${version} cache_path)
+    get_cache_path(${package} ${version} cache_path "${patches}")
 
     cmake_path(ABSOLUTE_PATH cache_path NORMALIZE OUTPUT_VARIABLE abs_path)
     echo("${key}: ${abs_path}")

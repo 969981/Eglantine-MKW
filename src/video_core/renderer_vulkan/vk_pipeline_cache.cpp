@@ -29,6 +29,9 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 
 #include "common/cityhash.h"
 #include "common/env_gate.h"
@@ -42,9 +45,9 @@
 #include "common/literals.h"
 #include "common/memory_detect.h"
 #include "common/scope_exit.h"
+#include "common/switches.h"
 #include "common/thread_worker.h"
 #include "core/core.h"
-#include "core/det_mode.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/exception.h"
@@ -57,6 +60,7 @@
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/memory_manager.h"
+#include "video_core/nx2_compute_writes.h"
 #include "video_core/nx2_knobs.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_spikes.h"
@@ -80,6 +84,7 @@
 #include "video_core/shader_cache.h"
 #include "video_core/shader_environment.h"
 #include "video_core/shader_notify.h"
+#include "video_core/spirv_inline_control.h"
 #include "video_core/shader_warm/shader_warm_builder.h"
 #include "video_core/shader_warm/warm_records.h"
 #include "video_core/surface.h"
@@ -458,7 +463,7 @@ void PrioritizeTranslationThread() {
 }
 
 size_t GetTotalPipelineWorkers(const Device& device) {
-    if (const char* const forced = std::getenv("EDEN_NX2_PIPELINE_WORKERS")) {
+    if (const char* const forced = Common::Switch::Get("EDEN_NX2_PIPELINE_WORKERS")) {
         return std::clamp<size_t>(static_cast<size_t>(std::strtoull(forced, nullptr, 10)), 1, 32);
     }
     const size_t hw_threads =
@@ -483,20 +488,20 @@ size_t GetTotalPipelineWorkers(const Device& device) {
 }
 
 bool AsyncTranslationAllowed() {
-    const char* const value = std::getenv("EDEN_NX2_ASYNC_TRANSLATION");
+    const char* const value = Common::Switch::Get("EDEN_NX2_ASYNC_TRANSLATION");
     return value == nullptr || value[0] != '0';
 }
 
 bool ParallelStagesEnabled() {
     static const bool enabled = [] {
-        const char* const value = std::getenv("EDEN_NX2_PARALLEL_STAGES");
+        const char* const value = Common::Switch::Get("EDEN_NX2_PARALLEL_STAGES");
         return value == nullptr || value[0] != '0';
     }();
     return enabled;
 }
 
 std::chrono::microseconds MillisecondsFromEnv(const char* name, double default_ms) {
-    const char* const value = std::getenv(name);
+    const char* const value = Common::Switch::Find(name);
     const double ms = value != nullptr ? std::strtod(value, nullptr) : default_ms;
     return std::chrono::microseconds{ms > 0.0 ? static_cast<s64>(ms * 1000.0) : 0};
 }
@@ -518,12 +523,74 @@ size_t GraphicsPipelineCacheKey::Hash() const noexcept {
 }
 
 bool GraphicsPipelineCacheKey::operator==(const GraphicsPipelineCacheKey& rhs) const noexcept {
+#if defined(_M_X64) || defined(__x86_64__)
+    static_assert(sizeof(unique_hashes) == 48);
+    const char* const ua = reinterpret_cast<const char*>(unique_hashes.data());
+    const char* const ub = reinterpret_cast<const char*>(rhs.unique_hashes.data());
+    const __m128i u0 = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ua)),
+                                      _mm_loadu_si128(reinterpret_cast<const __m128i*>(ub)));
+    const __m128i u1 = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ua + 16)),
+                                      _mm_loadu_si128(reinterpret_cast<const __m128i*>(ub + 16)));
+    const __m128i u2 = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ua + 32)),
+                                      _mm_loadu_si128(reinterpret_cast<const __m128i*>(ub + 32)));
+    if (_mm_movemask_epi8(_mm_and_si128(_mm_and_si128(u0, u1), u2)) != 0xFFFF) {
+        return false;
+    }
+#else
     if (unique_hashes != rhs.unique_hashes) {
         return false;
     }
-    return std::memcmp(reinterpret_cast<const char*>(this) + sizeof(unique_hashes),
-                       reinterpret_cast<const char*>(&rhs) + sizeof(unique_hashes),
-                       state.Size()) == 0;
+#endif
+    const char* const a = reinterpret_cast<const char*>(this) + sizeof(unique_hashes);
+    const char* const b = reinterpret_cast<const char*>(&rhs) + sizeof(unique_hashes);
+    const size_t size = state.Size();
+    size_t offset = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+    while (offset + 32 <= size) {
+        const __m128i va0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + offset));
+        const __m128i vb0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + offset));
+        const __m128i va1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + offset + 16));
+        const __m128i vb1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + offset + 16));
+        const __m128i eq = _mm_and_si128(_mm_cmpeq_epi8(va0, vb0), _mm_cmpeq_epi8(va1, vb1));
+        if (_mm_movemask_epi8(eq) != 0xFFFF) {
+            return false;
+        }
+        offset += 32;
+    }
+    if (offset + 16 <= size) {
+        const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + offset));
+        const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + offset));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(va, vb)) != 0xFFFF) {
+            return false;
+        }
+        offset += 16;
+    }
+#endif
+    while (offset + sizeof(u64) <= size) {
+        u64 va, vb;
+        std::memcpy(&va, a + offset, sizeof(u64));
+        std::memcpy(&vb, b + offset, sizeof(u64));
+        if (va != vb) {
+            return false;
+        }
+        offset += sizeof(u64);
+    }
+    if (offset + sizeof(u32) <= size) {
+        u32 va, vb;
+        std::memcpy(&va, a + offset, sizeof(u32));
+        std::memcpy(&vb, b + offset, sizeof(u32));
+        if (va != vb) {
+            return false;
+        }
+        offset += sizeof(u32);
+    }
+    while (offset < size) {
+        if (a[offset] != b[offset]) {
+            return false;
+        }
+        ++offset;
+    }
+    return true;
 }
 
 namespace {
@@ -604,12 +671,12 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         LOG_INFO(Render_Vulkan, "Graphics pipelines that share shaders link library parts");
     }
     build_budget = std::chrono::milliseconds{[] {
-        const char* const value = std::getenv("EDEN_NX2_SHADER_BUDGET_MS");
+        const char* const value = Common::Switch::Get("EDEN_NX2_SHADER_BUDGET_MS");
         return value != nullptr ? std::max(1, std::atoi(value)) : 24;
     }()};
     if (use_asynchronous_shaders && AsyncTranslationAllowed() &&
         !device.HasBrokenParallelShaderCompiling()) {
-        if (const char* const threads = std::getenv("EDEN_NX2_TRANSLATION_THREADS")) {
+        if (const char* const threads = Common::Switch::Get("EDEN_NX2_TRANSLATION_THREADS")) {
             num_translation_threads =
                 std::clamp<size_t>(static_cast<size_t>(std::strtoull(threads, nullptr, 10)), 1, 32);
         } else {
@@ -698,7 +765,6 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
             device.IsExtShaderDemoteToHelperInvocationSupported(),
         .support_int64_atomics = device.IsExtShaderAtomicInt64Supported(),
         .support_shared_int64_atomics = device.IsSharedInt64AtomicsSupported(),
-        .support_derivative_control = true,
         .support_geometry_shader_passthrough = device.IsNvGeometryShaderPassthroughSupported(),
         .support_native_ndc = device.IsExtDepthClipControlSupported(),
         .support_scaled_attributes = !device.MustEmulateScaledFormats(),
@@ -727,7 +793,6 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
 
         .has_broken_spirv_clamp = driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS,
         .has_broken_spirv_position_input = driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY,
-        .has_broken_unsigned_image_offsets = false,
         .has_broken_signed_operations = false,
         .has_broken_fp16_float_controls = driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY,
         .has_broken_fp32_denorm_flush = driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY,
@@ -745,6 +810,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         .max_subgroup_size = device.GetMaxSubgroupSize(),
         .has_broken_robust =
             device.IsNvidia() && device.GetNvidiaArch() <= NvidiaArchitecture::Arch_Pascal,
+        .has_broken_mesh_user_sgprs = device.HasBrokenMeshUserSgprs(),
         .min_ssbo_alignment = device.GetStorageBufferAlignment(),
         .max_user_clip_distances = device.GetMaxUserClipDistances()};
     profile.support_cooperative_hmma =
@@ -903,14 +969,14 @@ constexpr size_t MaxPipelinesWithoutUsedList = 3000;
 
 bool BackgroundPipelinesEnabled() {
     static const bool enabled = [] {
-        const char* value = std::getenv("EDEN_NX2_BACKGROUND_PIPELINES");
+        const char* value = Common::Switch::Get("EDEN_NX2_BACKGROUND_PIPELINES");
         return value == nullptr || value[0] != '0';
     }();
     return enabled;
 }
 
 size_t BackgroundPipelineThreads(const Device& device) {
-    if (const char* value = std::getenv("EDEN_NX2_BACKGROUND_PIPELINE_THREADS")) {
+    if (const char* value = Common::Switch::Get("EDEN_NX2_BACKGROUND_PIPELINE_THREADS")) {
         return std::clamp<size_t>(static_cast<size_t>(std::strtoull(value, nullptr, 10)), 1, 16);
     }
     using namespace Common::Literals;
@@ -936,7 +1002,7 @@ bool IsOwnPipelineCache(const std::filesystem::path& path, u32 version) {
 
 bool PreloadAllPipelines() {
     static const bool all = [] {
-        const char* value = std::getenv("EDEN_NX2_PRELOAD_ALL_PIPELINES");
+        const char* value = Common::Switch::Get("EDEN_NX2_PRELOAD_ALL_PIPELINES");
         return value != nullptr && value[0] == '1';
     }();
     return all;
@@ -1071,6 +1137,16 @@ size_t GraphicsFastCacheSlot(const GraphicsPipelineCacheKey& key, size_t size) {
 }
 }
 
+GraphicsPipeline* PipelineCache::ReuseGraphicsPipeline(GraphicsPipeline* expected,
+                                                      bool is_indexed) {
+    if (last_shaders_valid && graphics_key_current && current_pipeline != nullptr &&
+        current_pipeline == expected) {
+        current_pipeline->MarkUsed(frame_count);
+        return BuiltPipeline(current_pipeline, is_indexed);
+    }
+    return CurrentGraphicsPipeline(is_indexed);
+}
+
 GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline(bool is_indexed) {
     static constexpr bool reuse_key = true;
     const bool reuse = reuse_key && maxwell3d->GetNativeMacroEngine().native_turing &&
@@ -1093,24 +1169,31 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline(bool is_indexed) {
     if (stages_changed) {
         dirty.flags[VideoCommon::Dirty::Shaders] = true;
     }
+    const bool shader_inputs_changed = dirty.flags[VideoCommon::Dirty::Shaders];
     const bool refresh_state = !reuse || new_engine || dirty.pipeline_state_dirty ||
                               topology != graphics_key_topology || hint != graphics_key_hint ||
                               draw_state.use_array_instance_id !=
                                   (graphics_key.state.use_array_instance_id != 0) ||
-                              squashed_blend != graphics_key_squashed_blend;
-    if (reuse && !refresh_state && !dirty.flags[VideoCommon::Dirty::Shaders] &&
-        last_shaders_valid && graphics_key_current && current_pipeline != nullptr) {
+                              squashed_blend != graphics_key_squashed_blend ||
+                              shader_inputs_changed;
+    const bool stages_clean = StagesClean();
+    if (reuse && !refresh_state && stages_clean && graphics_key_current &&
+        current_pipeline != nullptr) {
         current_pipeline->MarkUsed(frame_count);
         return BuiltPipeline(current_pipeline, is_indexed);
     }
     graphics_key_current = false;
-    if (!RefreshStages(graphics_key.unique_hashes)) {
+    if (!stages_clean && !RefreshStages(graphics_key.unique_hashes)) {
         current_pipeline = nullptr;
         graphics_miss = "stage-rejected";
         return nullptr;
     }
     if (refresh_state) {
-        graphics_key.state.Refresh(*maxwell3d, dynamic_features);
+        u32 loaded_generics = ~0u;
+        if (reuse && !new_engine && !shader_inputs_changed && current_pipeline != nullptr) {
+            loaded_generics = current_pipeline->LoadedGenerics();
+        }
+        graphics_key.state.Refresh(*maxwell3d, dynamic_features, loaded_generics);
         graphics_key.state.use_array_instance_id.Assign(draw_state.use_array_instance_id);
         NormalizeSampleMask(graphics_key.state, device);
     }
@@ -1281,7 +1364,7 @@ bool PipelineCache::StaleNullPointerSlot(const ComputePipelineCacheEntry& entry)
 
 ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
 
-    const auto shader = ComputeShader();
+    const auto shader = ComputeShader(profile.support_cooperative_hmma);
     if (!shader) {
         return nullptr;
     }
@@ -1295,15 +1378,26 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
     const size_t fast_slot = static_cast<size_t>((key.unique_hash ^ (key.unique_hash >> 32) ^
                                                   key.shared_memory_size ^ key.workgroup_size[0]) &
                                                  (ComputeFastCacheSize - 1));
+    const auto publish_write_schema = [this, &qmd](ComputePipeline* pipeline,
+                                                   bool null_slots_empty) {
+        if (pipeline == nullptr || !kepler_compute->IsNativeMode()) {
+            return;
+        }
+        VideoCommon::Nx2ComputeWrites::Publish(
+            gpu_memory->GetID(),
+            kepler_compute->regs.code_loc.Address() + qmd.program_start,
+            gpu_memory->GetMapSerial(), pipeline->ShaderInfo(), null_slots_empty,
+            kepler_compute->IsDlssDispatch());
+    };
     auto& fast_entry = compute_fast_cache[fast_slot];
     if (fast_entry.pipeline != nullptr && fast_entry.key == key) {
+        publish_write_schema(fast_entry.pipeline, fast_entry.null_slots_empty);
         return fast_entry.pipeline;
     }
     const auto [pair, is_new]{compute_cache.try_emplace(key)};
     auto& entry{pair->second};
-    const bool det_mode = Core::Det::ModeActive();
     const bool rebuild_async =
-        !det_mode && VideoCommon::Nx2Perf::On(VideoCommon::Nx2Perf::Opt::ComputeRebuildAsync);
+        VideoCommon::Nx2Perf::On(VideoCommon::Nx2Perf::Opt::ComputeRebuildAsync);
     if (entry.pending) {
         if (entry.pending->IsBuilt()) {
             if (entry.pipeline) {
@@ -1336,7 +1430,7 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
                     .null_pointer_slots = alt.null_pointer_slots,
                     .null_table_slots = alt.null_table_slots,
                 };
-                if (alt.pipeline && (det_mode || alt.pipeline->IsBuilt()) &&
+                if (alt.pipeline && alt.pipeline->IsBuilt() &&
                     !StaleNullPointerSlot(alt_check)) {
                     std::swap(entry.pipeline, alt.pipeline);
                     std::swap(entry.null_pointer_slots, alt.null_pointer_slots);
@@ -1378,7 +1472,11 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
          entry.rebuilds >= MaxComputeRebuilds)) {
         fast_entry.key = key;
         fast_entry.pipeline = entry.pipeline.get();
+        fast_entry.null_slots_empty =
+            entry.null_pointer_slots.empty() && entry.null_table_slots.empty();
     }
+    publish_write_schema(entry.pipeline.get(),
+                         entry.null_pointer_slots.empty() && entry.null_table_slots.empty());
     return entry.pipeline.get();
 }
 
@@ -1426,6 +1524,19 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     used_pipelines_filename = cache_path("vulkan_used");
     mesh_pipeline_cache_filename = cache_path("vulkan_mesh");
     used_pipelines = LoadUsedPipelines(used_pipelines_filename, MaxUsedPipelineAge(device));
+    using namespace Common::Literals;
+    const u64 host_ram = Common::GetMemInfo().TotalPhysicalMemory;
+    const auto recent_count = std::ranges::count_if(
+        used_pipelines, [](const auto& entry) { return entry.second == 0; });
+    const bool limit_preload = host_ram != 0 && host_ram <= 18_GiB &&
+                               used_pipelines.size() > 4096 && recent_count >= 256;
+    const bool background_pipelines = BackgroundPipelinesEnabled() && !limit_preload;
+    if (limit_preload && !PreloadAllPipelines()) {
+        LOG_INFO(Render_Vulkan,
+                 "Limiting graphics preload to {} recently used pipelines from {} recorded "
+                 "on a memory-constrained host",
+                 recent_count, used_pipelines.size());
+    }
     layouts_filename = base_dir / "layouts.mythos.bin";
     LoadPipelineLayouts();
     used_pipelines_saved = std::chrono::steady_clock::now();
@@ -1587,17 +1698,19 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
             std::scoped_lock lock{state.mutex};
             disk_pipelines.insert(hash);
         }
+        const auto used = used_pipelines.find(hash);
         if (!PreloadAllPipelines() &&
             (used_pipelines.empty() ? queued_graphics >= MaxPipelinesWithoutUsedList
-                                    : !used_pipelines.contains(hash))) {
+                                    : used == used_pipelines.end() ||
+                                          (limit_preload && used->second != 0))) {
             ++skipped_pipelines;
             if (VideoCommon::Nx2Perf::On(VideoCommon::Nx2Perf::Opt::ReplayDiskRecordings)) {
                 std::scoped_lock lock{state.mutex};
                 if (skipped_disk_envs.insert_or_assign(key, std::move(envs)).second &&
-                    BackgroundPipelinesEnabled()) {
+                    background_pipelines) {
                     deferred_replay_keys.push_back(key);
                 }
-            } else if (BackgroundPipelinesEnabled()) {
+            } else if (background_pipelines) {
                 deferred_graphics.emplace_back(key, std::move(envs));
             }
             return;
@@ -1792,7 +1905,7 @@ void PipelineCache::QueueVulkanPipelineCacheFlush() {
 
 namespace {
 void ReportNewPipelineKey(const GraphicsPipelineCacheKey& key) {
-    static const bool enabled = std::getenv("EDEN_NX2_PIPELINE_DIFF") != nullptr;
+    static const bool enabled = Common::Switch::Get("EDEN_NX2_PIPELINE_DIFF") != nullptr;
     if (!enabled) {
         return;
     }
@@ -1999,7 +2112,7 @@ bool PipelineCache::OneTimeColorDraw() const noexcept {
     }
     const auto& regs = maxwell3d->regs;
     static const bool old_one_time = [] {
-        const char* value = std::getenv("EDEN_NX2_OLD_ONE_TIME");
+        const char* value = Common::Switch::Get("EDEN_NX2_OLD_ONE_TIME");
         return value != nullptr && value[0] == '1';
     }();
     if (!old_one_time && VideoCommon::IsRaidersInkHeightDraw(
@@ -2312,7 +2425,7 @@ void PipelineCache::TickFrame() {
            retired_compute_pipelines.front().second->IsBuildTaskDone()) {
         retired_compute_pipelines.pop_front();
     }
-    constexpr u64 EvictCheckFrames = 600;
+    constexpr u64 EvictCheckFrames = 1800;
     if (frame_count % EvictCheckFrames == 0) {
         EvictUnusedPipelines();
         if (deferred_builds != 0 || over_budget_small != 0 || over_budget_mesh != 0) {
@@ -2341,7 +2454,11 @@ void PipelineCache::EvictUnusedPipelines() {
     if (device.IsMoltenVK()) {
         return;
     }
-    const u64 EvictAfterFrames = [this] {
+    const bool memory_low = Common::MemoryIsLow();
+    const u64 EvictAfterFrames = [this, memory_low] {
+        if (memory_low) {
+            return 600ULL;
+        }
         const u64 host_ram = Common::GetMemInfo().TotalPhysicalMemory;
         return (device.IsIntegrated() || (host_ram != 0 && host_ram <= (u64{18} << 30))) ? 3600ULL
                                                                                         : 9000ULL;
@@ -2362,10 +2479,10 @@ void PipelineCache::EvictUnusedPipelines() {
                                    EstimatedBytesPerPipeline);
 #endif
     }();
-    const size_t keep_limit = retention_limit != 0 && !Common::MemoryIsLow() ? retention_limit : 0;
+    const size_t keep_limit = retention_limit != 0 && !memory_low ? retention_limit : 0;
     const u64 cutoff = frame_count - EvictAfterFrames;
     const bool keep_preloaded =
-        VideoCommon::Nx2Perf::On(VideoCommon::Nx2Perf::Opt::PipelineKeepPreloaded);
+        !memory_low && VideoCommon::Nx2Perf::On(VideoCommon::Nx2Perf::Opt::PipelineKeepPreloaded);
     size_t built = 0;
     size_t kept = 0;
     std::vector<GraphicsPipeline*> cold;
@@ -2548,7 +2665,7 @@ void PipelineCache::EndPipelineBuildsForCacheRead() {
 }
 
 void PipelineCache::StartShaderPrecache(u64 title_id) {
-    if (const char* const value = std::getenv("EDEN_NX2_COMPUTE_PRECACHE");
+    if (const char* const value = Common::Switch::Get("EDEN_NX2_COMPUTE_PRECACHE");
         value && std::string_view{value} == "0") {
         LOG_INFO(Render_Vulkan, "Shader precache: deferred until first use");
         return;
@@ -2740,16 +2857,18 @@ void PipelineCache::StopShaderPrecache() {
 
 GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline,
                                                bool is_indexed) noexcept {
-    if (pipeline->IsRejected()) {
-        graphics_miss = "creation-failed";
-        return nullptr;
-    }
-    if (pipeline->IsBuilt()) {
-        if (ShouldSkipDepthOnlyGeometry(is_indexed, *pipeline)) {
-            graphics_miss = "geometry-consistency";
+    if (pipeline->IsBuilt()) [[likely]] {
+        if (pipeline->IsRejected()) {
+            graphics_miss = "creation-failed";
             return nullptr;
         }
-        ClearSkippedGeometryIfDrawn(is_indexed);
+        if (last_skipped_geometry_frame != ~u64{}) {
+            if (ShouldSkipDepthOnlyGeometry(is_indexed, *pipeline)) {
+                graphics_miss = "geometry-consistency";
+                return nullptr;
+            }
+            ClearSkippedGeometryIfDrawn(is_indexed);
+        }
         return pipeline;
     }
     if (frame_count == 0 || !use_asynchronous_shaders || pipeline->IsMeshPipeline()) {
@@ -2758,7 +2877,7 @@ GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline,
     }
     if (maxwell3d->GetNativeMacroEngine().native_turing) {
         static const bool native_async = [] {
-            const char* value = std::getenv("EDEN_NX2_NATIVE_ASYNC");
+            const char* value = Common::Switch::Get("EDEN_NX2_NATIVE_ASYNC");
             return value == nullptr || value[0] != '0';
         }();
         const auto& regs = maxwell3d->regs;
@@ -2899,10 +3018,12 @@ void DumpRejectedGraphicsShaders(ShaderPools& pools, const GraphicsPipelineCache
             continue;
         }
 
-        const u32 cfg_offset{static_cast<u32>(env->StartAddress() + sizeof(Shader::ProgramHeader))};
-        try {
-            Shader::Maxwell::Flow::CFG cfg(*env, pools.flow_block, cfg_offset, index == 0);
-        } catch (const std::exception&) {
+        if (!env->NativeAmpereProgram()) {
+            const u32 cfg_offset{static_cast<u32>(env->StartAddress() + sizeof(Shader::ProgramHeader))};
+            try {
+                Shader::Maxwell::Flow::CFG cfg(*env, pools.flow_block, cfg_offset, index == 0);
+            } catch (const std::exception&) {
+            }
         }
         try {
             env->Dump(hash, key.unique_hashes[index]);
@@ -3426,7 +3547,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             }
             ConvertLegacyToGeneric(program, runtime_info);
             if (mesh_emulation && program.stage == Shader::Stage::Mesh) {
-                if (const char* const dump{std::getenv("EDEN_NX2_MESH_EMULATION_DUMP")}) {
+                if (const char* const dump{Common::Switch::Get("EDEN_NX2_MESH_EMULATION_DUMP")}) {
                     const auto& vertex_code{mesh_emulation->vertex_spirv};
                     std::ofstream file{fmt::format("{}/{:016x}.vert.spv", dump, hash),
                                        std::ios::binary};
@@ -3466,6 +3587,10 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
                     new_translations.emplace_back(recorded[index], std::move(entry));
                 }
             }
+        }
+        if (device.GetDriverID() != VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
+            (program.stage != Shader::Stage::Task && program.stage != Shader::Stage::Mesh)) {
+            VideoCommon::MarkSharedFunctionsDontInline(code, 32, 2);
         }
         device.SaveShader(code);
         emit_timer.reset();
@@ -4135,7 +4260,7 @@ void PipelineCache::AdoptTranslatedGraphicsPipelines() {
         report.latency += translated.latency;
         report.max_latency = std::max(report.max_latency, translated.latency);
         static const bool check_reads = [] {
-            const char* const value = std::getenv("EDEN_NX2_CHECK_TEXTURE_READS");
+            const char* const value = Common::Switch::Get("EDEN_NX2_CHECK_TEXTURE_READS");
             return value != nullptr && value[0] == '1';
         }();
         if (check_reads) {
@@ -4179,7 +4304,7 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(const ComputePipe
     const GPUVAddr program_base{kepler_compute->regs.code_loc.Address()};
     const auto& qmd{kepler_compute->launch_description};
     ComputeEnvironment env{*kepler_compute, *gpu_memory, program_base, qmd.program_start,
-                           shader->lowered_native};
+                           profile.support_cooperative_hmma, shader->lowered_native};
     env.SetCachedSize(shader->size_bytes);
     env.KeepStoragePointers(keep_pointers);
 
@@ -4245,6 +4370,7 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(ShaderPools& pool
                   key.unique_hash, error->message);
         return {.failure = error->message};
     }
+    VideoCommon::MarkSharedFunctionsDontInline(code, 32, 2);
     device.SaveShader(code);
     vk::ShaderModule spv_module;
     const VkResult module_status = BuildShader(device, code, spv_module);

@@ -289,6 +289,7 @@ struct Counts {
     u32 storage{};
     u32 textures{};
     u32 images{};
+    u32 acceleration{};
 };
 
 VC::ProgramDesc MakeProgram(u64 serial, std::span<const Inst> program, Counts counts) {
@@ -310,10 +311,11 @@ VC::ProgramDesc MakeProgram(u64 serial, std::span<const Inst> program, Counts co
     control[0xb2] = static_cast<u8>(counts.storage);
     control[0xb3] = static_cast<u8>(counts.textures);
     control[0xb6] = static_cast<u8>(counts.images);
+    control[0xb7] = static_cast<u8>(counts.acceleration);
     const u32 align = VC::ComputeEntryTableAlign;
     const u32 tables = (0x10 + counts.push_words * 4 + align - 1) / align * align;
     const u32 total = tables + (counts.uniform + counts.storage) * 0x10 +
-                      (counts.textures + counts.images) * VC::HandleStride;
+                      (counts.textures + counts.images + counts.acceleration) * VC::HandleStride;
     control[0xba] = static_cast<u8>(total);
     control[0xbb] = static_cast<u8>(total >> 8);
     std::vector<u8> code(c1_offset, 0);
@@ -449,6 +451,137 @@ TEST_CASE("NVN compute: an indirect dispatch reads its group counts from memory"
     }
     SECTION("mirror") {
         RunFill(*vulkan, false, true);
+    }
+}
+
+TEST_CASE("NVN compute: ray traversal intersects only a bound and visible instance",
+          "[nvn][compute][acceleration]") {
+    const bool resume = GENERATE(false, true);
+    CAPTURE(resume);
+    auto vulkan = MakeHeadlessVulkan({.nvn_hle = true});
+    if (!vulkan || !vulkan->device->IsRayQuerySupported()) {
+        SKIP("no ray query device");
+    }
+    constexpr u64 blas = POOL_VA + 0x4000;
+    constexpr u64 tlas = POOL_VA + 0x5000;
+    constexpr u64 copy = POOL_VA + 0x6000;
+    FakeMemory memory;
+    u8* data = memory.Add(POOL_VA, 64_KiB);
+    std::memset(data, 0, 64_KiB);
+    const std::array<f32, 9> vertices{0, 0, 0, 1, 0, 0, 0, 1, 0};
+    const std::array<f32, 12> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    const u32 mask = 0x01000000U;
+    std::memcpy(data + 0x2000, vertices.data(), sizeof(vertices));
+    std::memcpy(data + 0x3000, identity.data(), sizeof(identity));
+    std::memcpy(data + 0x3030, &mask, sizeof(mask));
+    std::memcpy(data + 0x3038, &blas, sizeof(blas));
+    std::memset(data + 0x1000, 0xcd, 0x400);
+
+    Vulkan::Nvn::Context context(*vulkan->device, vulkan->submit_mutex, nullptr,
+                                 {.allow_host_import = false});
+    context.SetGuestMemory(&memory);
+    context.CreatePool({.serial = 1, .guest_address = POOL_VA, .size = 64_KiB,
+                        .flags = POOL_CPU_CACHED});
+    const auto store = [](u32 word, u32 rd) {
+        return Inst{{0x02007386U, rd | (word << 10), 0x0010a900U, Sched}};
+    };
+    const auto ttu_store = [](u32 address, u32 low, u32 high, u32 guard = 7U) {
+        return Inst{{0x000003d1U | (guard << 12), (address << 8) | high, low, Sched}};
+    };
+    const auto branch = [](size_t from, size_t to, u32 guard) {
+        const u64 displacement = (to - from - 1) * 16;
+        return Inst{{0x00000947U | (guard << 12), static_cast<u32>(displacement),
+                     0x03800000U | static_cast<u32>((displacement >> 32) & 0x3ffffU), Sched}};
+    };
+    const u32 slot = resume ? 12U : 0U;
+    const u32 binding = 0x50 + 8 * slot;
+    std::vector<Inst> program{
+        MovC0(2, 0x40), MovC0(3, 0x44), MovC0(4, binding), MovC0(5, binding + 4), MovC0(6, 0x10),
+        MovC0(7, 0x14), MovC0(8, 0x20), MovC0(9, 0x24), MovC0(10, 0x28), MovC0(11, 0x2c),
+        MovC0(12, 0x30), MovC0(13, 0x34), MovC0(14, 0x38), MovC0(15, 0x3c), MovC0(22, 0x18)};
+    const size_t open = program.size();
+    if (resume) {
+        program.push_back(Inst{{0x1600780cU, 1U, 0x03f06000U, Sched}});
+    }
+    program.insert(program.end(), {
+        Inst{{0x000073d0U, 0, 0x100, Sched}}, Inst{{0x000079d4U, 0xe00, 0, Sched}},
+        ttu_store(0, 6, 255), ttu_store(0x40, 8, 10), ttu_store(0x50, 12, 14),
+        ttu_store(0x200, 4, 255, resume ? 8U : 7U), Inst{{0x000073d3U, 0, 0, Sched}},
+        Inst{{0x001473d2U, 0x32000U, 0x000e00ffU, Sched}},
+        Inst{{0x001073d2U, 0x30000U, 0x000e0412U, Sched}}});
+    if (resume) {
+        const size_t done = program.size();
+        program.push_back(Inst{});
+        program.insert(program.end(), {store(5, 17), Inst{{0x001473d2U, 0x38000U, 0x000e00ffU, Sched}},
+                                       store(6, 21), MovC0(15, 0x14), MovC0(22, 0x1c)});
+        program.push_back(branch(program.size(), open, 7U));
+        program[done] = branch(done, program.size(), 0U);
+    }
+    program.insert(program.end(), {store(0, 16), store(1, 17), store(2, 18),
+                                   store(3, 19), store(4, 21), Exit});
+    auto desc = MakeProgram(PROGRAM, program,
+                            {.push_words = 12, .storage = 1, .acceleration = slot + 1});
+    desc.control[5][0x4c] = 24;
+    context.CreateProgram(desc);
+
+    std::vector<u64> list;
+    const auto build = [&](u64 result, const VC::AccelerationInput& input) {
+        Push(list, VC::Op::BuildAccelerationStructure,
+             VC::BuildAccelerationStructurePayload{.result = result,
+                                                    .result_size = 0x1000,
+                                                    .input_count = 1},
+             {reinterpret_cast<const u8*>(&input), sizeof(input)});
+    };
+    build(blas, {.address = POOL_VA + 0x2000, .type = 1, .count = 3, .index_type = 3,
+                 .format = 0x22, .stride = 12, .flags = resume ? 0U : 1U});
+    build(tlas, {.address = POOL_VA + 0x3000, .type = 3, .count = 1});
+    Push(list, VC::Op::CopyAccelerationStructure,
+         VC::CopyAccelerationStructurePayload{.src = tlas, .dst = copy});
+    const auto trace = [&](u32 offset, u64 bound, u32 ray_mask, f32 distance = 1.0f) {
+        BindCompute(list, PROGRAM, POOL_VA + offset, 0x100);
+        Push(list, VC::Op::BindAccelerationStructures,
+             VC::BindAccelerationStructuresPayload{.stage = 5, .first = slot, .count = 1},
+             {reinterpret_cast<const u8*>(&bound), sizeof(bound)});
+        const std::array<u32, 12> push{ray_mask, std::bit_cast<u32>(distance), 0, 1,
+                                       std::bit_cast<u32>(0.25f), std::bit_cast<u32>(0.25f),
+                                       std::bit_cast<u32>(-1.0f), 0, 0, 0,
+                                       std::bit_cast<u32>(1.0f), std::bit_cast<u32>(4.0f)};
+        Push(list, VC::Op::PushConstants,
+             VC::PushConstantsPayload{.compute = 1, .offset = 0, .size = sizeof(push)},
+             {reinterpret_cast<const u8*>(push.data()), sizeof(push)});
+        Push(list, VC::Op::Dispatch, VC::DispatchPayload{.x = 1, .y = 1, .z = 1});
+    };
+    trace(0x1000, copy, 0x01000000U);
+    trace(0x1100, tlas, 0x02000000U);
+    trace(0x1200, blas, 0x01000000U);
+    if (resume) {
+        trace(0x1300, copy, 0x01000000U, 4.0f);
+    }
+    PushEnd(list);
+    context.Submit(MakeSubmission(1, std::move(list), {PROGRAM, 1}));
+    REQUIRE(context.Wait(1, 60s));
+    REQUIRE(context.Stats().ops_failed == 0);
+    REQUIRE(context.Stats().ops_unsupported == 0);
+    const auto read = [&](u32 offset) {
+        std::array<u32, 7> result{};
+        std::memcpy(result.data(), data + offset, sizeof(result));
+        return result;
+    };
+    const auto hit = read(0x1000);
+    CHECK(hit[0] == 0U);
+    CHECK(hit[1] == std::bit_cast<u32>(1.0f));
+    CHECK((hit[2] & 0x7fffffffU) == std::bit_cast<u32>(0.25f));
+    CHECK(hit[3] == std::bit_cast<u32>(0.25f));
+    CHECK(hit[4] == 1U);
+    CHECK(read(0x1100)[3] == 0xe0000000U);
+    CHECK(read(0x1200)[3] == 0xe0000000U);
+    if (resume) {
+        CHECK(hit[5] == std::bit_cast<u32>(-1.0f));
+        CHECK(hit[6] == 1U);
+        const auto rejected = read(0x1300);
+        CHECK(rejected[5] == std::bit_cast<u32>(-1.0f));
+        CHECK(rejected[6] == 1U);
+        CHECK(rejected[3] == 0xe0000000U);
     }
 }
 
@@ -1403,7 +1536,7 @@ TEST_CASE("MKW graphics lookahead preserves live attachments across passes and l
     REQUIRE(context.Wait(1, 60s));
     CHECK(context.Stats().ops_failed == 0);
     CHECK(context.Stats().ops_unsupported == 0);
-    CHECK(notify.ShadersBuilding() == 2);
+    CHECK(notify.NumComplete() == 2);
     CHECK(WordAt(data, 0x1000) == 0x1337);
     CHECK(WordAt(data, 0x2000) == 0x1234);
 }
@@ -2308,6 +2441,159 @@ std::array<Inst, 12> SampleTextureRedProgram() {
 
 }
 
+TEST_CASE("NVN compute: a typed copy of a storage image is made again after stores that keep its layout",
+          "[nvn][compute][feedback-contents]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    FakeMemory memory;
+    u8* data = memory.Add(POOL_VA, 64_KiB);
+    std::memset(data, 0xCD, 64_KiB);
+    memory.Add(TEXTURE_POOL_VA, 1_MiB);
+    Vulkan::Nvn::Context context(*vulkan->device, vulkan->submit_mutex, nullptr, {});
+    context.SetGuestMemory(&memory);
+    context.CreatePool({.serial = 1, .guest_address = POOL_VA, .size = 64_KiB,
+                        .flags = POOL_CPU_CACHED});
+    context.CreatePool({.serial = 2, .guest_address = TEXTURE_POOL_VA, .size = 1_MiB,
+                        .flags = 1 });
+    constexpr s32 NVN_FORMAT_R32F = 0x0A;
+    constexpr u32 WIDTH = 4;
+    VC::TextureDesc texture{};
+    texture.target = 1;
+    texture.format = NVN_FORMAT_R32F;
+    texture.width = WIDTH;
+    texture.height = 1;
+    texture.depth = 1;
+    texture.levels = 1;
+    texture.serial = 10;
+    texture.pool_serial = 2;
+    texture.pool_offset = 0;
+    context.CreateTexture(texture);
+    VC::SamplerDesc sampler{};
+    sampler.min_filter = 0;
+    sampler.mag_filter = 0;
+    sampler.wrap_s = 7;
+    sampler.wrap_t = 7;
+    sampler.wrap_r = 7;
+    sampler.serial = 20;
+    context.CreateSampler(sampler);
+
+    constexpr u32 LOW = 0x3e800000;
+    constexpr u32 HIGH = 0x3f400000;
+    constexpr Inst SustP2D{{0x00007b9b, 0x60000402, 0x00100f00, 0x000fe200}};
+    constexpr u64 WRITE_LOW = 301;
+    constexpr u64 WRITE_HIGH = 302;
+    constexpr u64 READ = 303;
+    for (const auto& [serial, base] : {std::pair{WRITE_LOW, LOW}, std::pair{WRITE_HIGH, HIGH}}) {
+        const std::array<Inst, 5> writer{
+            {S2R(0, SR_CTAID_X), AddImm(1, 255, 0), AddImm(2, 0, base), SustP2D, Exit}};
+        context.CreateProgram(MakeProgram(serial, writer, {.images = 1}));
+    }
+    const std::array<Inst, 13> reader{{
+        S2R(0, SR_CTAID_X),
+        {{0x00027245, 0x00000000, 0x00201000, 0x000fe400}},
+        {{0x02047421, 0x3f000000, 0x00010000, Sched}},
+        {{0x04047820, 0x3e800000, 0x00410000, Sched}},
+        AddImm(3, 255, 0x3f000000),
+        AddImm(6, 255, 0x3f000000),
+        {{0x04047b60, 0x50800803, 0x049e01ff, 0x000f4800}},
+        MovC0(6, 0x10),
+        MovC0(7, 0x14),
+        MulImm(5, 0, 4),
+        Add(6, 6, 5),
+        Stg(6, 4),
+        Exit,
+    }};
+    context.CreateProgram(
+        MakeProgram(READ, reader, {.storage = 1, .textures = 1}));
+
+    constexpr u32 IMAGE_ID = 5;
+    constexpr u32 TEXTURE_ID = 6;
+    constexpr u32 SAMPLER_ID = 1;
+    const auto write = [&](std::vector<u64>& list, u64 program) {
+        Push(list, VC::Op::BindProgram,
+             VC::BindProgramPayload{.program_serial = program, .stages = 1u << 5});
+        const u64 handle = IMAGE_ID;
+        Push(list, VC::Op::BindImages, VC::BindHandlesPayload{.stage = 5, .first = 0, .count = 1},
+             {reinterpret_cast<const u8*>(&handle), sizeof(handle)});
+        Push(list, VC::Op::Dispatch, VC::DispatchPayload{.x = WIDTH, .y = 1, .z = 1});
+    };
+    const auto read = [&](std::vector<u64>& list, u64 output) {
+        BindCompute(list, READ, output, WIDTH * 4);
+        const u64 handle = TEXTURE_ID | u64{SAMPLER_ID} << 20;
+        Push(list, VC::Op::BindTextures, VC::BindHandlesPayload{.stage = 5, .first = 0, .count = 1},
+             {reinterpret_cast<const u8*>(&handle), sizeof(handle)});
+        Push(list, VC::Op::Dispatch, VC::DispatchPayload{.x = WIDTH, .y = 1, .z = 1});
+    };
+    const auto barrier = [](std::vector<u64>& list) {
+        Push(list, VC::Op::Barrier, VC::BarrierPayload{.bits = 0x11});
+    };
+    const auto submit = [&](u64 seq, std::vector<u64> list) {
+        PushEnd(list);
+        VC::Submission submission =
+            MakeSubmission(seq, std::move(list), {WRITE_LOW, WRITE_HIGH, READ, 10, 20, 1, 2});
+        std::vector<u64> textures(TEXTURE_ID + 1, 0);
+        textures[IMAGE_ID] = 10;
+        textures[TEXTURE_ID] = 10;
+        submission.texture_pool_snapshot =
+            VC::IdSnapshot{std::make_shared<const std::vector<u64>>(std::move(textures))};
+        submission.sampler_pool_snapshot = VC::IdSnapshot{
+            std::make_shared<const std::vector<u64>>(std::vector<u64>{0, 20})};
+        context.Submit(std::move(submission));
+        REQUIRE(context.Wait(seq, 60s));
+    };
+    const auto row = [&](std::string_view reason) {
+        std::vector<VC::SinkStat> rows;
+        context.CollectStats(rows);
+        for (const VC::SinkStat& stat : rows) {
+            if (stat.reason == reason) {
+                return stat.count;
+            }
+        }
+        FAIL("no stat row " << reason);
+        return u64{0};
+    };
+    constexpr std::string_view TRANSITIONS = "image layout transitions (one barrier entry each)";
+    constexpr std::string_view COPIES =
+        "placeholder 1x1x1 2D sampled as 3D/cube (typed copy bound)";
+
+    u64 seq = 0;
+    const auto store = [&](u64 program) {
+        std::vector<u64> list;
+        write(list, program);
+        barrier(list);
+        submit(++seq, std::move(list));
+    };
+    const auto check = [&](u32 base) {
+        const u64 offset = 0x1000 + seq * 0x100;
+        std::vector<u64> list;
+        read(list, POOL_VA + offset);
+        barrier(list);
+        submit(++seq, std::move(list));
+        for (u32 x = 0; x < WIDTH; ++x) {
+            CAPTURE(seq, x);
+            CHECK(WordAt(data, offset + x * 4) == base + x);
+        }
+    };
+    store(WRITE_LOW);
+    check(LOW);
+    CHECK(row(COPIES) == 1);
+    check(LOW);
+    CHECK(row(COPIES) == 1);
+
+    store(WRITE_LOW);
+    const u64 transitions = row(TRANSITIONS);
+    store(WRITE_HIGH);
+    CHECK(row(TRANSITIONS) == transitions);
+    check(HIGH);
+    CHECK(row(COPIES) == 2);
+    check(HIGH);
+    CHECK(row(COPIES) == 2);
+    CHECK(context.Stats().ops_failed == 0);
+    CHECK(context.Stats().ops_unsupported == 0);
+}
+
 TEST_CASE("NVN compute: an image written as a storage image is sampled in GENERAL, ordered by the "
           "game's barrier",
           "[nvn][compute]") {
@@ -2649,7 +2935,8 @@ TEST_CASE("NVN smart BC: a texture in use moves to BC7 in the background and bac
     CHECK(context.Stats().ops_unsupported == 0);
 }
 
-TEST_CASE("NVN compute: a texture view selects depth or stencil", "[nvn][compute]") {
+TEST_CASE("NVN compute: a texture view selects depth or stencil",
+          "[nvn][compute][packed_depth_upload][packed_depth_storage]") {
     auto vulkan = MakeHeadlessVulkan();
     if (!vulkan) {
         SKIP("no Vulkan device");
@@ -2657,6 +2944,10 @@ TEST_CASE("NVN compute: a texture view selects depth or stencil", "[nvn][compute
     FakeMemory memory;
     u8* output = memory.Add(POOL_VA, 64_KiB);
     memory.Add(TEXTURE_POOL_VA, 1_MiB);
+    constexpr u64 initial_offset = 512_KiB;
+    std::array<u32, 64 * 64> initial;
+    initial.fill(0x400000a6U);
+    memory.CpuWrite(TEXTURE_POOL_VA + initial_offset, initial.data(), sizeof(initial));
     Vulkan::Nvn::Context context(*vulkan->device, vulkan->submit_mutex, nullptr, {});
     context.SetGuestMemory(&memory);
     context.CreatePool(
@@ -2724,6 +3015,40 @@ TEST_CASE("NVN compute: a texture view selects depth or stencil", "[nvn][compute
     CHECK(is_half(sample(2, 10)));
     CHECK(is_half(sample(3, 11)));
     CHECK(sample(4, 12) == 37);
+
+    constexpr u32 stride = 32 * 4 + 16;
+    constexpr u64 source = 0x8000;
+    for (u32 y = 0; y < 64; ++y) {
+        const u32 texel = y >= 30 && y <= 34 ? 0xa6400000U : 0x5ac00000U;
+        for (u32 x = 0; x < 32; ++x) {
+            std::memcpy(output + source + y * stride + x * 4, &texel, sizeof(texel));
+        }
+    }
+    VC::CopyBufferTexturePayload copy{};
+    copy.buffer = POOL_VA + source;
+    copy.texture.serial = 10;
+    copy.region = {0, 0, 0, 32, 64, 1};
+    copy.row_stride = stride;
+    std::vector<u64> upload;
+    Push(upload, VC::Op::CopyBufferToTexture, copy);
+    PushEnd(upload);
+    context.Submit(MakeSubmission(5, std::move(upload), {10, 1, 2}));
+    REQUIRE(context.Wait(5, 60s));
+    const f32 depth_after_upload = std::bit_cast<f32>(sample(6, 11));
+    CHECK(depth_after_upload > 0.249f);
+    CHECK(depth_after_upload < 0.251f);
+    CHECK(is_half(WordAt(output, 0x6000 + 12)));
+    CHECK(sample(7, 12) == 0xa6);
+    CHECK(WordAt(output, 0x7000 + 12) == 37);
+
+    texture.serial = 13;
+    texture.format = static_cast<s32>(VC::NVNformat::DEPTH24);
+    texture.pool_offset = initial_offset;
+    context.CreateTexture(texture);
+    const f32 initial_depth = std::bit_cast<f32>(sample(8, 13));
+    CHECK(initial_depth > 0.249f);
+    CHECK(initial_depth < 0.251f);
+    CHECK(context.Stats().depth_upload_unsupported == 0);
     CHECK(context.Stats().ops_failed == 0);
     CHECK(context.Stats().ops_unsupported == 0);
 }
@@ -4065,10 +4390,15 @@ TEST_CASE("NVN draw: a sampled depth target stays readable across clears and wri
              {reinterpret_cast<const u8*>(&rect), sizeof(rect)});
     };
     using DS = VC::DepthStencilState;
-    for (u32 i = 0; i < 4; ++i) {
+    constexpr u32 STENCIL_REPLACE = 3;
+    for (u32 i = 0; i < 5; ++i) {
         auto state = DS::WithDepthTestEnable(DS::Defaults(), i != 0);
         state = DS::WithDepthWriteEnable(state, i == 0 || i == 2);
-        state = DS::WithStencilTestEnable(state, i == 3);
+        state = DS::WithStencilTestEnable(state, i >= 3);
+        if (i == 4) {
+            state = DS::WithFrontDepthPassOp(state, STENCIL_REPLACE);
+            state = DS::WithBackDepthPassOp(state, STENCIL_REPLACE);
+        }
         Push(list, VC::Op::BindState,
              VC::BindStatePayload{static_cast<u32>(VC::StateKind::DepthStencil), sizeof(state)},
              {reinterpret_cast<const u8*>(&state), sizeof(state)});
@@ -4093,7 +4423,7 @@ TEST_CASE("NVN draw: a sampled depth target stays readable across clears and wri
     REQUIRE(context.Wait(1, 60s));
     CHECK(context.Stats().ops_failed == 0);
     CHECK(context.Stats().ops_unsupported == 0);
-    for (u32 i = 0; i < 4; ++i) {
+    for (u32 i = 0; i < 5; ++i) {
         CAPTURE(i);
         CHECK(WordAt(data, i * 16) == 1);
     }
@@ -4101,7 +4431,115 @@ TEST_CASE("NVN draw: a sampled depth target stays readable across clears and wri
     context.CollectStats(rows);
     const auto row = std::ranges::find(rows, "feedback_copy", &VC::SinkStat::reason);
     REQUIRE(row != rows.end());
-    CHECK(row->count == (vulkan->device->ApiVersion() >= VK_API_VERSION_1_3 ? 2 : 4));
+    CHECK(row->count == (vulkan->device->ApiVersion() >= VK_API_VERSION_1_3 ? 2 : 5));
+}
+
+TEST_CASE("NVN draw: a 2D texture sampled as 3D is copied again only after a write",
+          "[nvn][compute][pass_state][feedback-contents]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    FakeMemory memory;
+    u8* data = memory.Add(POOL_VA, 64_KiB);
+    u8* textures = memory.Add(TEXTURE_POOL_VA, 2_MiB);
+    std::memset(textures + 1_MiB, 64, 4_KiB);
+    Vulkan::Nvn::Context context(*vulkan->device, vulkan->submit_mutex, nullptr, {});
+    context.SetGuestMemory(&memory);
+    context.CreatePool({.serial = 1, .guest_address = POOL_VA, .size = 64_KiB,
+                        .flags = POOL_CPU_CACHED});
+    context.CreatePool({.serial = 2, .guest_address = TEXTURE_POOL_VA, .size = 2_MiB,
+                        .flags = POOL_CPU_CACHED});
+    VC::TextureDesc desc{};
+    desc.target = 1;
+    desc.format = 0x25;
+    desc.width = desc.height = 320;
+    desc.depth = desc.levels = 1;
+    desc.serial = 10;
+    desc.pool_serial = 2;
+    context.CreateTexture(desc);
+    desc.width = desc.height = 8;
+    desc.serial = 11;
+    desc.pool_offset = 1_MiB;
+    context.CreateTexture(desc);
+    VC::SamplerDesc sampler{};
+    sampler.serial = 20;
+    sampler.wrap_s = sampler.wrap_t = sampler.wrap_r = 7;
+    context.CreateSampler(sampler);
+
+    constexpr Inst position{{0xff007322, 0x00007000, 0x00000cff, 0x000fe200}};
+    const std::array<Inst, 10> point{{
+        AddImm(4, 255, 0x3f000000), AddImm(5, 255, 0x3f000000), AddImm(3, 255, 0x3f000000),
+        {{0x04047b60, 0x50800803, 0x049e01ff, 0x000f4800}},
+        AddImm(0, 4, 0), AddImm(1, 255, 0x3c800000),
+        AddImm(2, 255, 0), AddImm(3, 255, 0x3f800000), position, Exit,
+    }};
+    auto vertex = MakeVertexProgram(VERTEX_PROGRAM, point);
+    vertex.control[0][0xb3] = 1;
+    context.CreateProgram(std::move(vertex));
+    std::vector<u64> list;
+    const auto bind_target = [&](u64 serial) {
+        const VC::RenderTargetRef target{.texture = {.serial = serial}};
+        Push(list, VC::Op::SetRenderTargets, VC::SetRenderTargetsPayload{1, 0},
+             {reinterpret_cast<const u8*>(&target), sizeof(target)});
+    };
+    const auto scissor = [&](s32 x, s32 width) {
+        const VC::ScissorRect rect{x, 0, width, 320};
+        Push(list, VC::Op::SetScissors, VC::SetScissorsPayload{.first = 0, .count = 1},
+             {reinterpret_cast<const u8*>(&rect), sizeof(rect)});
+    };
+    const auto draw = [&](u32 slot, s32 x) {
+        scissor(x, 4);
+        Push(list, VC::Op::ResetCounter, VC::ResetCounterPayload{.counter_type = SAMPLES_PASSED});
+        Push(list, VC::Op::Draw,
+             VC::DrawPayload{.mode = 0, .first = 0, .count = 1, .instance_count = 1});
+        Push(list, VC::Op::ReportCounter,
+             VC::ReportCounterPayload{.address = POOL_VA + slot * 16,
+                                      .counter_type = SAMPLES_PASSED});
+        Push(list, VC::Op::Barrier, VC::BarrierPayload{.bits = 0x11});
+    };
+    bind_target(10);
+    Push(list, VC::Op::BindProgram,
+         VC::BindProgramPayload{.program_serial = VERTEX_PROGRAM, .stages = 1u << 0});
+    const u64 handle = 1 | u64{1} << 20;
+    Push(list, VC::Op::BindTextures, VC::BindHandlesPayload{.stage = 0, .first = 0, .count = 1},
+         {reinterpret_cast<const u8*>(&handle), sizeof(handle)});
+    Push(list, VC::Op::SetPointSize, VC::F32Payload{.value = 1.0f});
+    const VC::ViewportRect viewport{0, 0, 320, 320};
+    Push(list, VC::Op::SetViewports, VC::SetViewportsPayload{.first = 0, .count = 1},
+         {reinterpret_cast<const u8*>(&viewport), sizeof(viewport)});
+    for (u32 i = 0; i < 3; ++i) {
+        draw(i, 198);
+    }
+    bind_target(11);
+    scissor(0, 320);
+    const u32 level = std::bit_cast<u32>(0.75f);
+    Push(list, VC::Op::ClearColor,
+         VC::ClearColorPayload{.index = 0, .mask = 15, .color = {level, level, level, level}});
+    bind_target(10);
+    for (u32 i = 3; i < 6; ++i) {
+        draw(i, 278);
+    }
+    PushEnd(list);
+    auto submission = MakeSubmission(1, std::move(list), {VERTEX_PROGRAM, 10, 11, 20, 1, 2});
+    submission.texture_pool_snapshot = VC::IdSnapshot{
+        std::make_shared<const std::vector<u64>>(std::vector<u64>{0, 11})};
+    submission.sampler_pool_snapshot = VC::IdSnapshot{
+        std::make_shared<const std::vector<u64>>(std::vector<u64>{0, 20})};
+    context.Submit(std::move(submission));
+    REQUIRE(context.Wait(1, 60s));
+    CHECK(context.Stats().ops_failed == 0);
+    CHECK(context.Stats().ops_unsupported == 0);
+    for (u32 i = 0; i < 6; ++i) {
+        CAPTURE(i);
+        CHECK(WordAt(data, i * 16) == 1);
+    }
+    std::vector<VC::SinkStat> rows;
+    context.CollectStats(rows);
+    const auto row = std::ranges::find(
+        rows, "placeholder 1x1x1 2D sampled as 3D/cube (typed copy bound)", &VC::SinkStat::reason);
+    REQUIRE(row != rows.end());
+    CHECK(row->count == 2);
 }
 
 TEST_CASE("NVN draw: unchanged dynamic state survives a masked clear",
@@ -4718,7 +5156,8 @@ struct VertexMirrorRig {
     VertexMirrorRig(HeadlessVulkan& vulkan, bool vtx_mirror, bool ubo_mirror, u32 vtxcov = 0,
                     std::optional<u64> storage_vram_max_bytes = std::nullopt,
                     u32 vertex_pool_flags = static_cast<u32>(POOL_CPU_CACHED),
-                    bool early_submit = true, bool vtxcov_diag = true)
+                    bool early_submit = true, bool vtxcov_diag = true,
+                    bool split_vertex_pool = false)
         : context(*vulkan.device, vulkan.submit_mutex, nullptr,
                   {.early_submit = early_submit,
                    .pool_mirror = 1,
@@ -4731,10 +5170,14 @@ struct VertexMirrorRig {
         std::memset(report, 0xCD, 64_KiB);
         vertex = memory.Add(VERTEX_POOL_VA, 64_KiB);
         std::memset(vertex, 0, 64_KiB);
+        if (split_vertex_pool) {
+            std::memset(memory.Add(VERTEX_POOL_VA + 64_KiB, 64_KiB), 0, 64_KiB);
+        }
         context.SetGuestMemory(&memory);
         context.CreatePool({.serial = 1, .guest_address = POOL_VA, .size = 64_KiB,
                             .flags = POOL_CPU_CACHED});
-        context.CreatePool({.serial = 2, .guest_address = VERTEX_POOL_VA, .size = 64_KiB,
+        context.CreatePool({.serial = 2, .guest_address = VERTEX_POOL_VA,
+                            .size = split_vertex_pool ? 128_KiB : 64_KiB,
                             .flags = vertex_pool_flags});
         const std::array<Inst, 6> attribute{{AldAttribute(0, 0x80), AddImm(1, 255, 0),
                                               AddImm(2, 255, 0), AddImm(3, 255, F32_ONE),
@@ -4902,6 +5345,146 @@ struct VertexMirrorRig {
 
 }
 
+TEST_CASE("NVN draw: storage writes survive inline updates to the binding and its prefix",
+          "[nvn][compute][inline][storage-inline]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    const bool allow_import = GENERATE(false, true);
+    const bool open_pass = GENERATE(false, true);
+    const bool overlap = GENERATE(false, true);
+    CAPTURE(allow_import, open_pass, overlap);
+    FakeMemory memory;
+    u8* const data = memory.Add(POOL_VA, 64_KiB);
+    std::memset(data, 0, 64_KiB);
+    Vulkan::Nvn::Context context(*vulkan->device, vulkan->submit_mutex, nullptr,
+                                 {.allow_host_import = allow_import, .early_submit = false});
+    context.SetGuestMemory(&memory);
+    context.CreatePool(
+        {.serial = 1, .guest_address = POOL_VA, .size = 64_KiB, .flags = POOL_CPU_CACHED});
+    const std::array<Inst, 6> program{
+        {MovC0(2, 0x110), MovC0(3, 0x114), Ldg(6, 2), AddImm(6, 6, 7), Stg(2, 6), Exit}};
+    context.CreateProgram(MakeVertexProgram(VERTEX_PROGRAM, program));
+
+    constexpr u64 offset = 0x200c;
+    constexpr u64 address = POOL_VA + offset;
+    constexpr u64 copied = 0x5000;
+    constexpr u32 prefix = 0xabcdef01;
+    std::vector<u64> list;
+    Push(list, VC::Op::SetRenderTargets, VC::SetRenderTargetsPayload{0, 0});
+    Push(list, VC::Op::SetRasterizerDiscard, VC::EnablePayload{.enable = 1});
+    Push(list, VC::Op::BindProgram,
+         VC::BindProgramPayload{.program_serial = VERTEX_PROGRAM, .stages = 1});
+    const auto draw = [&](u64 output) {
+        const VC::BufferRange range{output, 256};
+        Push(list, VC::Op::BindStorageBuffers,
+             VC::BindBuffersPayload{.stage = 0, .first = 0, .count = 1},
+             {reinterpret_cast<const u8*>(&range), sizeof(range)});
+        Push(list, VC::Op::Draw, VC::DrawPayload{.mode = 0, .count = 1, .instance_count = 1});
+    };
+    if (open_pass) {
+        draw(POOL_VA + 0x4000);
+    }
+    VertexMirrorRig::PushInlineU32(list, address - 4, prefix);
+    if (overlap) {
+        VertexMirrorRig::PushInlineU32(list, address, 35);
+    }
+    draw(address);
+    Push(list, VC::Op::CopyBufferToBuffer,
+         VC::CopyBufferToBufferPayload{.src = address - 4, .dst = POOL_VA + copied, .size = 12});
+    PushEnd(list);
+    context.Submit(MakeSubmission(1, std::move(list), {VERTEX_PROGRAM, 1}));
+    REQUIRE(context.Wait(1, 60s));
+    const auto stats = context.Stats();
+    CHECK(stats.ops_failed == 0);
+    CHECK(stats.ops_unsupported == 0);
+    for (const auto start : {offset - 4, copied}) {
+        CAPTURE(start);
+        CHECK(WordAt(data, start) == prefix);
+        CHECK(WordAt(data, start + 4) == (overlap ? 42u : 7u));
+        CHECK(WordAt(data, start + 8) == 0);
+    }
+    if (open_pass) {
+        CHECK(WordAt(data, 0x4000) == 7);
+    }
+    if (!overlap) {
+        std::vector<VC::SinkStat> rows;
+        context.CollectStats(rows);
+        const auto it = std::ranges::find(
+            rows, std::string_view{"render_pass_break: inline uniform update flush"},
+            &VC::SinkStat::reason);
+        CHECK((it == rows.end() || it->count == 0));
+    }
+}
+
+TEST_CASE("NVN draw: scattered virtual vertices and indices follow GPU writes and remaps",
+          "[nvn][compute]") {
+    auto vulkan = MakeHeadlessVulkan({.nvn_hle = true});
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    VertexMirrorRig rig(*vulkan, false, false, 0, std::nullopt, POOL_CPU_CACHED, false);
+    constexpr u64 base = 0x7D00'0000'0000'0000ULL;
+    constexpr u64 page = 64_KiB;
+    constexpr u64 pool = 3;
+    rig.context.CreatePool({.serial = pool, .guest_address = base, .size = 4 * page,
+                            .flags = Vulkan::Nvn::PoolFlag::Virtual});
+    rig.context.MapVirtual(pool, {{0, 2, 0, page}, {page, 1, 0, page},
+                                  {2 * page, 1, 0, page}, {3 * page, 2, 0, page}});
+    rig.SetVertex(0, 0);
+    rig.SetVertex(1, 1);
+    rig.SetVertex(2, F32_ONE_64TH);
+    rig.SetVertex(page / sizeof(u32) - 2, F32_FIVE);
+    rig.SetVertex(page / sizeof(u32) - 1, F32_FIVE);
+    constexpr u32 second = 1;
+    std::memcpy(rig.report + page - 4, &second, 4);
+    std::memcpy(rig.report, &F32_ONE_64TH, 4);
+    const auto submit = [&](bool overwrite) {
+        std::vector<u64> list;
+        VertexMirrorRig::PushTargetSetup(list, PROGRAM_ATTRIBUTE, 0x4000, 256);
+        VertexMirrorRig::BindVertices(list);
+        Push(list, VC::Op::ResetCounter, VC::ResetCounterPayload{.counter_type = SAMPLES_PASSED});
+        const auto draw = [&](u64 bytes) {
+            const VC::BufferRange vertices{base + page + 4 - bytes, bytes};
+            Push(list, VC::Op::BindVertexBuffers,
+                 VC::BindVertexBuffersPayload{.first = 0, .count = 1},
+                 {reinterpret_cast<const u8*>(&vertices), sizeof(vertices)});
+            Push(list, VC::Op::DrawIndexed,
+                 VC::DrawIndexedPayload{.mode = 0, .index_type = 2, .count = 3, .instance_count = 1,
+                                        .index_address = base + 3 * page - 4});
+        };
+        if (overwrite) {
+            draw(12);
+            draw(12);
+        }
+        draw(8);
+        if (overwrite) {
+            Push(list, VC::Op::ClearBuffer,
+                 VC::ClearBufferPayload{.address = POOL_VA, .size = 4, .value = F32_FIVE});
+            draw(8);
+        }
+        return rig.SubmitAndCount(list, {PROGRAM_ATTRIBUTE, 1, 2, pool});
+    };
+    REQUIRE(submit(true) == 2);
+    std::vector<VC::SinkStat> stats;
+    rig.context.CollectStats(stats);
+    const auto gathered = std::ranges::find(
+        stats, std::string_view{"virtual draw inputs: bytes gathered"}, &VC::SinkStat::reason);
+    REQUIRE(gathered != stats.end());
+    CHECK(gathered->count >= 32);
+    const auto cached = std::ranges::find(
+        stats, std::string_view{"virtual draw inputs: cached binds"}, &VC::SinkStat::reason);
+    REQUIRE(cached != stats.end());
+    CHECK(cached->count >= 3);
+    rig.context.MapVirtual(pool, {{page, 2, 8, 4}});
+    REQUIRE(submit(false) == 2);
+    REQUIRE(rig.context.Stats().ops_failed == 0);
+    rig.context.MapVirtual(pool, {{3 * page, 0, 0, page}});
+    CHECK(submit(false) == 0);
+    CHECK(rig.context.Stats().virtual_unresolved == 1);
+}
+
 TEST_CASE("NVN draw: pipeline reuse preserves changed vertex offsets", "[nvn][compute]") {
     auto vulkan = MakeHeadlessVulkan();
     if (!vulkan) {
@@ -5003,7 +5586,66 @@ TEST_CASE("NVN draw: only a viewport swizzle that changes something is reported"
         return rig.context.Stats().ops_unsupported;
     };
     CHECK(submit({0, 2, 4, 6, 0, 2, 4, 6}) == 0);
-    CHECK(submit({0, 2, 4, 6, 0, 3, 4, 6}) == 1);
+    CHECK(submit({0, 2, 4, 6, 0, 3, 4, 6}) == 0);
+    CHECK(submit({0, 2, 4, 6, 1, 2, 4, 6}) == 1);
+}
+
+TEST_CASE("NVN draw: a viewport swizzle that negates Y mirrors the picture",
+          "[nvn][compute]") {
+    auto vulkan = MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    FakeMemory memory;
+    u8* data = memory.Add(POOL_VA, 64_KiB);
+    std::memset(data, 0xCD, 64_KiB);
+    Vulkan::Nvn::Context context(*vulkan->device, vulkan->submit_mutex, nullptr, {});
+    context.SetGuestMemory(&memory);
+    context.CreatePool({.serial = 1, .guest_address = POOL_VA, .size = 64_KiB,
+                        .flags = POOL_CPU_CACHED});
+    constexpr Inst position{{0xff007322, 0x00007000, 0x00000cff, 0x000fe200}};
+    constexpr u32 HALF = 0x3f000000;
+    const std::array<Inst, 6> point{{AddImm(0, 255, 0x3c800000), AddImm(1, 255, HALF),
+                                     AddImm(2, 255, 0), AddImm(3, 255, 0x3f800000), position,
+                                     Exit}};
+    context.CreateProgram(MakeVertexProgram(VERTEX_PROGRAM, point));
+    std::vector<u64> list;
+    Push(list, VC::Op::SetRenderTargets, VC::SetRenderTargetsPayload{0, 0}, {});
+    const VC::ViewportRect viewport{0.0f, 0.0f, 64.0f, 64.0f};
+    Push(list, VC::Op::SetViewports, VC::SetViewportsPayload{.first = 0, .count = 1},
+         {reinterpret_cast<const u8*>(&viewport), sizeof(viewport)});
+    Push(list, VC::Op::SetPointSize, VC::F32Payload{.value = 1.0f});
+    Push(list, VC::Op::BindProgram,
+         VC::BindProgramPayload{.program_serial = VERTEX_PROGRAM, .stages = 1u << 0});
+    constexpr std::array<std::array<u8, 4>, 3> swizzles{{{0, 2, 4, 6}, {0, 3, 4, 6}, {0, 2, 4, 6}}};
+    u64 address = POOL_VA;
+    for (const auto& swizzle : swizzles) {
+        Push(list, VC::Op::SetViewportSwizzles,
+             VC::SetViewportSwizzlesPayload{.first = 0, .count = 1}, swizzle);
+        for (const s32 top : {0, 32}) {
+            const VC::ScissorRect half{0, top, 64, 32};
+            Push(list, VC::Op::SetScissors, VC::SetScissorsPayload{.first = 0, .count = 1},
+                 {reinterpret_cast<const u8*>(&half), sizeof(half)});
+            Push(list, VC::Op::ResetCounter,
+                 VC::ResetCounterPayload{.counter_type = SAMPLES_PASSED});
+            Push(list, VC::Op::Draw,
+                 VC::DrawPayload{.mode = 0, .first = 0, .count = 1, .instance_count = 1});
+            Push(list, VC::Op::ReportCounter,
+                 VC::ReportCounterPayload{.address = address, .counter_type = SAMPLES_PASSED});
+            address += 16;
+        }
+    }
+    PushEnd(list);
+    context.Submit(MakeSubmission(1, std::move(list), {VERTEX_PROGRAM, 1}));
+    REQUIRE(context.Wait(1, 60s));
+    CHECK(context.Stats().ops_failed == 0);
+    CHECK(context.Stats().ops_unsupported == 0);
+    const std::array<u32, 2> upright{WordAt(data, 0), WordAt(data, 16)};
+    CHECK(upright[0] + upright[1] == 1);
+    CHECK(WordAt(data, 32) == upright[1]);
+    CHECK(WordAt(data, 48) == upright[0]);
+    CHECK(WordAt(data, 64) == upright[0]);
+    CHECK(WordAt(data, 80) == upright[1]);
 }
 
 TEST_CASE("NVN draw: an input the game does not supply reads zero and one", "[nvn][compute]") {
@@ -5280,6 +5922,183 @@ TEST_CASE("NVN vertex mirror: draws that read the mirror directly see every kind
         REQUIRE(rig.Draw(PROGRAM_ATTRIBUTE, 3, 1, binds) == 2);
     }
     CHECK(rig.context.Stats().ops_failed == 0);
+}
+
+TEST_CASE("NVN split vertex mirror: vertices of a pool in several host runs come from its buffer",
+          "[nvn][compute][mirror][split-vertex]") {
+    auto vulkan = MakeHeadlessVulkan({.nvn_hle = true});
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    namespace D = Common::DiagRequest;
+    struct SwitchGuard {
+        bool initial = D::TrySwitchEnabled("TRY_RO_MIRROR_EXACT");
+        ~SwitchGuard() {
+            static_cast<void>(D::SetTrySwitch("TRY_RO_MIRROR_EXACT", initial));
+        }
+    } guard;
+    const bool lazy_raw = GENERATE(false, true);
+    const bool written_through = GENERATE(true, false);
+    INFO("lazy raw stores " << lazy_raw << ", written through " << written_through);
+    REQUIRE(D::SetTrySwitch("TRY_RO_MIRROR_EXACT", written_through));
+    constexpr u64 EDGE = VERTEX_POOL_VA + 64_KiB - 256;
+    VertexMirrorRig rig(*vulkan, true, false, 0, std::nullopt, static_cast<u32>(POOL_CPU_CACHED),
+                        false, true, true);
+    if (lazy_raw) {
+        rig.context.SetTitleId(Settings::MarioKartWorldProgramId);
+    }
+    rig.context.CreateProgram(
+        MakeProgram(PROGRAM, FillProgramBase(0x20, 0), {.uniform = 1, .storage = 1}));
+    const auto stats = [&] { return rig.context.Stats(); };
+    const auto set_all = [&](u32 bits) {
+        for (u32 i = 0; i < 3; ++i) {
+            rig.CpuSetVertex(i * 4, bits);
+        }
+    };
+    const auto binds = [](std::vector<u64>& list) { VertexMirrorRig::BindVertices(list); };
+    const auto clear = [](std::vector<u64>& list, u32 bits) {
+        Push(list, VC::Op::ClearBuffer,
+             VC::ClearBufferPayload{.address = VERTEX_POOL_VA, .size = 12, .value = bits});
+    };
+    const auto draw = [](std::vector<u64>& list) {
+        Push(list, VC::Op::Draw,
+             VC::DrawPayload{.mode = 0, .first = 0, .count = 3, .instance_count = 1});
+    };
+    for (u32 i = 0; i < 3; ++i) {
+        rig.SetVertex(i, F32_ONE_64TH);
+    }
+    REQUIRE(rig.Draw(PROGRAM_ATTRIBUTE, 3, 1, binds) == 3);
+    if (stats().pools_split_imported == 0) {
+        SKIP("device could not import split runs");
+    }
+    CHECK(stats().vram_vertex_ranges == 0);
+    REQUIRE(rig.Draw(PROGRAM_ATTRIBUTE, 3, 1, binds, [&](std::vector<u64>& list) {
+        Dispatch(list, PROGRAM, EDGE, 4096, 66);
+    }) == 3);
+
+    u64 ranges = 0;
+    const auto settle = [&](u32 expected) {
+        for (u32 i = 0; i < 4; ++i) {
+            INFO("draw " << i);
+            ranges = stats().vram_vertex_ranges;
+            REQUIRE(rig.Draw(PROGRAM_ATTRIBUTE, 3, 1, binds) == expected);
+        }
+        REQUIRE(stats().vram_vertex_ranges > ranges);
+    };
+    settle(3);
+
+    SECTION("CPU writes") {
+        set_all(F32_FIVE);
+        settle(0);
+        set_all(F32_ONE_64TH);
+        settle(3);
+    }
+    SECTION("a page rewritten while the draw before it has not completed") {
+        for (u32 round = 0; round < 8; ++round) {
+            INFO("round " << round);
+            std::atomic<bool> entered{false};
+            std::atomic<bool> release{false};
+            const u64 first = rig.seq + 1;
+            rig.context.SetCompletionCallback([&, first](u64 done) {
+                if (done == first) {
+                    entered.store(true);
+                    while (!release.load()) {
+                        std::this_thread::sleep_for(1ms);
+                    }
+                }
+            });
+            const auto submit = [&] {
+                ++rig.seq;
+                std::vector<u64> list;
+                VertexMirrorRig::PushTargetSetup(list, PROGRAM_ATTRIBUTE, 0x4000, 256);
+                VertexMirrorRig::BindVertices(list);
+                Push(list, VC::Op::ResetCounter,
+                     VC::ResetCounterPayload{.counter_type = SAMPLES_PASSED});
+                draw(list);
+                Push(list, VC::Op::ReportCounter,
+                     VC::ReportCounterPayload{.address = POOL_VA + 0x2000 + 16 * rig.seq,
+                                              .counter_type = SAMPLES_PASSED});
+                PushEnd(list);
+                rig.context.Submit(
+                    MakeSubmission(rig.seq, std::move(list), {PROGRAM_ATTRIBUTE, 1, 2}));
+            };
+            submit();
+            const auto deadline = std::chrono::steady_clock::now() + 20s;
+            while (!entered.load() && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(1ms);
+            }
+            const bool held = entered.load();
+            set_all(F32_FIVE);
+            submit();
+            submit();
+            release.store(true);
+            const bool finished = rig.context.Wait(rig.seq, 60s);
+            rig.context.SetCompletionCallback({});
+            REQUIRE(held);
+            REQUIRE(finished);
+            CHECK(WordAt(rig.report, 0x2000 + 16 * first) == 3);
+            CHECK(WordAt(rig.report, 0x2000 + 16 * (first + 1)) == 0);
+            CHECK(WordAt(rig.report, 0x2000 + 16 * (first + 2)) == 0);
+            set_all(F32_ONE_64TH);
+            settle(3);
+        }
+    }
+    SECTION("GPU writes between draws and submissions that are in flight together") {
+        const u64 first = rig.seq + 1;
+        for (u32 i = 0; i < 24; ++i) {
+            ++rig.seq;
+            std::vector<u64> list;
+            VertexMirrorRig::PushTargetSetup(list, PROGRAM_ATTRIBUTE, 0x4000, 256);
+            VertexMirrorRig::BindVertices(list);
+            Push(list, VC::Op::ResetCounter,
+                 VC::ResetCounterPayload{.counter_type = SAMPLES_PASSED});
+            draw(list);
+            draw(list);
+            Push(list, VC::Op::ReportCounter,
+                 VC::ReportCounterPayload{.address = POOL_VA + 0x2000 + 16 * rig.seq,
+                                          .counter_type = SAMPLES_PASSED});
+            if (i % 3 == 2) {
+                clear(list, (i / 3) % 2 == 0 ? F32_FIVE : F32_ONE_64TH);
+            }
+            PushEnd(list);
+            rig.context.Submit(MakeSubmission(rig.seq, std::move(list), {PROGRAM_ATTRIBUTE, 1, 2}));
+        }
+        REQUIRE(rig.context.Wait(rig.seq, 60s));
+        for (u32 i = 0; i < 24; ++i) {
+            INFO("submission " << i);
+            CHECK(WordAt(rig.report, 0x2000 + 16 * (first + i)) == ((i / 3) % 2 == 0 ? 6u : 0u));
+        }
+    }
+    SECTION("compute writes") {
+        set_all(F32_FIVE);
+        settle(0);
+        REQUIRE(rig.Draw(PROGRAM_ATTRIBUTE, 3, 1, binds, [](std::vector<u64>& list) {
+            Dispatch(list, PROGRAM, VERTEX_POOL_VA, 4096, 3);
+        }) == 3);
+        settle(3);
+        set_all(F32_FIVE);
+        settle(0);
+    }
+    SECTION("a CPU write that brings back the bytes from before a GPU write") {
+        rig.Draw(PROGRAM_ATTRIBUTE, 3, 1, binds,
+                 [&](std::vector<u64>& list) { clear(list, F32_FIVE); });
+        settle(0);
+        set_all(F32_ONE_64TH);
+        settle(3);
+    }
+    SECTION("raw global stores") {
+        if (!vulkan->device->IsBufferDeviceAddressSupported() ||
+            !vulkan->device->IsShaderInt64Supported() ||
+            !vulkan->device->IsDescriptorAliasingSupported()) {
+            SKIP("raw-global memory is unsupported on this Vulkan device");
+        }
+        rig.RawStore(VERTEX_POOL_VA + 4);
+        settle(2);
+        rig.CpuSetVertex(4, F32_ONE_64TH);
+        settle(3);
+    }
+    CHECK(stats().ops_failed == 0);
+    CHECK(stats().ops_unsupported == 0);
 }
 
 TEST_CASE("NVN vertex mirror: a raw global store makes the read-only mirror stale",
@@ -6559,6 +7378,35 @@ TEST_CASE("NVN bindless: dirty sync tracks storage readiness, format upgrade, an
     REQUIRE(context.Wait(5, 60s));
     CHECK(WordAt(data, 0x100) == 0u);
 
+    VC::TextureDesc rewritten = tex1;
+    rewritten.serial = 13;
+    rewritten.pool_serial = 1;
+    rewritten.pool_offset = 32_KiB;
+    context.CreateTexture(rewritten);
+    const auto same_slot = std::make_shared<const std::vector<u64>>(std::vector<u64>{0, 13});
+    const auto sample = [&](u64 seq, bool clear) {
+        std::vector<u64> list;
+        if (clear) {
+            Push(list, VC::Op::ClearTexture, make_clear(13, 1.0f, 0.0f, 0.0f, 1.0f), {}, 0xF);
+        }
+        append_draw(list);
+        PushEnd(list);
+        auto sub = MakeSubmission(seq, std::move(list), {VERTEX_PROGRAM, 13, 20, 1});
+        sub.texture_pool_snapshot = VC::IdSnapshot{same_slot};
+        sub.sampler_pool_snapshot = VC::IdSnapshot{sampler_snap};
+        context.Submit(std::move(sub));
+        REQUIRE(context.Wait(seq, 60s));
+    };
+    sample(6, true);
+    REQUIRE(WordAt(data, 0x100) == 0x3f800000u);
+    std::memset(data + rewritten.pool_offset, 0x80, 16_KiB);
+    context.NotifyTextureWritten(13);
+    sample(7, false);
+    const u32 refreshed_word = WordAt(data, 0x100);
+    f32 refreshed_red{};
+    std::memcpy(&refreshed_red, &refreshed_word, sizeof(refreshed_red));
+    CHECK(std::abs(refreshed_red - 128.0f / 255.0f) < 0.001f);
+
     const Vulkan::Nvn::ContextStats stats = context.Stats();
     CHECK(stats.ops_failed == 0);
     CHECK(stats.ops_unsupported == 0);
@@ -6892,6 +7740,327 @@ TEST_CASE("NVN draw: replay cost of many small draws", "[.draw-bench]") {
                                        << total[0] / 1000.0 / DRAWS);
 }
 
+struct TextureTableRig {
+    static constexpr u32 ENTRIES = 640;
+    static constexpr u32 TABLES = 3;
+    static constexpr u32 TABLE_OFFSET = 160;
+    static constexpr u32 TABLE_SIZE = 32 * 1024;
+    static constexpr u32 TEXTURES = 24;
+    static constexpr u32 TABLE_SLOT = 3;
+    static constexpr u64 UNIFORM_SIZE = 4_MiB;
+    static constexpr u64 OUTPUT_OFFSET = 1_MiB;
+    static constexpr u64 INDEX_OFFSET = 2_MiB;
+
+    explicit TextureTableRig(HeadlessVulkan& vulkan)
+        : data{memory.Add(POOL_VA, UNIFORM_SIZE)},
+          context(*vulkan.device, vulkan.submit_mutex, nullptr, {}) {
+        memory.Add(TEXTURE_POOL_VA, 16_MiB);
+        context.SetGuestMemory(&memory);
+        context.CreatePool({.serial = 1,
+                            .guest_address = POOL_VA,
+                            .size = UNIFORM_SIZE,
+                            .flags = POOL_CPU_CACHED});
+        context.CreatePool(
+            {.serial = 2, .guest_address = TEXTURE_POOL_VA, .size = 16_MiB, .flags = 1});
+        VC::TextureDesc texture{};
+        texture.target = 1;
+        texture.format = 0x25;
+        texture.width = texture.height = 16;
+        texture.depth = texture.levels = 1;
+        texture.pool_serial = 2;
+        for (u32 i = 0; i < TEXTURES; ++i) {
+            texture.serial = 1000 + i;
+            texture.pool_offset = i * 64_KiB;
+            context.CreateTexture(texture);
+            retained.push_back(texture.serial);
+        }
+        VC::SamplerDesc sampler{};
+        sampler.serial = 20;
+        sampler.wrap_s = sampler.wrap_t = sampler.wrap_r = 7;
+        context.CreateSampler(sampler);
+        constexpr Inst LoadHandle{
+            {0x01067b82, (VC::FirstUniformBank + TABLE_SLOT) << 22, 0x00000800, Sched}};
+        std::vector<Inst> code{AddImm(4, 255, 0x3f000000), AddImm(5, 255, 0x3f000000),
+                               MovC0(2, 0x110), MovC0(3, 0x114)};
+        for (u32 t = 0; t < TABLES; ++t) {
+            code.push_back(MovCb(0, VC::FirstUniformBank, t * 4));
+            code.push_back(MulImm(1, 0, 8));
+            Inst load = LoadHandle;
+            load.w[1] |= OffsetOf(t) << 6;
+            code.push_back(load);
+            code.push_back({{0x04087361, 0x28000006, 0x008e01ff, Sched}});
+            code.push_back(Stg(2, 8));
+            code.push_back(AddImm(2, 2, 4));
+        }
+        code.push_back(MovCb(8, VC::FirstUniformBank + TABLE_SLOT, 0));
+        code.push_back(Stg(2, 8));
+        code.push_back(Exit);
+        VC::ProgramDesc program = MakeVertexProgram(VERTEX_PROGRAM, code);
+        program.code[0][2] |= 0x01;
+        context.CreateProgram(std::move(program));
+    }
+
+    static constexpr u32 OffsetOf(u32 table) {
+        return TABLE_OFFSET + table * ENTRIES * 8;
+    }
+    static constexpr u32 HandleOf(u32 id) {
+        return id | (1u << 20);
+    }
+    static void Uniform(std::vector<u64>& list, u32 slot, u64 offset, u64 size) {
+        const VC::BufferRange range{POOL_VA + offset, size};
+        Push(list, VC::Op::BindUniformBuffers,
+             VC::BindBuffersPayload{.stage = 0, .first = slot, .count = 1},
+             {reinterpret_cast<const u8*>(&range), sizeof(range)});
+    }
+    static void Begin(std::vector<u64>& list) {
+        Push(list, VC::Op::SetRenderTargets, VC::SetRenderTargetsPayload{0, 0});
+        Push(list, VC::Op::SetRasterizerDiscard, VC::EnablePayload{.enable = 1});
+        Push(list, VC::Op::BindProgram,
+             VC::BindProgramPayload{.program_serial = VERTEX_PROGRAM, .stages = 1});
+    }
+    void Draw(std::vector<u64>& list, u32 index, const std::array<u32, TABLES>& entries) {
+        std::memcpy(data + INDEX_OFFSET + index * 256, entries.data(), sizeof(entries));
+        Uniform(list, 0, INDEX_OFFSET + index * 256, 256);
+        const VC::BufferRange output{POOL_VA + OUTPUT_OFFSET + index * 256, 256};
+        Push(list, VC::Op::BindStorageBuffers,
+             VC::BindBuffersPayload{.stage = 0, .first = 0, .count = 1},
+             {reinterpret_cast<const u8*>(&output), sizeof(output)});
+        Push(list, VC::Op::Draw, VC::DrawPayload{.mode = 0, .count = 1, .instance_count = 1});
+    }
+    void Submit(u64 seq, std::vector<u64> list, const std::vector<u64>& ids) {
+        std::vector<u64> serials = retained;
+        serials.insert(serials.end(), {VERTEX_PROGRAM, 20, 1, 2});
+        VC::Submission submission = MakeSubmission(seq, std::move(list), std::move(serials));
+        submission.texture_pool_snapshot =
+            VC::IdSnapshot{std::make_shared<const std::vector<u64>>(ids)};
+        submission.sampler_pool_snapshot =
+            VC::IdSnapshot{std::make_shared<const std::vector<u64>>(std::vector<u64>{0, 20})};
+        context.Submit(std::move(submission));
+        REQUIRE(context.Wait(seq, 60s));
+    }
+
+    FakeMemory memory;
+    u8* data;
+    std::vector<u64> retained;
+    Vulkan::Nvn::Context context;
+};
+
+TEST_CASE("NVN draw: large texture tables follow every change of their handles",
+          "[nvn][texture-tables]") {
+    auto vulkan = MakeHeadlessVulkan({.nvn_hle = true});
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    using Rig = TextureTableRig;
+    constexpr u32 BUFFERS = 3;
+    constexpr u32 SUBMISSIONS = 12;
+    constexpr u32 DRAWS = 60;
+    Rig rig(*vulkan);
+    std::mt19937 random{0x7AB1E};
+    const auto below = [&](u32 limit) { return static_cast<u32>(random() % limit); };
+    std::vector<u64> ids(Rig::TEXTURES + 9, 0);
+    for (u32 i = 0; i < Rig::TEXTURES; ++i) {
+        ids[1 + i] = 1000 + i;
+    }
+    std::vector<u32> words(BUFFERS * Rig::TABLES * Rig::ENTRIES, 0);
+    const auto address = [](u32 word) {
+        const u32 table = word / Rig::ENTRIES;
+        return u64{table / Rig::TABLES} * Rig::TABLE_SIZE + Rig::OffsetOf(table % Rig::TABLES) +
+               word % Rig::ENTRIES * 8;
+    };
+    const auto pick = [&] {
+        return below(4) == 0 ? 0u : Rig::HandleOf(1 + below(static_cast<u32>(ids.size())));
+    };
+    const auto texture_of = [&](u32 word) -> u64 {
+        const u32 id = word & 0xFFFFF;
+        return id < ids.size() ? ids[id] : 0;
+    };
+    std::vector<u64> first;
+    for (u32 i = 0; i < Rig::TEXTURES; ++i) {
+        VC::ClearTexturePayload clear{};
+        clear.texture = {.serial = 1000 + i};
+        clear.region = {0, 0, 0, 16, 16, 1};
+        clear.layer_count = 1;
+        const std::array<float, 4> color{(1 + i) * 8 / 255.0f, 0.0f, 0.0f, 1.0f};
+        std::memcpy(clear.color, color.data(), sizeof(color));
+        Push(first, VC::Op::ClearTexture, clear, {}, 0xF);
+    }
+    PushEnd(first);
+    rig.Submit(1, std::move(first), ids);
+    u32 checked = 0;
+    for (u64 seq = 2; seq < 2 + SUBMISSIONS; ++seq) {
+        for (u32 change = below(3) == 0 ? 0 : 1 + below(200); change != 0; --change) {
+            const u32 word = below(static_cast<u32>(words.size()));
+            words[word] = pick();
+            std::memcpy(rig.data + address(word), &words[word], sizeof(u32));
+        }
+        for (u32 swap = below(3); swap != 0; --swap) {
+            std::swap(ids[1 + below(static_cast<u32>(ids.size()) - 1)],
+                      ids[1 + below(static_cast<u32>(ids.size()) - 1)]);
+        }
+        std::vector<u64> list;
+        Rig::Begin(list);
+        std::array<std::array<u32, Rig::TABLES>, DRAWS> expected{};
+        u32 buffer = 0;
+        const bool inline_updates = below(2) == 0;
+        for (u32 draw = 0; draw < DRAWS; ++draw) {
+            if (draw == 0 || below(5) == 0) {
+                buffer = below(BUFFERS);
+                Rig::Uniform(list, Rig::TABLE_SLOT, u64{buffer} * Rig::TABLE_SIZE, Rig::TABLE_SIZE);
+            }
+            if (inline_updates && below(6) == 0) {
+                const u32 word = below(static_cast<u32>(words.size()));
+                words[word] = pick();
+                Push(list, VC::Op::UpdateUniformBuffer,
+                     VC::UpdateUniformBufferPayload{POOL_VA + address(word), sizeof(u32)},
+                     {reinterpret_cast<const u8*>(&words[word]), sizeof(u32)});
+            }
+            std::array<u32, Rig::TABLES> entries{};
+            for (u32 t = 0; t < Rig::TABLES; ++t) {
+                const u32 begin = (buffer * Rig::TABLES + t) * Rig::ENTRIES;
+                const u32 from = below(Rig::ENTRIES);
+                for (u32 i = 0; i < Rig::ENTRIES; ++i) {
+                    const u32 entry = (from + i) % Rig::ENTRIES;
+                    if (const u64 serial = texture_of(words[begin + entry])) {
+                        entries[t] = entry;
+                        expected[draw][t] = static_cast<u32>(serial - 999) * 8;
+                        break;
+                    }
+                }
+            }
+            rig.Draw(list, draw, entries);
+        }
+        PushEnd(list);
+        rig.Submit(seq, std::move(list), ids);
+        for (u32 draw = 0; draw < DRAWS; ++draw) {
+            for (u32 t = 0; t < Rig::TABLES; ++t) {
+                if (expected[draw][t] == 0) {
+                    continue;
+                }
+                CAPTURE(seq, draw, t);
+                const u32 word = WordAt(rig.data, Rig::OUTPUT_OFFSET + draw * 256 + t * 4);
+                CHECK(std::lround(std::bit_cast<float>(word) * 255.0f) == expected[draw][t]);
+                ++checked;
+            }
+        }
+    }
+    CHECK(checked > SUBMISSIONS * DRAWS);
+    const auto stats = rig.context.Stats();
+    CHECK(stats.ops_failed == 0);
+    CHECK(stats.ops_unsupported == 0);
+}
+
+TEST_CASE("NVN texture lookups survive slot collisions and texture retirement",
+          "[nvn][texture-tables][descriptor-access]") {
+    auto vulkan = MakeHeadlessVulkan({.nvn_hle = true});
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    using Rig = TextureTableRig;
+    Rig rig{*vulkan};
+    constexpr u32 collision = 4097;
+    std::vector<u64> ids(collision + 1, 0);
+    ids[1] = 1000;
+    ids[collision] = 1001;
+    const auto draw = [&](u64 seq, u32 id, u32 red) {
+        std::vector<u64> list;
+        VC::ClearTexturePayload clear{};
+        clear.texture = {.serial = ids[id]};
+        clear.region = {0, 0, 0, 16, 16, 1};
+        clear.layer_count = 1;
+        const std::array<float, 4> color{red / 255.0f, 0.0f, 0.0f, 1.0f};
+        std::memcpy(clear.color, color.data(), sizeof(color));
+        Push(list, VC::Op::ClearTexture, clear, {}, 0xF);
+        Rig::Begin(list);
+        const u32 handle = Rig::HandleOf(id);
+        for (u32 t = 0; t < Rig::TABLES; ++t) {
+            std::memcpy(rig.data + Rig::OffsetOf(t), &handle, sizeof(handle));
+        }
+        Rig::Uniform(list, Rig::TABLE_SLOT, 0, Rig::TABLE_SIZE);
+        rig.Draw(list, 0, {});
+        rig.Draw(list, 1, {});
+        PushEnd(list);
+        rig.Submit(seq, std::move(list), ids);
+        REQUIRE(rig.context.Stats().ops_failed == 0);
+        for (u32 index = 0; index < 2; ++index) {
+            for (u32 t = 0; t < Rig::TABLES; ++t) {
+                CAPTURE(seq, id, index, t);
+                const u32 word = WordAt(rig.data, Rig::OUTPUT_OFFSET + index * 256 + t * 4);
+                CHECK(std::lround(std::bit_cast<float>(word) * 255.0f) == red);
+            }
+        }
+    };
+    draw(1, 1, 32);
+    draw(2, collision, 64);
+    draw(3, 1, 96);
+    rig.context.Destroy(1001);
+    std::erase(rig.retained, 1001);
+    ids[collision] = 0;
+    draw(4, 1, 128);
+    rig.context.Destroy(1000);
+    VC::TextureDesc replacement{};
+    replacement.serial = 1000;
+    replacement.target = 1;
+    replacement.format = 0x25;
+    replacement.width = replacement.height = 16;
+    replacement.depth = replacement.levels = 1;
+    replacement.pool_serial = 2;
+    replacement.pool_offset = 40 * 64_KiB;
+    rig.context.CreateTexture(replacement);
+    draw(5, 1, 160);
+    ids[1] = 1002;
+    draw(6, 1, 192);
+}
+
+TEST_CASE("NVN draw: replay cost of draws with large texture tables", "[.table-bench]") {
+    auto vulkan = MakeHeadlessVulkan({.nvn_hle = true});
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    using Rig = TextureTableRig;
+    constexpr u32 DRAWS = 60;
+    constexpr u32 FRAMES = 400;
+    const u32 filled = GENERATE(0u, 30u);
+    Rig rig(*vulkan);
+    std::vector<u64> ids{0};
+    for (u32 i = 0; i < Rig::TEXTURES; ++i) {
+        ids.push_back(1000 + i);
+    }
+    for (u32 t = 0; t < Rig::TABLES; ++t) {
+        for (u32 i = 0; i < filled; ++i) {
+            const u32 handle = Rig::HandleOf(1 + (i + t) % Rig::TEXTURES);
+            std::memcpy(rig.data + Rig::OffsetOf(t) + i * 21 * 8, &handle, sizeof(handle));
+        }
+    }
+    std::vector<u64> list;
+    Rig::Begin(list);
+    Rig::Uniform(list, Rig::TABLE_SLOT, 0, Rig::TABLE_SIZE);
+    for (u32 draw = 0; draw < DRAWS; ++draw) {
+        rig.Draw(list, draw, {draw % 30 * 21, 0, 21});
+    }
+    PushEnd(list);
+    const auto cause = [](Common::FrameStats::Cause which) {
+        return Common::FrameStats::Detail::g_stall_ns[static_cast<size_t>(which)].load();
+    };
+    using Common::FrameStats::Cause;
+    std::vector<u64> total;
+    std::vector<u64> build;
+    for (u32 frame = 1; frame <= FRAMES; ++frame) {
+        const u64 draws = cause(Cause::ReplayDraw);
+        const u64 descriptors = cause(Cause::BuildDescriptors);
+        rig.Submit(frame, list, ids);
+        total.push_back(cause(Cause::ReplayDraw) - draws);
+        build.push_back(cause(Cause::BuildDescriptors) - descriptors);
+    }
+    CHECK(rig.context.Stats().ops_failed == 0);
+    std::ranges::sort(total);
+    std::ranges::sort(build);
+    WARN(filled * Rig::TABLES << " handles; replay us per draw: median "
+                              << total[FRAMES / 2] / 1000.0 / DRAWS << ", building descriptors "
+                              << build[FRAMES / 2] / 1000.0 / DRAWS << "; fastest "
+                              << total[0] / 1000.0 / DRAWS << ", " << build[0] / 1000.0 / DRAWS);
+}
+
 namespace Vulkan::Nvn {
 
 struct DrawContextTest {
@@ -6967,6 +8136,123 @@ struct DrawContextTest {
     DrawContext& draw;
 };
 
+}
+
+TEST_CASE("NVN pool mirror: sustained uniform writes switch to host reads before storage promotion",
+          "[nvn][compute][dynamic-mirror]") {
+    auto vulkan = MakeHeadlessVulkan({.nvn_hle = true});
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    VertexMirrorRig rig(*vulkan, false, true);
+    rig.context.CreateProgram(
+        MakeProgram(PROGRAM, FillProgramBase(0x20, 100), {.uniform = 1, .storage = 1}));
+    constexpr u64 UNIFORM = 0x5000;
+    constexpr u64 ADDRESS = VERTEX_POOL_VA + UNIFORM;
+    rig.CpuSetVertex(UNIFORM, F32_ONE_64TH);
+    rig.CpuSetVertex(UNIFORM + 16, F32_ONE_64TH);
+    const auto bind = [](std::vector<u64>& list) {
+        VertexMirrorRig::BindUniform(list, UNIFORM, 256);
+    };
+    if (!rig.WarmUp(PROGRAM_UNIFORM_XY, 1, 2, 2, bind)) {
+        SKIP("uniform mirrors unavailable");
+    }
+    Vulkan::Nvn::DrawContextTest test{rig.context};
+    Vulkan::Nvn::Pool* pool{};
+    u64 offset{};
+    REQUIRE(test.impl.ResolveBuffer(ADDRESS, 256, pool, offset));
+    REQUIRE(pool->vram_mirror);
+    const auto& mirror = *pool->vram_mirror;
+    REQUIRE_FALSE(mirror.storage);
+    for (u32 frame = 1; frame <= 4; ++frame) {
+        CAPTURE(frame);
+        rig.context.Present({.seq = ++rig.seq, .queue = 0});
+        rig.CpuSetVertex(UNIFORM, frame % 2 == 0 ? F32_ONE_64TH : F32_FIVE);
+        REQUIRE(rig.Draw(PROGRAM_UNIFORM_XY, 1, 2, bind) == (frame % 2 == 0 ? 2 : 0));
+        CHECK(mirror.ubo_dynamic == (frame == 4));
+    }
+    const u64 copied = rig.context.Stats().vram_copy_in_bytes;
+    rig.CpuSetVertex(UNIFORM, F32_FIVE);
+    CHECK(rig.Draw(PROGRAM_UNIFORM_XY, 1, 2, bind) == 0);
+    rig.CpuSetVertex(UNIFORM, F32_ONE_64TH);
+    CHECK(rig.Draw(PROGRAM_UNIFORM_XY, 1, 2, bind) == 2);
+    CHECK(rig.context.Stats().vram_copy_in_bytes == copied);
+    rig.CpuSetVertex(UNIFORM, F32_FIVE);
+    const auto fill = [](std::vector<u64>& list) {
+        Dispatch(list, PROGRAM, ADDRESS, 16, 1);
+        Push(list, VC::Op::Barrier, VC::BarrierPayload{.bits = 0x21});
+    };
+    CHECK(rig.Draw(PROGRAM_UNIFORM_XY, 1, 2, bind, fill) == 2);
+    CHECK(mirror.storage);
+    CHECK(WordAt(rig.vertex, UNIFORM) == 100);
+    CHECK(WordAt(rig.vertex, UNIFORM + 16) == F32_ONE_64TH);
+    CHECK(rig.context.Stats().ops_failed == 0);
+    CHECK(rig.context.Stats().ops_unsupported == 0);
+}
+
+TEST_CASE("NVN pool mirror: dynamic reads keep host writes until storage promotion",
+          "[nvn][compute][dynamic-mirror]") {
+    auto vulkan = MakeHeadlessVulkan({.nvn_hle = true});
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    const bool by_barriers = GENERATE(false, true);
+    CAPTURE(by_barriers);
+    ShadowRig rig(*vulkan, Vulkan::Nvn::ContextOptions{
+                                .background_backing = false,
+                                .early_submit = false,
+                                .pool_mirror = 1,
+                                .dispatch_order_by_barriers = by_barriers,
+                            });
+    std::vector<u64> first;
+    Dispatch(first, PROGRAM, STORAGE_VA, 4096, 1);
+    rig.Run(1, std::move(first));
+    if (!rig.Imported()) {
+        SKIP("the pool is not imported on this device");
+    }
+    constexpr u64 SOURCE = VERTEX_POOL_VA + 0x1000;
+    rig.memory.Add(VERTEX_POOL_VA, 64_KiB);
+    rig.context.CreatePool({.serial = 2, .guest_address = VERTEX_POOL_VA, .size = 64_KiB,
+                            .flags = POOL_CPU_CACHED});
+    rig.Run(2, {});
+    Vulkan::Nvn::DrawContextTest test{rig.context};
+    Vulkan::Nvn::Pool* pool{};
+    u64 offset{};
+    REQUIRE(test.impl.ResolveBuffer(SOURCE, 4096, pool, offset));
+    test.impl.EnsureBacking(*pool);
+    REQUIRE(pool->backing == Vulkan::Nvn::Pool::Backing::Imported);
+    auto* const mirror = test.impl.VramMirror(*pool, true, false);
+    REQUIRE(mirror);
+    REQUIRE_FALSE(mirror->storage);
+    const auto copy = [&](u64 seq, std::vector<u64> list, u32 expected) {
+        BindCompute2(list, PROGRAM_COPY, SOURCE, STORAGE_VA, 4096);
+        Push(list, VC::Op::Dispatch, VC::DispatchPayload{.x = 1, .y = 1, .z = 1});
+        PushEnd(list);
+        rig.context.Submit(MakeSubmission(seq, std::move(list), {1, 2, PROGRAM, PROGRAM_COPY}));
+        REQUIRE(rig.context.Wait(seq, 60s));
+        REQUIRE(WordAt(rig.data, 0x1000) == expected);
+    };
+    copy(3, {}, 1);
+    REQUIRE(test.impl.MirrorCurrent(*pool, offset, 4096));
+    mirror->ubo_dynamic = true;
+    const auto initial = rig.context.Stats();
+    copy(4, {}, 1);
+    CHECK(rig.context.Stats().vram_bindings_host == initial.vram_bindings_host);
+    const u32 word = 42;
+    rig.memory.CpuWrite(SOURCE, &word, sizeof(word));
+    copy(5, {}, word + 1);
+    copy(6, {}, word + 1);
+    CHECK_FALSE(test.impl.MirrorCurrent(*pool, offset, 4096));
+    CHECK(rig.context.Stats().vram_copy_in_bytes == initial.vram_copy_in_bytes);
+    CHECK(rig.context.Stats().vram_bindings_host == initial.vram_bindings_host + 2);
+    std::vector<u64> ordered;
+    Dispatch(ordered, PROGRAM, SOURCE, 4096, 1);
+    Push(ordered, VC::Op::Barrier, VC::BarrierPayload{.bits = 0x21});
+    copy(7, std::move(ordered), 101);
+    CHECK(mirror->storage);
+    CHECK(rig.context.Stats().vram_copy_in_bytes == initial.vram_copy_in_bytes + 4096);
+    CHECK(rig.context.Stats().ops_failed == 0);
+    CHECK(rig.context.Stats().ops_unsupported == 0);
 }
 
 TEST_CASE("NVN draw: a pipeline whose texture handle is in uniform memory is built ahead",

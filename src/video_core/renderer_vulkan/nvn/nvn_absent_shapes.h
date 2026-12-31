@@ -117,17 +117,30 @@ public:
     }
 
     void NoteDepthPass(u64 shape, u64 frame, bool left_out, const DepthGroups& groups = {},
-                       u64 hidden_group = 0) {
+                       u64 hidden_group = 0, const VideoCommon::Nvn::RenderTargetRef& target = {}) {
         Prune(frame);
+        if (left_out) {
+            last_depth_omission = frame;
+        }
+        const DepthPass pass{frame, left_out, groups, hidden_group, left_out ? ViewKey(target) : 0};
         if (!defer) {
-            depth_passes[shape] = {frame, left_out, groups, hidden_group};
+            depth_passes[shape] = pass;
             return;
         }
         DepthLog& log = depth_logs[frame % depth_logs.size()];
         if (log.frame != frame) {
             log.Reset(frame);
         }
-        log.Add({shape, {frame, left_out, groups, hidden_group}});
+        log.Add({shape, pass});
+    }
+
+    [[nodiscard]] bool OmittedDepth(u64 shape, u64 frame,
+                                    const VideoCommon::Nvn::RenderTargetRef& target) {
+        if (shape == 0 || frame != last_depth_omission || target.texture.serial == 0) {
+            return false;
+        }
+        const DepthPass* const pass = FindDepthPass(shape, frame);
+        return pass && pass->frame == frame && pass->left_out && pass->view == ViewKey(target);
     }
 
     [[nodiscard]] Partner DepthPassOf(u64 shape, u64 frame) {
@@ -183,11 +196,16 @@ public:
     }
 
 private:
+    [[nodiscard]] static u64 ViewKey(const VideoCommon::Nvn::RenderTargetRef& target) {
+        return Common::CityHash64(reinterpret_cast<const char*>(&target), sizeof(target));
+    }
+
     struct DepthPass {
         u64 frame{};
         bool left_out{};
         DepthGroups groups;
         u64 hidden_group{};
+        u64 view{};
     };
     struct DepthLog {
         static constexpr size_t FIRST_COMPACT = 65536;
@@ -319,6 +337,7 @@ private:
     std::unordered_map<u64, DepthPass> depth_passes;
     std::array<DepthLog, 2> depth_logs;
     bool defer{true};
+    u64 last_depth_omission{};
     u64 last_hidden{};
     u64 last_hidden_group{};
     u64 watched_until{};

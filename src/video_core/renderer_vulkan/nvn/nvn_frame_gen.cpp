@@ -15,6 +15,7 @@
 #include "video_core/vulkan_common/vulkan_device.h"
 
 #ifdef HAS_LSFG
+#include "video_core/renderer_vulkan/present/apex_nr_frame_gen.h"
 #include "video_core/renderer_vulkan/present/frame_gen.h"
 #include "video_core/renderer_vulkan/present/fsr3_frame_gen.h"
 #include "video_core/renderer_vulkan/present/lsfg_chain.h"
@@ -29,6 +30,7 @@ struct PresentFrameGen::Chain {
     std::optional<LsfgShaders> shaders;
     std::optional<LsfgChain> lsfg;
     std::optional<Fsr3FrameGen> fsr3;
+    std::optional<ApexNrFrameGen> apex;
 #endif
 };
 
@@ -56,7 +58,7 @@ void PresentFrameGen::Reset() {
 }
 
 bool PresentFrameGen::SelectChain(const Device& device, MemoryAllocator& allocator,
-                                  const Target& wanted) {
+                                  const Target& wanted, vk::CommandBuffer cmdbuf) {
 #ifdef HAS_LSFG
     if (chain && chain->target != wanted) {
         chain.reset();
@@ -81,6 +83,25 @@ bool PresentFrameGen::SelectChain(const Device& device, MemoryAllocator& allocat
         }
     }
     if (chain) {
+        return true;
+    }
+    if (wanted.type == Settings::FrameGenType::ApexNr) {
+        if (failed == wanted) {
+            return false;
+        }
+        auto created = std::make_shared<Chain>();
+        created->target = wanted;
+        const VkExtent2D extent{wanted.width, wanted.height};
+        created->apex.emplace(device, allocator, cmdbuf, extent, wanted.format);
+        if (!created->apex->IsValid()) {
+            failed = wanted;
+            return false;
+        }
+        chain = std::move(created);
+        frame_count = 0;
+        warm_streak = 0;
+        LOG_INFO(Render_Vulkan, "[nvn] frame generation ({}) ready for {}x{}",
+                 FrameGenTypeName(wanted.type), wanted.width, wanted.height);
         return true;
     }
     if (build.valid() || failed == wanted) {
@@ -140,18 +161,24 @@ size_t PresentFrameGen::Process(const Device& device, MemoryAllocator& allocator
         .format = frame.format,
         .flow_scale = FrameGenFlowScale(peak_guest_extent, extent),
     };
-    if (!SelectChain(device, allocator, wanted)) {
+    vk::CommandBuffer cmdbuf = recording.cmdbuf;
+    if (!SelectChain(device, allocator, wanted, cmdbuf)) {
         return 0;
     }
 
     const u64 count = frame_count++;
     last_count = count;
     last_generations = plan.generations;
+    if (chain->apex) {
+        last_generations = std::min(last_generations, chain->apex->MaxGenerations());
+    }
     const bool warm = plan.warm && count + 1 >= LSFG_REQUIRED_FRAMES;
     warm_streak = warm ? warm_streak + 1 : 0;
+    const bool generate = warm_streak >= LSFG_RECURRENCE_FRAMES && last_generations > 0;
 
-    vk::CommandBuffer cmdbuf = recording.cmdbuf;
-    if (chain->fsr3) {
+    if (chain->apex) {
+        chain->apex->RecordProcess(device, cmdbuf, frame, count, generate, last_generations);
+    } else if (chain->fsr3) {
         chain->fsr3->RecordProcess(device, cmdbuf, *frame.image, count);
     } else {
         CopyPresentedFrame(cmdbuf, *frame.image, chain->lsfg->Input(count), extent);
@@ -168,7 +195,7 @@ size_t PresentFrameGen::Process(const Device& device, MemoryAllocator& allocator
     cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                            0, frame_done);
     recording.keepalive->push_back(chain);
-    return warm_streak >= LSFG_RECURRENCE_FRAMES ? plan.generations : 0;
+    return generate ? last_generations : 0;
 #else
     return 0;
 #endif
@@ -181,7 +208,9 @@ void PresentFrameGen::GenerateInto(const Device& device, const PresentRecording&
         return;
     }
     vk::CommandBuffer cmdbuf = recording.cmdbuf;
-    if (chain->fsr3) {
+    if (chain->apex) {
+        chain->apex->RecordGenerateInto(device, cmdbuf, destination, generation);
+    } else if (chain->fsr3) {
         chain->fsr3->RecordGenerate(device, cmdbuf, *destination.image, *destination.storage_view,
                                     LsfgTimestamp(generation, last_generations),
                                     chain->target.flow_scale, *recording.keepalive);

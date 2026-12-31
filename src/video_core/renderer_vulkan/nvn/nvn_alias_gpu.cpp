@@ -150,7 +150,13 @@ void AliasTransferGpu::Begin(vk::CommandBuffer cmd, VkBuffer scratch, u64 size) 
 
 void AliasTransferGpu::Dispatch(vk::CommandBuffer cmd, Mode mode, u32 window_offset,
                                 u32 window_size, const Piece& piece) const {
-    const u32 gx = (piece.cols + GROUP_X - 1) / GROUP_X;
+    const u32 boundaries = window_offset | window_size | piece.tight_offset | piece.pitch |
+                           static_cast<u32>(piece.piece_base);
+    const bool pair_texels = piece.bytes_per_texel == 8 && piece.slices == 1 &&
+                             piece.tile_depth == 0 && (piece.cols & 1u) == 0 &&
+                             (boundaries & 15u) == 0;
+    const u32 cols = pair_texels ? piece.cols / 2 : piece.cols;
+    const u32 gx = (cols + GROUP_X - 1) / GROUP_X;
     const u32 gy = (piece.rows + GROUP_Y - 1) / GROUP_Y;
     const u32 gz = piece.slices;
     if (gx == 0 || gy == 0 || gz == 0) {
@@ -162,10 +168,10 @@ void AliasTransferGpu::Dispatch(vk::CommandBuffer cmd, Mode mode, u32 window_off
         .window_offset = window_offset,
         .window_size = window_size,
         .piece_base = piece.piece_base,
-        .cols = piece.cols,
+        .cols = cols,
         .rows = piece.rows,
         .slices = piece.slices,
-        .bytes_per_texel = piece.bytes_per_texel,
+        .bytes_per_texel = pair_texels ? 16u : piece.bytes_per_texel,
         .tile_height = piece.tile_height,
         .tile_depth = piece.tile_depth,
         .pitch = piece.pitch,

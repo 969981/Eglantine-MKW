@@ -32,6 +32,7 @@ struct IndirectCall {
     u64 indirect;
     u64 count_address;
     bool quads_converted{};
+    bool mesh_emulated{};
 };
 
 bool ResolveArguments(DrawContext& context, DrawHost& host, const IndirectCall& call,
@@ -48,10 +49,10 @@ bool ResolveArguments(DrawContext& context, DrawHost& host, const IndirectCall& 
                                 call.mode));
     }
     const bool counted = call.count_address != 0;
-    if (counted && !impl.device.IsKhrDrawIndirectCountSupported()) {
+    if (counted && !call.mesh_emulated && !impl.device.IsKhrDrawIndirectCountSupported()) {
         return drop("a draw count in memory needs VK_KHR_draw_indirect_count");
     }
-    if (call.max_draws > 1 && !impl.device.IsMultiDrawIndirectSupported()) {
+    if (call.max_draws > 1 && !call.mesh_emulated && !impl.device.IsMultiDrawIndirectSupported()) {
         return drop("several indirect draws in one call need the multiDrawIndirect feature");
     }
     if (call.max_draws > 1 &&
@@ -349,6 +350,15 @@ void DrawContext::DrawIndexedIndirect(const VC::DrawIndexedPayload& p) {
 void DrawContext::DrawMeshTasksIndirect(const VC::DrawMeshTasksPayload& p) {
     const bool counted = p.count_address != 0;
     const u32 command_size = p.dims == 3 ? MESH_TASKS_3D_COMMAND_SIZE : MESH_TASKS_1D_COMMAND_SIZE;
+    const bool emulated = !impl.device.IsExtMeshShaderSupported();
+    if (emulated && p.dims == 3) {
+        ++counters.draws;
+        ++counters.draws_skipped;
+        impl.stats.indirect_unsupported.fetch_add(1, std::memory_order_relaxed);
+        host->HostUnsupported("DrawMeshTasks3DIndirect",
+                              "the compute mesh fallback has no GPU-written workgroup dimensions");
+        return;
+    }
     const IndirectCall call{
         .op = p.dims == 3 ? "DrawMeshTasks3DIndirect" : "DrawMeshTasksIndirect",
         .mode = MESH_DRAW_MODE,
@@ -357,6 +367,7 @@ void DrawContext::DrawMeshTasksIndirect(const VC::DrawMeshTasksPayload& p) {
         .stride = p.stride != 0 ? p.stride : command_size,
         .indirect = p.indirect,
         .count_address = p.count_address,
+        .mesh_emulated = emulated,
     };
     if (call.max_draws == 0) {
         return;
@@ -374,12 +385,13 @@ void DrawContext::DrawMeshTasksIndirect(const VC::DrawMeshTasksPayload& p) {
     if (!ResolveArguments(*this, *host, call, args, count, args_size)) {
         return;
     }
-    MeshIndirectGpu* const converter = impl.MeshIndirect();
-    if (converter == nullptr || args.offset % sizeof(u32) != 0 || call.stride % sizeof(u32) != 0) {
+    MeshIndirectGpu* const converter = emulated ? nullptr : impl.MeshIndirect();
+    if ((!emulated && converter == nullptr) || args.offset % sizeof(u32) != 0 ||
+        call.stride % sizeof(u32) != 0 || (counted && count.offset % sizeof(u32) != 0)) {
         ++counters.draws;
         ++counters.draws_skipped;
         impl.stats.indirect_unsupported.fetch_add(1, std::memory_order_relaxed);
-        host->HostUnsupported(call.op, converter == nullptr
+        host->HostUnsupported(call.op, !emulated && converter == nullptr
                                            ? "the argument conversion shader is unavailable"
                                            : "arguments not aligned to 4 bytes");
         return;
@@ -422,11 +434,45 @@ void DrawContext::DrawMeshTasksIndirect(const VC::DrawMeshTasksPayload& p) {
                         .count_ref = count,
                         .mesh_dims = p.dims};
     }
+    const u64 alignment = (std::max)(impl.device.GetUniformBufferAlignment(), storage_alignment);
+    if (emulated) {
+        count.range = COUNT_SIZE;
+        for (u32 draw = 0; draw < call.max_draws; ++draw) {
+            u8* bank_cpu = nullptr;
+            const BufferRef bank = AllocArena(DRIVER_BANK_SIZE, alignment, &bank_cpu);
+            if (!bank.buffer) {
+                EndPass(BreakCause::MeshIndirectConvert);
+                host->HostFailed(call.op, "no arena space for the emulated mesh driver bank");
+                return;
+            }
+            if (!host->HostBeginRenderCondition()) {
+                break;
+            }
+            BufferRef record = args;
+            record.offset += static_cast<u64>(draw) * call.stride;
+            record.range = MESH_TASKS_1D_COMMAND_SIZE;
+            const MeshDraw mesh_draw{.arguments = record, .count = count, .draw_index = draw};
+            mesh_indirect_bank = bank;
+            mesh_indirect_bank_cpu = bank_cpu;
+            PreparedDraw prepared;
+            HostIndex host_index;
+            if (PrepareDraw(MESH_DRAW_MODE, 0, nullptr, prepared, host_index, &mesh_draw)) {
+                DrawEmulatedMesh(prepared);
+                impl.stats.indirect_draws.fetch_add(1, std::memory_order_relaxed);
+                if (counted) {
+                    impl.stats.indirect_counted_draws.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            mesh_indirect_bank = {};
+            mesh_indirect_bank_cpu = nullptr;
+            host->HostEndRenderCondition();
+        }
+        return;
+    }
     const BufferRef converted =
         AllocArena(static_cast<u64>(call.max_draws) * MESH_TASKS_3D_COMMAND_SIZE,
                    impl.device.GetStorageBufferAlignment(), nullptr);
     u8* bank_cpu = nullptr;
-    const u64 alignment = (std::max)(impl.device.GetUniformBufferAlignment(), storage_alignment);
     const BufferRef bank = AllocArena(bank_size, alignment, &bank_cpu);
     if (!converted.buffer) {
         EndPass(BreakCause::MeshIndirectConvert);

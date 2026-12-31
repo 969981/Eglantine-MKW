@@ -82,6 +82,9 @@ public:
         return options;
     }
     [[nodiscard]] bool WantSampled(u32 texture_id) const;
+    [[nodiscard]] bool WantUpscaleImages() const noexcept {
+        return options.sampled && options.sampled_tics.empty() && !truncated;
+    }
     [[nodiscard]] bool FirstSampledUse(u64 scope, const void* storage, u32 level, u32 layer);
     [[nodiscard]] std::optional<size_t> Reserve(std::string base, DebugCaptureImage image);
     [[nodiscard]] std::optional<size_t> ReserveBuffer(std::string tags, size_t bytes);

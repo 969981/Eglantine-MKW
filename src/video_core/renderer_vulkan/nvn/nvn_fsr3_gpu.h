@@ -125,9 +125,13 @@ public:
     explicit Fsr3Gpu(const Device& device, MemoryAllocator& allocator);
     ~Fsr3Gpu();
 
-    [[nodiscard]] VkImage Record(vk::CommandBuffer cmd, Profile profile, Viewport& viewport,
-                                 const Inputs& inputs,
-                                 std::vector<std::shared_ptr<void>>& keepalive);
+    struct Output {
+        VkImage image{};
+        VkImageView view{};
+    };
+
+    [[nodiscard]] Output Record(vk::CommandBuffer cmd, Profile profile, Viewport& viewport,
+                                const Inputs& inputs, std::vector<std::shared_ptr<void>>& keepalive);
 
 private:
     struct Pass;

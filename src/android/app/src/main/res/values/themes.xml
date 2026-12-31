@@ -23,7 +23,8 @@
 
         <item name="android:enforceStatusBarContrast">false</item>
         <item name="android:enforceNavigationBarContrast">false</item>
-        <!-- Popup menu theme -->
+        <!-- Material dialog and popup menu themes -->
+        <item name="materialAlertDialogTheme">@style/YuzuMaterialDialog</item>
         <item name="popupMenuStyle">@style/YuzuPopupMenu</item>
     </style>
 
@@ -104,8 +105,6 @@
         <item name="colorOnSurfaceInverse">@color/yuzu_inverseOnSurface_blue</item>
         <item name="colorSurfaceInverse">@color/yuzu_inverseSurface_blue</item>
         <item name="colorPrimaryInverse">@color/yuzu_inversePrimary_blue</item>
-
-        <item name="materialAlertDialogTheme">@style/YuzuMaterialDialog.Blue</item>
     </style>
 
     <style name="Theme.Yuzu.Main.Red" parent="Theme.Yuzu.Main">
@@ -132,8 +131,6 @@
         <item name="colorOnSurfaceInverse">@color/yuzu_inverseOnSurface_red</item>
         <item name="colorSurfaceInverse">@color/yuzu_inverseSurface_red</item>
         <item name="colorPrimaryInverse">@color/yuzu_inversePrimary_red</item>
-
-        <item name="materialAlertDialogTheme">@style/YuzuMaterialDialog.Red</item>
     </style>
 
     <style name="Theme.Yuzu.Main.Green" parent="Theme.Yuzu.Main">
@@ -160,8 +157,6 @@
         <item name="colorOnSurfaceInverse">@color/yuzu_inverseOnSurface_green</item>
         <item name="colorSurfaceInverse">@color/yuzu_inverseSurface_green</item>
         <item name="colorPrimaryInverse">@color/yuzu_inversePrimary_green</item>
-
-        <item name="materialAlertDialogTheme">@style/YuzuMaterialDialog.Green</item>
     </style>
 
     <style name="Theme.Yuzu.Main.Orange" parent="Theme.Yuzu.Main">
@@ -188,8 +183,6 @@
         <item name="colorOnSurfaceInverse">@color/yuzu_inverseOnSurface_orange</item>
         <item name="colorSurfaceInverse">@color/yuzu_inverseSurface_orange</item>
         <item name="colorPrimaryInverse">@color/yuzu_inversePrimary_orange</item>
-
-        <item name="materialAlertDialogTheme">@style/YuzuMaterialDialog.Orange</item>
     </style>
 
     <style name="Theme.Yuzu.Main.Yellow" parent="Theme.Yuzu.Main">
@@ -216,8 +209,6 @@
         <item name="colorOnSurfaceInverse">@color/yuzu_inverseOnSurface_yellow</item>
         <item name="colorSurfaceInverse">@color/yuzu_inverseSurface_yellow</item>
         <item name="colorPrimaryInverse">@color/yuzu_inversePrimary_yellow</item>
-
-        <item name="materialAlertDialogTheme">@style/YuzuMaterialDialog.Yellow</item>
     </style>
 
     <style name="Theme.Yuzu.Main.Violet" parent="Theme.Yuzu.Main">
@@ -244,8 +235,6 @@
         <item name="colorOnSurfaceInverse">@color/yuzu_inverseOnSurface_violet</item>
         <item name="colorSurfaceInverse">@color/yuzu_inverseSurface_violet</item>
         <item name="colorPrimaryInverse">@color/yuzu_inversePrimary_violet</item>
-
-        <item name="materialAlertDialogTheme">@style/YuzuMaterialDialog.Violet</item>
     </style>
 
     <style name="Theme.Yuzu.Main.Cyan" parent="Theme.Yuzu.Main">
@@ -272,8 +261,6 @@
         <item name="colorOnSurfaceInverse">@color/yuzu_inverseOnSurface_cyan</item>
         <item name="colorSurfaceInverse">@color/yuzu_inverseSurface_cyan</item>
         <item name="colorPrimaryInverse">@color/yuzu_inversePrimary_cyan</item>
-
-        <item name="materialAlertDialogTheme">@style/YuzuMaterialDialog.Cyan</item>
     </style>
 
     <style name="Theme.Yuzu.Main.Gray" parent="Theme.Yuzu.Main">
@@ -300,8 +287,6 @@
         <item name="colorOnSurfaceInverse">@color/yuzu_inverseOnSurface_gray</item>
         <item name="colorSurfaceInverse">@color/yuzu_inverseSurface_gray</item>
         <item name="colorPrimaryInverse">@color/yuzu_inversePrimary_gray</item>
-
-        <item name="materialAlertDialogTheme">@style/YuzuMaterialDialog.Gray</item>
     </style>
 
     <style name="Theme.Yuzu.Main.Pink" parent="Theme.Yuzu.Main">
@@ -328,8 +313,6 @@
         <item name="colorOnSurfaceInverse">@color/yuzu_inverseOnSurface_pink</item>
         <item name="colorSurfaceInverse">@color/yuzu_inverseSurface_pink</item>
         <item name="colorPrimaryInverse">@color/yuzu_inversePrimary_pink</item>
-
-        <item name="materialAlertDialogTheme">@style/YuzuMaterialDialog.PINK</item>
     </style>
 
 </resources>

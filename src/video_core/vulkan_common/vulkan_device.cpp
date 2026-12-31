@@ -21,6 +21,7 @@
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+#include "common/crash_diagnostics.h"
 #include "common/crash_record.h"
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
@@ -40,6 +41,7 @@
 #include <ranges>
 #include "common/settings.h"
 #include "common/settings_enums.h"
+#include "common/switches.h"
 #include "common/thread.h"
 #include "shader_recompiler/bindless_table.h"
 #include "video_core/vulkan_common/nsight_aftermath_tracker.h"
@@ -768,6 +770,27 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
                                VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
     }
 
+    const bool ray_query_supported =
+        nvn_hle_device_address && instance_version >= VK_API_VERSION_1_2 &&
+        SupportedSpirvVersion() >= 0x00010400 && IsDescriptorAliasingSupported() &&
+        extensions.ray_query && extensions.acceleration_structure &&
+        extensions.deferred_host_operations && features.features.shaderInt64 &&
+        features.ray_query.rayQuery && features.acceleration_structure.accelerationStructure;
+    extensions.acceleration_structure = ray_query_supported;
+    extensions.ray_query = ray_query_supported;
+    extensions.deferred_host_operations = ray_query_supported;
+    features.acceleration_structure.accelerationStructureCaptureReplay = VK_FALSE;
+    features.acceleration_structure.accelerationStructureIndirectBuild = VK_FALSE;
+    features.acceleration_structure.accelerationStructureHostCommands = VK_FALSE;
+    features.acceleration_structure.descriptorBindingAccelerationStructureUpdateAfterBind = VK_FALSE;
+    RemoveExtensionFeatureIfUnsuitable(extensions.ray_query, features.ray_query,
+                                       VK_KHR_RAY_QUERY_EXTENSION_NAME);
+    RemoveExtensionFeatureIfUnsuitable(extensions.acceleration_structure,
+                                       features.acceleration_structure,
+                                       VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+    RemoveExtensionIfUnsuitable(extensions.deferred_host_operations,
+                                VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+
     float16_math = features.shader_float16_int8.shaderFloat16;
     if (extensions.cooperative_matrix) {
         features.shader_float16_int8.shaderFloat16 = VK_TRUE;
@@ -812,15 +835,16 @@ std::atomic<PFN_vkFreeMemory> free_memory{};
 std::atomic<u64> memory_calls{};
 
 void NoteMemoryCall(const char* what, u64 bytes, u32 type,
-                    std::chrono::steady_clock::time_point start) {
+                    std::chrono::steady_clock::time_point start,
+                    std::chrono::steady_clock::duration release_wait = {}) {
+    using Milliseconds = std::chrono::duration<double, std::milli>;
     const u64 calls = memory_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-    const auto ms = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - start)
-                        .count();
+    const auto ms = Milliseconds(std::chrono::steady_clock::now() - start).count();
     if (ms >= 4.0) {
         LOG_INFO(Render_Vulkan,
-                 "slow memory call: {} {} KiB of type {} in {:.1f} ms ({} calls so far)", what,
-                 bytes >> 10, type, ms, calls);
+                 "slow memory call: {} {} KiB of type {} in {:.1f} ms, {:.1f} ms of it waiting for "
+                 "earlier frees ({} calls so far)",
+                 what, bytes >> 10, type, ms, Milliseconds(release_wait).count(), calls);
     }
 }
 
@@ -912,18 +936,28 @@ VKAPI_ATTR VkResult VKAPI_CALL TimedAllocateMemory(VkDevice device,
                                                    VkDeviceMemory* memory) {
     const Common::FrameStats::Scope stall{Common::FrameStats::Cause::VramAllocate};
     const auto start = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::duration release_wait{};
     const auto allocate = allocate_memory.load(std::memory_order_relaxed);
     constexpr u64 MAX_WAITING_BYTES = u64{64} << 20;
     auto& releaser = MemoryReleaser::Get();
-    releaser.Drain(MAX_WAITING_BYTES);
+    const auto drain = [&](u64 allowed_bytes) {
+        const auto begin = std::chrono::steady_clock::now();
+        const bool waited = releaser.Drain(allowed_bytes);
+        release_wait += std::chrono::steady_clock::now() - begin;
+        return waited;
+    };
+    drain(MAX_WAITING_BYTES);
     VkResult result = allocate(device, info, callbacks, memory);
-    if (result != VK_SUCCESS && releaser.Drain()) {
+    if (result != VK_SUCCESS && drain(0)) {
         result = allocate(device, info, callbacks, memory);
     }
     if (result == VK_SUCCESS) {
         releaser.NoteAllocation(*memory, info->allocationSize);
+    } else {
+        Common::CrashDiagnostics::RecordApiFailure("vkAllocateMemory", string_VkResult(result),
+                                                   info->allocationSize);
     }
-    NoteMemoryCall("allocated", info->allocationSize, info->memoryTypeIndex, start);
+    NoteMemoryCall("allocated", info->allocationSize, info->memoryTypeIndex, start, release_wait);
     return result;
 }
 
@@ -1205,7 +1239,7 @@ const Device::FaultReport* Device::Fault() const {
         for (const VkDeviceFaultAddressInfoEXT& address : report.addresses) {
             LOG_CRITICAL(Render_Vulkan, "Device fault address {:#x} (precision {:#x}): {}",
                          address.reportedAddress, address.addressPrecision,
-                         string_VkDeviceFaultAddressTypeEXT(address.addressType));
+                         string_VkDeviceFaultAddressTypeKHR(address.addressType));
             if (AddressLog::Enabled()) {
                 for (const std::string& line : AddressLog::Get().Describe(
                          address.reportedAddress, address.addressPrecision)) {
@@ -1291,6 +1325,10 @@ void Device::ReportLoss() const {
 
 void Device::WriteLossRecord() const {
     const std::string fault = DescribeDeviceFault();
+    const DeviceMemoryPressure pressure = GetDeviceMemoryPressure();
+    if (pressure.budget != 0 || pressure.occupied != 0) {
+        Common::CrashDiagnostics::RecordGpuVram(pressure.occupied, pressure.budget, "loss");
+    }
     LOG_CRITICAL(Render_Vulkan, "Device loss occurred! (gpu fault: {})", fault);
     Common::CrashRecord::WriteHere(Common::CrashRecord::Kind::DeviceLost,
                                    std::source_location::current(), "device_lost", 0, 0, false,
@@ -1381,6 +1419,17 @@ bool Device::ShouldBoostClocks() const {
     return validated_driver && !is_steam_deck && !is_debugging;
 }
 
+bool Device::CanRequireGuestWarpForCompute(const std::array<u32, 3>& workgroup_size) const {
+    const auto [x, y, z] = workgroup_size;
+    if (!extensions.subgroup_size_control ||
+        !IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT) || x == 0 || y == 0 || z == 0) {
+        return false;
+    }
+    const u64 max_threads =
+        u64{GuestWarpSize} * properties.subgroup_size_control.maxComputeWorkgroupSubgroups;
+    return x <= max_threads / y / z;
+}
+
 bool Device::HasTimelineSemaphore() const {
     if (GetDriverID() == VK_DRIVER_ID_MESA_TURNIP) {
         return false;
@@ -1449,6 +1498,12 @@ bool Device::GetSuitability(bool requires_swapchain) {
             loaded_extensions.erase(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
             extensions.external_memory_host = false;
         }
+    }
+    if (!extensions.external_memory_host || instance_version < VK_API_VERSION_1_1 ||
+        !extensions.external_memory_dma_buf || !extensions.external_memory_fd) {
+        RemoveExtension(extensions.external_memory_dma_buf,
+                        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+        RemoveExtension(extensions.external_memory_fd, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
     }
 
     extensions.depth_stencil_resolve =
@@ -1661,6 +1716,11 @@ bool Device::GetSuitability(bool requires_swapchain) {
         properties.mesh_shader.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;
         SetNext(next, properties.mesh_shader);
     }
+    if (supported_extensions.contains(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME)) {
+        properties.integer_dot_product.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES;
+        SetNext(next, properties.integer_dot_product);
+    }
     if (extensions.custom_border_color) {
         properties.custom_border_color.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT;
@@ -1794,7 +1854,7 @@ void Device::RemoveUnsuitableExtensions() {
     }
 
     extensions.descriptor_buffer = features.descriptor_buffer.descriptorBuffer &&
-                                   std::getenv("EDEN_NX2_NO_DESCRIPTOR_BUFFER") == nullptr;
+                                   Common::Switch::Get("EDEN_NX2_NO_DESCRIPTOR_BUFFER") == nullptr;
     RemoveExtensionFeatureIfUnsuitable(extensions.descriptor_buffer, features.descriptor_buffer,
                                        VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
 
@@ -1961,12 +2021,16 @@ void Device::RemoveUnsuitableExtensions() {
     const bool intel_mesh_driver{mesh_driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS ||
                                  mesh_driver == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA};
     const Settings::MeshShaderMode mesh_mode{Settings::values.mesh_shader_mode.GetValue()};
+    const bool amd_rdna2_mesh{
+        mesh_driver == VK_DRIVER_ID_AMD_PROPRIETARY &&
+        properties.integer_dot_product.integerDotProduct4x8BitPackedMixedSignednessAccelerated ==
+            VK_FALSE};
     if (extensions.mesh_shader && mesh_mode == Settings::MeshShaderMode::ComputeFallback) {
         LOG_INFO(Render_Vulkan, "Task/mesh shaders set to the compute fallback: "
                                 "VK_EXT_mesh_shader disabled");
         extensions.mesh_shader = false;
     } else if (extensions.mesh_shader && mesh_mode == Settings::MeshShaderMode::Auto &&
-               mesh_driver == VK_DRIVER_ID_AMD_PROPRIETARY &&
+               mesh_driver == VK_DRIVER_ID_AMD_PROPRIETARY && !amd_rdna2_mesh &&
                Settings::GetCurrentProgramID() == Common::GameIds::MarioKartWorldProgramId &&
                Settings::ResolveNvnHle().hle && Common::EnvGate("EGLANTINE_AMD_NATIVE_MESH")) {
         LOG_INFO(Render_Vulkan, "AMD driver: keeping native task/mesh shaders for Mario Kart "
@@ -1983,7 +2047,7 @@ void Device::RemoveUnsuitableExtensions() {
                                        VK_EXT_MESH_SHADER_EXTENSION_NAME);
 
     {
-        const char* const gpl_override = std::getenv("EDEN_NX2_GPL");
+        const char* const gpl_override = Common::Switch::Get("EDEN_NX2_GPL");
         const bool gpl_allowed =
             gpl_override != nullptr
                 ? gpl_override[0] == '1'
@@ -2232,7 +2296,7 @@ void Device::CollectPhysicalMemoryInfo() {
     device_access_memory = 0;
     u64 device_initial_usage = 0;
     u64 local_memory = 0;
-    if (const char* value = std::getenv("EDEN_NX2_VRAM_LIMIT_MIB")) {
+    if (const char* value = Common::Switch::Get("EDEN_NX2_VRAM_LIMIT_MIB")) {
         heap_size_limit = std::strtoull(value, nullptr, 10) << 20;
         if (heap_size_limit != 0) {
             LOG_INFO(Render_Vulkan, "EDEN_NX2_VRAM_LIMIT_MIB: device-local heaps limited to {} MiB",
@@ -2451,9 +2515,11 @@ bool Device::SupportsBindlessTableOf(u32 images) const {
 }
 
 bool Device::IsBindlessTableSupported() const {
-    constexpr u32 images = Shader::BINDLESS_TEXTURE_CAPACITY * Shader::BINDLESS_CLASS_COUNT *
-                           Shader::BINDLESS_TYPE_COUNT;
-    return Settings::ResolveNvnHle().hle && SupportsBindlessTableOf(images);
+    constexpr u32 descriptors =
+        Shader::BINDLESS_NVN_IMAGE_COUNT + Shader::BINDLESS_SAMPLER_CAPACITY;
+    return Settings::ResolveNvnHle().hle &&
+           properties.descriptor_indexing.maxUpdateAfterBindDescriptorsInAllPools >= descriptors &&
+           SupportsBindlessTableOf(Shader::BINDLESS_NVN_IMAGE_COUNT);
 }
 
 bool Device::IsEmulatedBindlessTableSupported() const {

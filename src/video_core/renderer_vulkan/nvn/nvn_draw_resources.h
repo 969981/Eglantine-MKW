@@ -68,15 +68,18 @@ struct ClearPipelines {
     std::vector<std::pair<ClearPipelineKey, vk::Pipeline>> pipelines;
 };
 
-struct UpscaleDecodePipelines {
-    explicit UpscaleDecodePipelines(const Device& device);
-    VkPipeline Get(const Device& device, VkRenderPass render_pass);
+struct UpscaleColourPipelines {
+    explicit UpscaleColourPipelines(const Device& device);
+    VkPipeline Get(const Device& device, VkRenderPass render_pass, bool decode_srgb);
 
     vk::ShaderModule vert;
-    vk::ShaderModule frag;
+    vk::ShaderModule decode_frag;
+    vk::ShaderModule copy_frag;
     vk::DescriptorSetLayout set_layout;
     vk::PipelineLayout layout;
-    std::vector<std::pair<VkRenderPass, vk::Pipeline>> pipelines;
+    using Pipelines = std::vector<std::pair<VkRenderPass, vk::Pipeline>>;
+    Pipelines decode_pipelines;
+    Pipelines copy_pipelines;
 };
 
 enum class DescReason : u32 {
@@ -216,13 +219,15 @@ enum class BreakCause : u32 {
 
 [[nodiscard]] constexpr bool StagedVertexSurvives(BreakCause cause, bool pass_shader_writes,
                                                   bool reports_pending,
-                                                  bool mesh_convert_survives = false) {
+                                                  bool span = false, bool mirrors_only = false) {
     if (pass_shader_writes || reports_pending) {
         return false;
     }
     switch (cause) {
     case BreakCause::MeshIndirectConvert:
-        return mesh_convert_survives;
+        return span;
+    case BreakCause::RenderCondition:
+        return span && mirrors_only;
     case BreakCause::SetRenderTargets:
     case BreakCause::FeedbackCopy:
     case BreakCause::LayoutChange:
@@ -279,6 +284,10 @@ struct DrawCounters {
     ReplayCounter driver_bank_uploads{};
     ReplayCounter handle_bank_uploads{};
     ReplayCounter pipeline_state_reuses{};
+    ReplayCounter virtual_input_ranges{};
+    ReplayCounter virtual_input_bytes{};
+    ReplayCounter virtual_input_reuses{};
+    ReplayCounter virtual_input_budget_skips{};
     ReplayCounter vertex_stage_passes{};
     ReplayCounter vertex_stage_ranges{};
     ReplayCounter vertex_stage_regions{};
@@ -344,7 +353,7 @@ struct DrawResources {
     void MaybeRefreshShaders();
     void OnPresent();
     ClearPipelines clears;
-    UpscaleDecodePipelines upscale_decode;
+    UpscaleColourPipelines upscale_colour;
     DrawCounters counters;
     void NoteAsyncSkips(u64 present);
     u64 noted_draw_skips{};
@@ -420,6 +429,9 @@ struct DrawResources {
 
     std::mutex shadow_mutex;
     std::vector<std::shared_ptr<ShadowChunk>> free_shadows;
+    std::shared_ptr<ShadowChunk> spilled_shadow;
+    bool shadow_pressure{};
+    void SetShadowPressure(bool active);
     std::shared_ptr<ShadowChunk> AcquireShadow(u64 min_size);
     void ReleaseShadows(std::vector<std::shared_ptr<ShadowChunk>>& chunks);
 

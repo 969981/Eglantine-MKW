@@ -1,0 +1,81 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+struct Instance {
+    uint transform[12];
+    uint custom_index_and_mask;
+    uint offset_and_flags;
+    uint64_t structure;
+};
+
+struct Record {
+    uint64_t structure;
+    uint instance_id;
+    uint pad;
+    uint transform[12];
+};
+
+struct Entry {
+    uint64_t guest;
+    uint64_t host;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Instances {
+    Instance instance[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer InstancesOut {
+    Instance instance[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Records {
+    Record record[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Table {
+    Entry entry[];
+};
+
+layout(push_constant) uniform Constants {
+    Instances source;
+    InstancesOut host_instances;
+    Records records;
+    Table table;
+    uint count;
+    uint table_count;
+    uint first;
+};
+
+uint64_t HostStructure(uint64_t guest) {
+    uint begin = 0;
+    uint end = table_count;
+    while (begin < end) {
+        const uint middle = (begin + end) / 2;
+        if (table.entry[middle].guest < guest) {
+            begin = middle + 1;
+        } else {
+            end = middle;
+        }
+    }
+    if (begin < table_count && table.entry[begin].guest == guest) {
+        return table.entry[begin].host;
+    }
+    return 0;
+}
+
+void main() {
+    const uint index = first + gl_GlobalInvocationID.x;
+    if (index >= count) {
+        return;
+    }
+    Instance instance = source.instance[index];
+    records.record[index].structure = instance.structure;
+    records.record[index].instance_id = instance.custom_index_and_mask & 0xffffffu;
+    records.record[index].pad = 0;
+    records.record[index].transform = instance.transform;
+    instance.structure = HostStructure(instance.structure);
+    host_instances.instance[index] = instance;
+}

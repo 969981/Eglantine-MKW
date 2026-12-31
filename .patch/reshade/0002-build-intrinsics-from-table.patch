@@ -1,0 +1,52 @@
+--- a/source/effect_symbol_table.cpp
++++ b/source/effect_symbol_table.cpp
+@@ -6,0 +7 @@
++#include <array>
+@@ -7,0 +9,2 @@
++#include <initializer_list>
++#include <iterator>
+@@ -18,11 +21,6 @@
+-struct intrinsic : reshadefx::function
+-{
+-	intrinsic(const char *name, intrinsic_id id, const reshadefx::type &ret_type, std::initializer_list<reshadefx::type> arg_types)
+-	{
+-		function::return_type = ret_type;
+-		function::id = static_cast<uint32_t>(id);
+-		function::name = name;
+-		function::parameter_list.reserve(arg_types.size());
+-		for (const reshadefx::type &arg_type : arg_types)
+-			function::parameter_list.push_back({ arg_type });
+-	}
++struct intrinsic_definition
++{
++	const char *name;
++	intrinsic_id id;
++	reshadefx::type return_type;
++	std::initializer_list<reshadefx::type> parameters;
+@@ -120,3 +118,3 @@
+-static const intrinsic s_intrinsics[] =
+-{
+-#define DEFINE_INTRINSIC(name, i, ret_type, ...) intrinsic(#name, intrinsic_id::name##i, ret_type, { __VA_ARGS__ }),
++static constexpr intrinsic_definition s_intrinsic_definitions[] =
++{
++#define DEFINE_INTRINSIC(name, i, ret_type, ...) { #name, intrinsic_id::name##i, ret_type, { __VA_ARGS__ } },
+@@ -143,0 +142,16 @@
++static const auto s_intrinsics = [] {
++	std::array<reshadefx::function, std::size(s_intrinsic_definitions)> functions;
++	for (size_t i = 0; i < functions.size(); ++i)
++	{
++		const intrinsic_definition &entry = s_intrinsic_definitions[i];
++		reshadefx::function &function = functions[i];
++		function.return_type = entry.return_type;
++		function.id = static_cast<uint32_t>(entry.id);
++		function.name = entry.name;
++		function.parameter_list.reserve(entry.parameters.size());
++		for (const reshadefx::type &arg_type : entry.parameters)
++			function.parameter_list.push_back({ arg_type });
++	}
++	return functions;
++}();
++
+@@ -429 +443 @@
+-		for (const intrinsic &intrinsic : s_intrinsics)
++		for (const auto &intrinsic : s_intrinsics)

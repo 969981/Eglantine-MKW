@@ -47,8 +47,6 @@ struct EventSnapshot {
 };
 
 struct TimingStateSnapshot {
-    u64 cpu_ticks = 0;
-    s64 downcount = 0;
     s64 global_timer = 0;
     u64 event_fifo_id = 0;
     s64 pause_end_time = 0;
@@ -75,14 +73,6 @@ public:
 
     void ClearPendingEvents();
 
-    [[nodiscard]] bool IsMulticore() const {
-        return is_multicore;
-    }
-
-    void SetMulticore(bool is_multicore_) {
-        is_multicore = is_multicore_;
-    }
-
     void Pause(bool is_paused);
 
     void SyncPause(bool is_paused);
@@ -108,6 +98,9 @@ public:
     void ScheduleEvent(std::chrono::nanoseconds ns_into_future,
                        const std::shared_ptr<EventType>& event_type, bool absolute_time = false);
 
+    void RescheduleOneShotAt(std::chrono::nanoseconds deadline,
+                             const std::shared_ptr<EventType>& event_type);
+
     void ScheduleLoopingEvent(std::chrono::nanoseconds start_time,
                               std::chrono::nanoseconds resched_time,
                               const std::shared_ptr<EventType>& event_type,
@@ -115,37 +108,6 @@ public:
 
     void UnscheduleEvent(const std::shared_ptr<EventType>& event_type,
                          UnscheduleEventType type = UnscheduleEventType::Wait);
-
-    void AddTicks(u64 ticks_to_add);
-
-    void AddExecutedCycles(u64 cycles);
-
-    void SetExactCycles(bool exact) {
-        exact_cycles = exact;
-    }
-
-    u64 CycleRemainder() const {
-        return cycle_remainder;
-    }
-
-    u64 ExecutedCycles() const {
-        return cpu_ticks.load(std::memory_order_relaxed) * 6 + cycle_remainder;
-    }
-
-    void ResetTicks();
-
-    void Idle();
-
-    bool SkipToNextEvent();
-
-    std::optional<s64> NextEventTime() const;
-    std::chrono::nanoseconds HostSafeNow() const;
-
-    std::string NextEventName() const;
-
-    s64 GetDowncount() const noexcept {
-        return downcount;
-    }
 
     u64 GetClockTicks() const;
 
@@ -195,10 +157,6 @@ public:
 #endif
     u64 event_fifo_id = 0;
     std::atomic<s64> pause_end_time{};
-    std::atomic<u64> cpu_ticks{};
-    s64 downcount{};
-    u64 cycle_remainder{};
-    bool exact_cycles{};
     Common::Event event{};
     Common::Event pause_event{};
     std::function<void()> on_thread_init{};
@@ -211,7 +169,9 @@ public:
     std::atomic<bool> has_started{};
     std::atomic<bool> stop_requested{};
     std::atomic<bool> host_wait_stats{};
-    bool is_multicore{};
+
+private:
+    NextEvents AdvanceEventsImpl(bool find_one_shot);
 };
 
 std::shared_ptr<EventType> CreateEvent(std::string name, TimedCallback&& callback);

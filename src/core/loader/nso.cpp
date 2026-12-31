@@ -12,9 +12,9 @@
 #include <cstring>
 #include <mutex>
 #include <span>
+#include <string>
+#include <utility>
 #include <vector>
-
-#include <openssl/evp.h>
 
 #include "common/common_funcs.h"
 #include "common/game_ids.h"
@@ -25,6 +25,7 @@
 #include "common/zbic_compression.h"
 #include "common/settings.h"
 #include "common/swap.h"
+#include "core/crypto/sha_util.h"
 #include "core/core.h"
 #include "core/file_sys/patch_manager.h"
 #include "core/hle/kernel/code_set.h"
@@ -45,17 +46,6 @@
 
 namespace Loader {
 namespace {
-struct MODHeader {
-    u32_le magic;
-    u32_le dynamic_offset;
-    u32_le bss_start_offset;
-    u32_le bss_end_offset;
-    u32_le eh_frame_hdr_start_offset;
-    u32_le eh_frame_hdr_end_offset;
-    u32_le module_offset;
-};
-static_assert(sizeof(MODHeader) == 0x1c, "MODHeader has incorrect size.");
-
 constexpr u32 PageAlignSize(u32 size) {
     return static_cast<u32>((size + Core::Memory::YUZU_PAGEMASK) & ~Core::Memory::YUZU_PAGEMASK);
 }
@@ -82,7 +72,8 @@ FileType AppLoader_NSO::IdentifyType(const FileSys::VirtualFile& in_file) {
 }
 
 std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::System& system, const FileSys::VfsFile& nso_file, VAddr load_base, bool should_pass_arguments, bool load_into_process, std::optional<FileSys::PatchManager> pm, std::vector<Core::NCE::Patcher>* patches, s32 patch_index, ResultStatus* out_status) {
-    if (nso_file.GetSize() < sizeof(NSOHeader))
+    const size_t file_size = nso_file.GetSize();
+    if (file_size < sizeof(NSOHeader))
         return std::nullopt;
     NSOHeader nso_header{};
     if (sizeof(NSOHeader) != nso_file.ReadObject(&nso_header))
@@ -106,14 +97,27 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         return 0;
     }();
 
-    auto const last_segment_it = &nso_header.segments[nso_header.segments.size() - 1];
+    const auto& data = nso_header.segments.back();
+    const auto arg_data = should_pass_arguments ? Settings::values.program_args.GetValue()
+                                                : std::string{};
+    const size_t payload_size = module_start + data.location + data.size;
+    const size_t args_size = arg_data.empty() ? 0 : NSO_ARGUMENT_DATA_ALLOCATION_SIZE;
+    const size_t total_size = payload_size + args_size + data.bss_size;
+    if (!std::in_range<u32>(total_size + Core::Memory::YUZU_PAGEMASK) ||
+        arg_data.size() > NSO_ARGUMENT_DATA_ALLOCATION_SIZE - sizeof(NSOArgumentHeader)) {
+        LOG_ERROR(Loader, "NSO module '{}' exceeds the image or argument size limit",
+                  nso_file.GetName());
+        if (out_status) {
+            *out_status = ResultStatus::ErrorCorruptNSO;
+        }
+        return std::nullopt;
+    }
+    u32 image_size = PageAlignSize(static_cast<u32>(total_size));
     Kernel::CodeSet codeset;
-    codeset.memory.resize(module_start + last_segment_it->location + last_segment_it->size);
+    codeset.memory.reserve(image_size);
+    codeset.memory.resize(payload_size);
     {
-        std::vector<u8> compressed_data(*std::ranges::max_element(nso_header.segments_compressed_size));
-        std::vector<u8> decompressed_size(std::ranges::max_element(nso_header.segments, [](auto const& a, auto const& b) {
-            return a.size < b.size;
-        })->size);
+        std::vector<u8> compressed_data;
         constexpr std::array<const char*, 3> segment_names{".text", ".rodata", ".data"};
         const auto corrupt = [&](std::size_t i, const char* what) -> std::optional<VAddr> {
             LOG_ERROR(Loader, "NSO module '{}' is corrupt: {} {}", nso_file.GetName(),
@@ -124,78 +128,66 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
             return std::nullopt;
         };
         for (std::size_t i = 0; i < nso_header.segments.size(); ++i) {
-            const u32 size = nso_header.segments[i].size;
+            const auto& segment = nso_header.segments[i];
+            const u32 size = segment.size;
             const u32 compressed_size = nso_header.segments_compressed_size[i];
-            if (nso_file.Read(compressed_data.data(), compressed_size,
-                              nso_header.segments[i].offset) != compressed_size) {
+            const size_t destination = module_start + segment.location;
+            if (destination > codeset.memory.size() || size > codeset.memory.size() - destination) {
+                return corrupt(i, "exceeds the module image");
+            }
+            const auto output = std::span{codeset.memory}.subspan(destination, size);
+            const bool compressed = nso_header.IsSegmentCompressed(i);
+            if (!compressed && compressed_size != size) {
+                return corrupt(i, "is stored uncompressed with a mismatched file size");
+            }
+            if (compressed_size != 0 &&
+                (segment.offset > file_size || compressed_size > file_size - segment.offset)) {
                 return corrupt(i, "is truncated");
             }
-            const u8* segment_data = compressed_data.data();
-            if (size == 0) {
-            } else if (nso_header.IsSegmentCompressed(i)) {
-                if (nso_header.IsZBICCompressed()) {
-                    const int r = Common::Compression::DecompressDataZBIC(
-                        std::span<u8>{decompressed_size}.first(size),
-                        std::span<const u8>{compressed_data}.first(compressed_size)
-                    );
-                    if (r != int(size)) {
-                        return corrupt(i, "failed ZBIC decompression");
-                    }
-                } else {
-                    int r = Common::Compression::DecompressDataLZ4(
-                        decompressed_size.data(),
-                        size,
-                        compressed_data.data(),
-                        compressed_size
-                    );
-                    if (r != int(size)) {
-                        return corrupt(i, "failed LZ4 decompression");
-                    }
+            if (compressed) {
+                compressed_data.resize(compressed_size);
+            }
+            const auto input = compressed ? std::span{compressed_data} : output;
+            if (!input.empty() &&
+                nso_file.Read(input.data(), input.size(), segment.offset) != input.size()) {
+                return corrupt(i, "is truncated");
+            }
+            if (compressed && size != 0) {
+                const bool zbic = nso_header.IsZBICCompressed();
+                const int written =
+                    zbic ? Common::Compression::DecompressDataZBIC(output, input)
+                         : Common::Compression::DecompressDataLZ4(output.data(), output.size(),
+                                                                  input.data(), input.size());
+                if (std::cmp_not_equal(written, size)) {
+                    return corrupt(i, zbic ? "failed ZBIC decompression"
+                                           : "failed LZ4 decompression");
                 }
-                segment_data = decompressed_size.data();
-            } else if (compressed_size != size) {
-                return corrupt(i, "is stored uncompressed with a mismatched file size");
             }
 
             if (nso_header.IsSegmentHashChecked(i)) {
-                NSOHeader::SHA256Hash hash{};
-                unsigned int hash_size = 0;
-                if (EVP_Digest(segment_data, size, hash.data(), &hash_size, EVP_sha256(),
-                               nullptr) != 1) {
-                    LOG_WARNING(Loader, "NSO module '{}': could not hash {}",
-                                nso_file.GetName(), segment_names[i]);
-                } else if (hash != nso_header.segment_hashes[i]) {
+                const NSOHeader::SHA256Hash hash = Core::Crypto::Sha256::Hash(output);
+                if (hash != nso_header.segment_hashes[i]) {
                     LOG_WARNING(Loader, "NSO module '{}': {} does not match its SHA-256",
                                 nso_file.GetName(), segment_names[i]);
                 }
             }
 
-            if (size != 0) {
-                std::memcpy(
-                    codeset.memory.data() + module_start + nso_header.segments[i].location,
-                    segment_data,
-                    size
-                );
-            }
-            codeset.segments[i].addr = module_start + nso_header.segments[i].location;
-            codeset.segments[i].offset = module_start + nso_header.segments[i].location;
-            codeset.segments[i].size = nso_header.segments[i].size;
+            codeset.segments[i].addr = destination;
+            codeset.segments[i].offset = destination;
+            codeset.segments[i].size = size;
         }
     }
 
-    if (should_pass_arguments && !Settings::values.program_args.GetValue().empty()) {
-        const auto arg_data{Settings::values.program_args.GetValue()};
-
+    if (!arg_data.empty()) {
         codeset.DataSegment().size += NSO_ARGUMENT_DATA_ALLOCATION_SIZE;
         NSOArgumentHeader args_header{NSO_ARGUMENT_DATA_ALLOCATION_SIZE, static_cast<u32_le>(arg_data.size()), {}};
-        const auto end_offset = codeset.memory.size();
-        codeset.memory.resize(u32(codeset.memory.size()) + NSO_ARGUMENT_DATA_ALLOCATION_SIZE);
-        std::memcpy(codeset.memory.data() + end_offset, &args_header, sizeof(NSOArgumentHeader));
-        std::memcpy(codeset.memory.data() + end_offset + sizeof(NSOArgumentHeader), arg_data.data(), arg_data.size());
+        codeset.memory.resize(payload_size + args_size);
+        u8* const args = codeset.memory.data() + payload_size;
+        std::memcpy(args, &args_header, sizeof(args_header));
+        std::memcpy(args + sizeof(args_header), arg_data.data(), arg_data.size());
     }
 
-    codeset.DataSegment().size += nso_header.segments[2].bss_size;
-    u32 image_size = PageAlignSize(u32(codeset.memory.size()) + nso_header.segments[2].bss_size);
+    codeset.DataSegment().size += data.bss_size;
     codeset.memory.resize(image_size);
 
     for (std::size_t i = 0; i < nso_header.segments.size(); ++i) {
@@ -249,7 +241,6 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
 #ifdef HAS_NCE
         patches == nullptr &&
 #endif
-        Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::Vulkan &&
         Settings::ResolveNvnHle().hle;
     const bool mkw_dynamic =
         mkw_vtx_pacing ? !mkw_30 : Settings::values.mkw_dynamic_fps.GetValue();

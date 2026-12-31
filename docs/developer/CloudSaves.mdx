@@ -1,0 +1,268 @@
+---
+title: Cloud saves internals
+sidebar_label: Cloud saves
+---
+
+# Cloud saves internals
+
+This page describes how Eglantine's cloud saves work under the hood. For setup and everyday use,
+see the [Cloud Saves user guide](../user/CloudSaves.mdx).
+
+Cloud saves have two independent uses of one sync engine:
+
+- A **shared cloud profile** is a normal Switch account backed by a cloud location. The host holds
+  the profile identity (`profile.json`), its picture, its saves, and a per-device claim lock.
+- A **backup location** is a private copy target for the current device's saves. It has no profile
+  identity and no lock; each backup location is independent.
+
+## Code map
+
+| Layer | Files | Role |
+| --- | --- | --- |
+| Cloud core | `src/core/cloud/manager.*`, `config.*`, `provider.*` | Local configuration (`profiles.json`), profile links, backup locations, provider settings. |
+| Host abstraction | `src/core/cloud/host.h`, `host_factory.*` | Stat, list, download, upload, and delete operations over a provider, with optional preconditions. |
+| Host backends | `local_host.*`, `rclone_host.*`, `sftp_host.*`, `webdav_host.*` | Concrete storage implementations. `ProviderIsAvailable()` and `OpenHost()` select them. |
+| Sync engine | `manifest.*`, `sync_engine.*`, `sync_runner.*`, `hashing.*`, `local_files.*` | Decisions, manifests, content-addressed blobs, snapshots, conflict handling. |
+| Shared-profile lock | `src/core/cloud/lock.*` | Per-device claims, heartbeat, stale detection. |
+| Frontend | `src/yuzu/configuration/configure_cloud.*`, `cloud_setup_wizard.*`, `cloud_provider_form.*`, `cloud_backup_dialog.*`, `configuration/system/new_user_dialog.cpp`, `src/yuzu/qml/NewUser.qml` | Settings page, wizard, provider form, profile creation and joining. |
+| Runtime integration | `src/yuzu/main_window.cpp`, `src/yuzu/game/game_list.lisp` | Launch/stop sync, shared-profile lock, conflict prompts, game context menu actions, snapshots. |
+| Tests | `src/tests/cloud/`, `src/yuzu/tests/cloud_setup_wizard_ui.cpp` | Host, sync, lock, profile, WebDAV, and wizard UI coverage. |
+
+## Local state and configuration
+
+Everything private stays on the device under `<config>/cloud/`:
+
+```text
+<config>/cloud/
+  profiles.json                         device id, profile links and backup locations
+  known_hosts                           remembered SFTP host keys
+  state/<source>/<title id>.json        last synced cloud version and file list per source
+  conflicts/<source>/<title id>/<time>/ local copy saved before replacing a save
+  game-saves.json                       booted title id -> save title ids opened in the last run
+```
+
+`<source>` is the cloud profile's `profile_id` for a shared profile, or `backup-<id>` for a backup
+location.
+
+`profiles.json` holds the provider connection settings, including passwords, private keys, and
+key passphrases in plain text for now. Moving these to the desktop keychain is planned. It also
+holds the stable per-install `device_id` used for claims and manifests.
+
+## Remote layout
+
+A shared profile location contains:
+
+```text
+profile.json                           profile id, name, shared flag, account id, creator, blacklist
+avatar.jpg                             shared profile picture
+saves/<title id>/manifest.json         current save manifest
+blobs/<sha256>                         content-addressed save file contents
+versions/<title id>/<n>/manifest.json  archived earlier manifests
+claims/<device id>.json                transient shared-profile claims
+```
+
+A backup location uses the same `saves/`, `blobs/`, and `versions/` layout without `profile.json`,
+`avatar.jpg`, or `claims/`. Nothing secret is written to the remote; connections and credentials
+stay in the local `profiles.json`.
+
+Manifests are JSON with `format_version: 1`, `version`, `last_writer_device_id`,
+`last_played_utc`, and a sorted `files` list of `name`, `sha256`, and `size`. Parsing validates
+names, hashes, duplicates, and a file-count limit. `profile.json` and sync state files use the same
+format-version scheme. Each device's `SyncState` records the cloud version and file hashes it last
+saw for a title, which is how local changes and remote changes are distinguished.
+
+Files are stored by SHA-256 in `blobs/`, so two versions share unchanged bytes. When a new manifest
+is pushed, the previous manifest is archived under `versions/<title id>/<old version>/manifest.json`
+and older archives beyond `PushOptions::keep_versions` (5 by default) are pruned. Every file
+downloaded during a pull is checked against the manifest hash before it is written. Uploads of
+new blobs use an absent precondition when the host supports it and fall back to a plain upload
+when it does not.
+
+## When sync runs
+
+### Before launch
+
+`MainWindow::SyncCloudBeforeLaunch()` runs before the game starts:
+
+1. It looks up the Switch account selected for this launch (`Settings::values.current_user`) in
+   `profiles.json`.
+2. For a shared profile, it opens the host, acquires the shared-profile lock, and starts the 10 s
+   heartbeat timer. If another live device holds the lock, it shows **Shared profile in use** and
+   aborts the launch. If the lock cannot be checked because of a host error, it warns and continues;
+   conflicts are then resolved at close.
+3. It syncs titles that already have a state file for that cloud profile. A title is not discovered
+   from the cloud before launch; only previously synced titles are pulled.
+4. For every backup location with `auto_backup` enabled, it similarly syncs titles with a state
+   file for that backup.
+5. Any per-title sync failures are collected and shown in a warning.
+
+### After the game closes
+
+`MainWindow::SyncCloudAfterStop()` runs when emulation stops:
+
+1. It reads the save folders recorded by the core while the game ran (`GetOpenedSaves()`), filters
+   them to the selected Switch account, and deduplicates title IDs.
+2. It records the booted title ID to save-title-ID mapping in `game-saves.json`, so manual game
+   menu actions can find the same saves without launching the game.
+3. It syncs those titles to the shared profile and to every automatic backup location with
+   `closing = true`.
+4. It releases the shared-profile claim and heartbeat timer.
+
+`closing = true` changes the normal decision on a would-be pull into a conflict if the cloud copy
+differs, so closing a game never silently replaces local progress that changed while the game ran.
+
+## Sync rules
+
+`Decide()` compares the cloud manifest, the device's last `SyncState`, and the current local files:
+
+| Cloud | Last state | Local | Decision |
+| --- | --- | --- | --- |
+| absent | any | empty | Up to date |
+| absent | any | present | Push (first upload) |
+| present | absent | empty | Pull |
+| present | absent | same files as cloud | Up to date |
+| present | absent | different files | Conflict |
+| present | present | neither side changed | Up to date |
+| present | present | cloud changed, local not | Pull |
+| present | present | local changed, cloud not | Push |
+| present | present | both changed, files now match | Up to date |
+| present | present | both changed, files differ | Conflict |
+
+`SyncTarget::bias` overrides the normal decision for manual game menu actions:
+
+- `PreferLocal` (**Upload current save**) turns Pull and Conflict into Push, making the local save the
+  newest cloud version.
+- `PreferCloud` (**Download latest save**) turns Conflict into Pull (or Push when the cloud has no
+  manifest), replacing the local save with the latest cloud copy.
+- `Normal` is used for automatic launch and close sync.
+
+On a conflict during automatic sync, the prompt offers **Keep this device's save**
+(`ConflictChoice::KeepLocal`) or **Keep the cloud save** / **Keep both**
+(`ConflictChoice::KeepCloud` / `KeepBoth`). `KeepLocal` pushes the local files. Both other choices
+run `BackupLocal()` to copy the local directory to `conflicts/<source>/<title>/<timestamp>/`, then
+pull the cloud manifest; **Keep both** currently differs from **Keep the cloud save** only in
+intent, since the local copy is already preserved in the conflicts folder.
+
+`RunSync()` excludes `.yuzu_save_size` from local manifests and deletes local files not listed in a
+pulled manifest except that bookkeeping file. `BackupLocal()` copies all local files, including any
+bookkeeping file, when saving a conflict copy.
+
+### Snapshots
+
+**Manage saves and snapshots** lists every parsed manifest under `versions/<title id>/<n>/` from
+all reachable cloud sources for the game's titles (using `game-saves.json`, falling back to the
+program ID). Restoring a snapshot:
+
+1. copies this device's current save to `conflicts/<title id>/<timestamp>/`;
+2. pulls the chosen manifest;
+3. runs a `closing` sync with `PreferLocal` so the restored version is pushed and becomes the
+   newest version.
+
+The restored version is therefore a new manifest version, not a rollback that reuses an old
+version number.
+
+## Shared-profile lock
+
+`Core::Cloud::Lock` implements a per-device claim file under `claims/` on the cloud host:
+
+- Each claim is JSON with `format_version`, `device_id`, `device_name`, `nickname`, `profile_id`,
+  `seq`, and `heartbeat`. A device only writes and deletes its own claim file.
+- `Acquire(settle, stale)` reads other claims, takes `seq = max(other seq) + 1`, writes its own
+  claim, waits `settle` (2 s at launch), then polls. If a claim with a lower `seq` is ahead and its
+  heartbeat changes, acquisition is denied and the device's own claim is deleted.
+- A claim whose heartbeat has not moved for `stale` (90 s at launch) is treated as abandoned and the
+  next device may take the profile. Staleness is measured with the local monotonic clock by
+  watching the counter stop moving; wall-clock times are never compared.
+- While the game runs, the frontend calls `Heartbeat()` every 10 s, which reads the claim back,
+  verifies it still belongs to this device and sequence, and increments `heartbeat`. Losing it shows
+  a warning; the save remains local and is resolved when the game closes.
+- `Release()` deletes the claim after the closing sync. If the process is killed, the claim becomes
+  stale after 90 s and no longer blocks another device.
+
+The host must support enough semantics for claims to work; hosts without conditional uploads fall
+back to plain writes in `Lock::WriteClaim()`.
+
+## Profiles and backups
+
+### Creating or joining a shared profile
+
+`Manager::AddProfile(host, base, create, name, ...)` reads `profile.json` at the host/base:
+
+- If present, the local link joins that profile. Its `profile_id`, `account_uuid`, and name become
+  the link's identity; a duplicate `profile_id` or duplicate location is rejected.
+- If absent and `create` is true, a new `profile.json` is generated with a new `profile_id`, the
+  given name, `shared: true`, and either the supplied account UUID or a new one, then written to
+  the host. The new link stores that profile ID, account UUID, and name.
+- For a local folder, the provider is normalized to a `Folder` config pointing at the directory.
+  Remote providers keep their connection config in the local link.
+
+The New User dialog and setup wizard both create the local Switch account through the profile
+manager with the shared profile's forced account UUID and name, upload `avatar.jpg` when creating,
+and download it when joining. The account appears with **⇄** because profile lists check
+`profiles.json` for a link matching the account UUID. Deleting the user removes the local link with
+`Manager::RemoveProfile()` but does not modify the remote folder.
+
+### Backup locations
+
+`Manager::AddBackup()` assigns an id, stores a friendly name, provider config, and
+`auto_backup` flag. The setup wizard sets `auto_backup` from **Back up automatically when a game
+closes** (checked by default). The Cloud settings page can add, edit, remove, and toggle
+`auto_backup`; deleting a backup only removes it from local `profiles.json` and leaves remote files
+untouched. Duplicate locations are rejected by kind, URL, and path.
+
+## Providers
+
+| Provider | Implementation | Notes |
+| --- | --- | --- |
+| **Folder** | `LocalHost` | Requires an existing directory. Supports preconditions and SHA-256 revisions. Sync between devices is the job of another program watching that folder. |
+| **rclone** | `RcloneHost` | Runs the `rclone` executable for operations; `rclone` must be installed and the remote configured. No conditional uploads. |
+| **SFTP** | `SftpHost` with libssh2 | Available in builds with `HAS_LIBSSH2`; otherwise `ProviderIsAvailable()` returns false. Connects with password or public key; remembers host keys trust-on-first-use in `known_hosts`. No conditional uploads. |
+| **WebDAV** | `WebdavHost` using `httplib` | HTTP Basic auth, PROPFIND/MKCOL/PUT/GET/DELETE, ETags recorded as revisions. Uses the CA store unless `allow_insecure` disables certificate verification. No conditional uploads. |
+| **FTP** | none | Settings can be stored, but `ProviderIsAvailable()` is false and sync is not wired. |
+| **SMB/CIFS** | none | Settings can be stored, but `ProviderIsAvailable()` is false and sync is not wired. |
+
+For WebDAV, the **Nextcloud** preset builds a URL of the form
+`<server>/remote.php/dav/files/<encoded user>/<encoded folder>`. **Custom WebDAV** takes the full
+URL including the folder. SFTP treats an empty folder field as the login's home directory. The
+provider form lets users enter FTP and SMB settings manually, but the setup wizard restricts
+choices to Folder, rclone, SFTP, and WebDAV.
+
+Because rclone, SFTP, and WebDAV do not support conditional manifest writes,
+`SupportsPreconditions()` is false for them; concurrent writes to the same manifest are
+last-writer-wins. Only `LocalHost` enforces `Precondition::Kind::Match` and `Absent`.
+
+## Frontend integration
+
+- **Configure → General → Cloud** is a plain widget page (`ConfigureCloud`) rendered inside the
+  QML settings frame. It creates a `Core::Cloud::Manager`, lists backup locations, and offers
+  **Set up cloud saves…**, **Add location…**, and **Remove**, with **Edit…**, **Manage…**, and
+  **Remove** in the context menu. Completing the wizard refreshes the list and emits
+  `CloudConfigurationChanged`, which makes `ConfigureDialog` refresh the Profiles page.
+- **Configure → System → Profiles → Add** opens the QML `NewUserDialog`. In cloud mode it prepares
+  a `CloudProviderForm` in a nested **Cloud location** dialog, shows **Choose location…**, and
+  disables UUID editing and picture controls for a joined profile because those belong to the
+  profile, not the device.
+- The **setup wizard** (`CloudSetupWizard`) walks through purpose selection, connection testing,
+  shared profile naming/joining, and backup naming/auto-backup. It refuses to advance until the
+  connection test succeeds and only commits after the final page.
+- **Game context menu**: `src/yuzu/game/game_list.lisp` adds **Cloud saves...** for games with a
+  title ID, with **Upload current save**, **Download latest save**, and **Manage saves and
+  snapshots**. `MainWindow::OnCloudSaveRequested()` handles all three across the selected profile's
+  shared link and every reachable backup location.
+- **Launch and stop hooks**: `MainWindow::SyncCloudBeforeLaunch()` is called before boot, including
+  from the command path; `SyncCloudAfterStop()` runs during shutdown. Shared-profile denial aborts
+  boot by returning false.
+
+## Known gaps
+
+- Passwords and private keys are stored in plain local `profiles.json`; system keychain storage is
+  not implemented yet.
+- FTP and SMB/CIFS are UI-only placeholders.
+- `profile.json` has a `blacklist` field and `IsBlacklisted()` helper, but the sync path does not
+  call it yet, so blacklisted titles are not actually excluded from sync.
+- Remote hosts lack conditional writes, so concurrent manifest updates from two devices can
+  overwrite each other; the shared-profile lock is what prevents concurrent shared-profile play,
+  but it does not protect backup locations.
+- Android integration is not present yet.
+- Live SFTP and WebDAV tests are skipped unless `EGLANTINE_TEST_SFTP_*` or
+  `EGLANTINE_TEST_WEBDAV_*` environment variables are set; see `docs/EnvFlags.mdx`.

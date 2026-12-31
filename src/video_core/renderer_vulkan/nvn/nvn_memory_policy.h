@@ -4,6 +4,11 @@
 #pragma once
 
 #include <algorithm>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <utility>
+#include <vector>
 
 #include "common/common_types.h"
 #include "video_core/renderer_vulkan/nvn/nvn_storage_pressure.h"
@@ -26,6 +31,17 @@ struct MemoryPolicy {
     static constexpr u64 IMAGE_CACHE_LEAST = 2816 * MIB;
     static constexpr u64 LARGE_POOL = 64 * MIB;
     static constexpr u64 ALIAS_BATCH_MOST = 32 * MIB;
+    static constexpr u64 MAX_DEMAND_POOL = 128 * MIB;
+    static constexpr u64 IMPORT_HEADROOM = 768 * MIB;
+
+    [[nodiscard]] static constexpr std::optional<u64> HostImportLimit(
+        bool linux_host, bool discrete, u64 host_ram, u64 device_ram, bool switch_set) {
+        if (!linux_host || !discrete || host_ram > (u64{16} << 30) || device_ram < (u64{7} << 30) ||
+            switch_set) {
+            return std::nullopt;
+        }
+        return host_ram >= (u64{14} << 30) ? 512 * MIB : 0;
+    }
 
     [[nodiscard]] static constexpr bool Limited(u64 heap, u64 budget, bool was_limited,
                                                 bool unified = false) {
@@ -80,6 +96,75 @@ struct MemoryPolicy {
             limited && budget != 0 ? (std::min)(local_heaps, budget) : local_heaps;
         return (std::clamp)(local / 5 * 2, u64{1} << 30, u64{12} << 30);
     }
+};
+
+class HostImportBudget {
+public:
+    HostImportBudget(u64 limit, u32 allocation_limit)
+        : remaining{limit}, max_imports{(std::min)(1024U, allocation_limit / 4)} {}
+
+    [[nodiscard]] bool Overlaps(u64 begin, u64 size) const {
+        if (size == 0) {
+            return false;
+        }
+        std::scoped_lock lock{mutex};
+        return std::ranges::any_of(ranges, [begin, size](const auto& range) {
+            const auto [base, bytes] = range;
+            return begin >= base ? begin - base < bytes : base - begin < size;
+        });
+    }
+
+    [[nodiscard]] u64 Remaining() const {
+        std::scoped_lock lock{mutex};
+        return remaining;
+    }
+
+private:
+    friend class HostImportReservation;
+    mutable std::mutex mutex;
+    u64 remaining;
+    const u32 max_imports;
+    std::vector<std::pair<u64, u64>> ranges;
+};
+
+class HostImportReservation {
+public:
+    HostImportReservation() = default;
+    HostImportReservation(const HostImportReservation&) = delete;
+    HostImportReservation& operator=(const HostImportReservation&) = delete;
+
+    ~HostImportReservation() {
+        Release();
+    }
+
+    [[nodiscard]] bool TryReserve(const std::shared_ptr<HostImportBudget>& capacity, u64 address,
+                                  u64 bytes, u64 available) {
+        if (budget || !capacity || address == 0 || bytes == 0 ||
+            bytes > MemoryPolicy::MAX_DEMAND_POOL || available < MemoryPolicy::IMPORT_HEADROOM + bytes) {
+            return false;
+        }
+        std::scoped_lock lock{capacity->mutex};
+        if (bytes > capacity->remaining || capacity->ranges.size() >= capacity->max_imports) {
+            return false;
+        }
+        range = {address, bytes};
+        capacity->ranges.push_back(range);
+        capacity->remaining -= bytes;
+        budget = capacity;
+        return true;
+    }
+
+    void Release() {
+        if (auto capacity = std::move(budget)) {
+            std::scoped_lock lock{capacity->mutex};
+            capacity->ranges.erase(std::ranges::find(capacity->ranges, range));
+            capacity->remaining += range.second;
+        }
+    }
+
+private:
+    std::shared_ptr<HostImportBudget> budget;
+    std::pair<u64, u64> range;
 };
 
 struct ImageCacheBudget {

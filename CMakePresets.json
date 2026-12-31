@@ -28,6 +28,20 @@
       }
     },
     {
+      "name": "release-cold",
+      "displayName": "Release with precompiled headers (Linux, no ccache)",
+      "inherits": "release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "binaryDir": "${sourceDir}/build-cold",
+      "cacheVariables": {
+        "USE_CCACHE": false
+      }
+    },
+    {
       "name": "release-native",
       "displayName": "Release, -march=native (local only)",
       "inherits": "release",
@@ -63,6 +77,11 @@
         "yuzu",
         "yuzu-cmd"
       ]
+    },
+    {
+      "name": "release-cold",
+      "inherits": "release",
+      "configurePreset": "release-cold"
     },
     {
       "name": "release-native",

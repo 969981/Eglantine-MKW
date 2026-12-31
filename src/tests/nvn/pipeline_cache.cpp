@@ -36,6 +36,7 @@
 #include "common/game_presets.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/switches.h"
 #include "core/frontend/emu_window.h"
 #include "tests/temp_path.h"
 #include "video_core/nvn/state_layouts.h"
@@ -78,6 +79,12 @@ using Vulkan::Nvn::PipelineCacheOptions;
 using Vulkan::Nvn::RenderPassKey;
 using Vulkan::Nvn::TextureInfo;
 using Vulkan::Nvn::TextureOracle;
+
+void RequireSpeculativeWarmup(const HeadlessVulkan& vulkan) {
+    if (!Vulkan::Nvn::AllowSpeculativeLibraryWarmup(*vulkan.device)) {
+        SKIP("GPU memory pressure disables speculative pipeline warmup");
+    }
+}
 using Vulkan::Nvn::TextureQuery;
 
 
@@ -413,6 +420,55 @@ public:
 
 }
 
+TEST_CASE("NVN speculative workers leave full frames and cache-only boots alone on NVIDIA",
+          "[nvn][program-warmup]") {
+    using Vulkan::Nvn::Detail::ProgramWarmup;
+    const bool nvidia = GENERATE(false, true);
+    Vulkan::Nvn::PipelineCacheOptions options;
+    options.async_compile = true;
+    const auto limits = ProgramWarmup::WorkerLimits::ForDevice(11, nvidia, options);
+
+    SECTION("recorded pipelines cover every request") {
+        CHECK(limits.ForFrame(true, false, true) == (nvidia ? 0 : 8));
+        CHECK(limits.ForFrame(false, true, true) == (nvidia ? 0 : 5));
+        CHECK(limits.ForFrame(false, false, true) == (nvidia ? 0 : 2));
+    }
+    SECTION("new pipelines are needed") {
+        CHECK(limits.ForFrame(true, true, false) == 8);
+        CHECK(limits.ForFrame(false, true, false) == 5);
+        CHECK(limits.ForFrame(false, false, false) == (nvidia ? 0 : 2));
+        CHECK(limits.ForFrame(true, false, false) == 8);
+    }
+}
+
+TEST_CASE("NVN keeps preparing programs when missing pipelines block draws",
+          "[nvn][program-warmup]") {
+    using Vulkan::Nvn::Detail::ProgramWarmup;
+    Vulkan::Nvn::PipelineCacheOptions options;
+    SECTION("synchronous compilation") {
+        options.async_compile = false;
+    }
+    SECTION("Mario Kart World waits even with async compilation") {
+        options.async_compile = true;
+        options.title_id = Settings::MarioKartWorldProgramId;
+    }
+    const auto limits = ProgramWarmup::WorkerLimits::ForDevice(11, true, options);
+    CHECK(limits.ForFrame(true, false, true) == 8);
+    CHECK(limits.ForFrame(false, true, true) == 5);
+    CHECK(limits.ForFrame(false, false, true) == 2);
+    CHECK(limits.ForFrame(false, false, false) == 2);
+}
+
+TEST_CASE("NVN reloads the same pipeline libraries it built on NVIDIA", "[nvn][gpl-preload]") {
+    using Vulkan::ShouldLinkPreload;
+    const auto driver = GENERATE(VK_DRIVER_ID_NVIDIA_PROPRIETARY, VK_DRIVER_ID_MESA_RADV,
+                                 VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA);
+    CHECK(ShouldLinkPreload(driver, false, 30));
+    CHECK(ShouldLinkPreload(driver, true, 30) == (driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY));
+    CHECK_FALSE(ShouldLinkPreload(driver, true, 0));
+    CHECK_FALSE(ShouldLinkPreload(driver, false, 0));
+}
+
 TEST_CASE("HashProgramStage depends on code and the hashed control bytes only", "[nvn]") {
     const std::vector<u8> control = PatternBytes(0x100, 3);
     const std::vector<u8> code = PatternBytes(0x200, 9);
@@ -493,7 +549,7 @@ TEST_CASE("Shader cache identity includes the compute driver bank layout",
     control[0x56] = static_cast<u8>(VC::ShaderStage::Compute);
     const std::vector<u8> code = PatternBytes(0x100, 9);
     const u64 base = HashOf(control, code);
-    for (const size_t offset : {0xa9, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xba, 0xbb}) {
+    for (const size_t offset : {0xa9, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xba, 0xbb}) {
         INFO("control offset " << offset);
         auto changed = control;
         changed[offset] = 1;
@@ -608,6 +664,36 @@ TEST_CASE("A shape without its colour pipeline is left out of the depth pass too
     CHECK_FALSE(shapes.Hides(8, 101));
     CHECK_FALSE(shapes.MissedLately(9, 102));
     CHECK_FALSE(shapes.Watches(104));
+}
+
+TEST_CASE("Skipping colour after depth requires an omitted depth view in this frame",
+          "[nvn][nvn-absent-shapes]") {
+    using namespace Vulkan::Nvn;
+    const bool defer = GENERATE(false, true);
+    AbsentShapes shapes{defer};
+    const VC::RenderTargetRef depth{.texture = {.serial = 20}};
+    VC::RenderTargetRef other = depth;
+    other.texture.serial = 21;
+    VC::RenderTargetRef layer = depth;
+    layer.view.set_layers = 1;
+    layer.view.min_layer = 2;
+    layer.view.nlayers = 1;
+
+    shapes.Hide(7, 100);
+    CHECK_FALSE(shapes.OmittedDepth(7, 100, depth));
+    shapes.NoteDepthPass(7, 100, true, {}, 0, depth);
+    CHECK(shapes.OmittedDepth(7, 100, depth));
+    CHECK_FALSE(shapes.OmittedDepth(7, 100, other));
+    CHECK_FALSE(shapes.OmittedDepth(7, 100, layer));
+    CHECK_FALSE(shapes.OmittedDepth(8, 100, depth));
+    CHECK_FALSE(shapes.OmittedDepth(7, 101, depth));
+
+    shapes.NoteDepthPass(8, 101, true, {}, 0, depth);
+    CHECK(shapes.DepthPassOf(7, 101) == AbsentShapes::Partner::LeftOut);
+    CHECK_FALSE(shapes.OmittedDepth(7, 101, depth));
+    CHECK(shapes.OmittedDepth(8, 101, depth));
+    shapes.NoteDepthPass(8, 101, false, {}, 0, depth);
+    CHECK_FALSE(shapes.OmittedDepth(8, 101, depth));
 }
 
 TEST_CASE("A predicted wait is trusted only while skipped draws confirm it",
@@ -1077,6 +1163,56 @@ TEST_CASE("Disk cache records round trip", "[nvn]") {
     REQUIRE(compute.compute_layout.separate_sampler_count == 5);
     REQUIRE(compute.compute_layout.total_matches);
     REQUIRE(compute.compute_layout.declared_total == 0x60);
+}
+
+TEST_CASE("Disk cache preserves the emulated mesh artifact in a separate record type",
+          "[nvn][mesh-fallback-cache]") {
+    const Disk::Header header = MakeHeader();
+    FileImage image = MakeImage(header);
+    auto record = image.graphics;
+    record.shaders[0] = {};
+    record.shaders[Vulkan::Nvn::STAGE_MESH] = {1, 2};
+    record.viewport_count = 1;
+    auto& mesh = record.emulated_mesh.emplace();
+    mesh.output_binding = 9;
+    mesh.block_words = 51;
+    mesh.max_primitives = 1;
+    mesh.primitive_vertices = 3;
+    mesh.topology = 4;
+    mesh.vertex_spirv = {0x07230203U, 0x00010000U, 0U, 1U, 0U};
+
+    bool valid = true;
+    SECTION("mesh only") {}
+    SECTION("task and mesh") {
+        record.shaders[Vulkan::Nvn::STAGE_TASK] = {3, 4};
+        mesh.has_task = true;
+        mesh.payload_binding = 10;
+        mesh.offsets_binding = 11;
+        mesh.args_binding = 12;
+        mesh.payload_stride = 32;
+    }
+    SECTION("damaged scratch layout") {
+        mesh.block_words = 2;
+        valid = false;
+    }
+    SECTION("damaged generated vertex shader") {
+        mesh.vertex_spirv[0] = 0U;
+        valid = false;
+    }
+
+    const auto bytes = Disk::EncodeGraphicsPipeline(record);
+    image.bytes.insert(image.bytes.end(), bytes.begin(), bytes.end());
+    Disk::Contents contents;
+    const auto loaded = Disk::Parse(image.bytes, header, contents);
+    REQUIRE(loaded.status == Disk::LoadStatus::Loaded);
+    REQUIRE(loaded.HasBadTail() == !valid);
+    REQUIRE(contents.graphics.size() == (valid ? 2 : 1));
+    CHECK_FALSE(contents.graphics[0].emulated_mesh.has_value());
+    if (valid) {
+        CHECK(contents.graphics[1].shaders == record.shaders);
+        CHECK(contents.graphics[1].targets == record.targets);
+        CHECK(contents.graphics[1].emulated_mesh == record.emulated_mesh);
+    }
 }
 
 TEST_CASE("Disk cache survives truncation at every byte offset", "[nvn]") {
@@ -1965,6 +2101,38 @@ TEST_CASE("Disk cache round trips graphics records of both vertex input modes", 
     }
 }
 
+TEST_CASE("NVN descriptor writes belong to each pipeline even with identical layouts",
+          "[nvn][descriptor-access]") {
+    PipelineBase pipeline;
+    pipeline.SetDescriptors({});
+    CHECK(pipeline.descriptors_read_only);
+
+    auto layout = MakeLayout();
+    layout.stores_raw_global_memory = false;
+    layout.bindings.back().is_written = false;
+    pipeline.SetDescriptors(layout);
+    REQUIRE(pipeline.descriptors_read_only);
+
+    PipelineBase writer;
+    layout.bindings.back().is_written = true;
+    writer.SetDescriptors(layout);
+    CHECK_FALSE(writer.descriptors_read_only);
+    CHECK(pipeline.descriptors_read_only);
+    CHECK_FALSE(pipeline.descriptors.bindings.back().is_written);
+
+    layout.bindings.back().is_written = false;
+    layout.stores_raw_global_memory = true;
+    writer.SetDescriptors(layout);
+    CHECK_FALSE(writer.descriptors_read_only);
+    layout.stores_raw_global_memory = false;
+    layout.bindings.front().count = 0;
+    layout.bindings.front().is_written = true;
+    writer.SetDescriptors(layout);
+    CHECK_FALSE(writer.descriptors_read_only);
+    writer.SetDescriptors({});
+    CHECK(writer.descriptors_read_only);
+}
+
 TEST_CASE("PipelineBase::QueriesMatch revalidates texture types", "[nvn]") {
     PipelineBase pipeline;
     TextureQuery query;
@@ -2149,7 +2317,15 @@ TEST_CASE("Translation switches: the hash covers what the recompiler reads and n
     REQUIRE(changes([](TranslationSwitches& s) { s.tensor_lowering = 1; }));
     REQUIRE(changes([](TranslationSwitches& s) { s.tensor_lowering = 2; }));
     REQUIRE(changes([](TranslationSwitches& s) { s.raw_coverage = true; }));
-    REQUIRE(changes([](TranslationSwitches& s) { s.lean_global_memory = !s.lean_global_memory; }));
+    REQUIRE(changes([](TranslationSwitches& s) { s.raw_miss_sampling = true; }));
+    TranslationSwitches forced = base;
+    forced.lean_global_memory = false;
+    const u64 disabled = HashTranslationSwitches(forced);
+    forced.lean_global_memory = true;
+    const u64 enabled = HashTranslationSwitches(forced);
+    REQUIRE(disabled != hash);
+    REQUIRE(enabled != hash);
+    REQUIRE(disabled != enabled);
     REQUIRE(changes([](TranslationSwitches& s) { s.ro_mirror_exact = true; }));
     REQUIRE(changes([](TranslationSwitches& s) { s.strong_global_fence = true; }));
     REQUIRE_FALSE(changes([](TranslationSwitches&) {}));
@@ -2320,7 +2496,7 @@ TEST_CASE("Disk cache files are pruned oldest first, earlier naming schemes incl
     REQUIRE(fs::exists(files[3]));
     REQUIRE(fs::exists(files[4]));
     REQUIRE(fs::exists(vkcache));
-    REQUIRE(fs::last_write_time(files[0]) > now - std::chrono::hours(1));
+    REQUIRE((fs::last_write_time(files[0]) > now - std::chrono::hours(1)));
 
     Disk::PruneCacheFiles(directory.path, files[0], 6);
     REQUIRE(fs::exists(files[3]));
@@ -3054,6 +3230,7 @@ TEST_CASE("Async compile: the shader notifier counts queued and running compiles
     not_ready = false;
     [[maybe_unused]] const auto again = cache.GetGraphics(request, &not_ready);
     REQUIRE(notify.NumBuildingNoReport() == 1);
+    REQUIRE(notify.ShadersBuilding() == 1);
 
     oracle.SetGate(true);
     cache.Flush();
@@ -3503,6 +3680,70 @@ TEST_CASE("Preload reports nothing without a sink or with preload off", "[nvn]")
         warm.Flush();
         REQUIRE(progress.events.empty());
     }
+}
+
+TEST_CASE("An emulated mesh pipeline is restored by preload without runtime compilation",
+          "[nvn][mesh-fallback-cache]") {
+    const auto vulkan = [] {
+        auto& setting = Settings::values.mesh_shader_mode;
+        const auto previous = setting.GetValue();
+        SCOPE_EXIT { setting.SetValue(previous); };
+        setting.SetValue(Settings::MeshShaderMode::ComputeFallback);
+        return MakeHeadlessVulkan();
+    }();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    REQUIRE_FALSE(vulkan->device->IsExtMeshShaderSupported());
+
+    constexpr u32 TASK = Vulkan::Nvn::STAGE_TASK;
+    constexpr u32 MESH = Vulkan::Nvn::STAGE_MESH;
+    auto task = MakeTestProgram(TASK, EXIT_INSTRUCTION);
+    PutWord(task.control, 0x58, (128U << 16) | 32U);
+    PutWord(task.control, 0x5c, 0U);
+    PutWord(task.code, 0, 0U);
+    task.hash = HashProgramStage(task.control, task.code);
+    auto mesh = MakeTestProgram(MESH, EXIT_INSTRUCTION);
+    PutWord(mesh.control, 0x58, 32U);
+    PutWord(mesh.control, 0x5c, 3U << 24);
+    PutWord(mesh.control, 0x60, (1U << 16) | 3U);
+    PutWord(mesh.code, 0, 0U);
+    mesh.hash = HashProgramStage(mesh.control, mesh.code);
+    const auto fragment = MakeTexturedFragment();
+    FreezableOracle oracle;
+    auto request = MakeGraphicsRequest(mesh, fragment, &oracle);
+    request.state.topology = 0;
+    request.stages[0] = {};
+    request.stages[TASK] = task.View();
+    request.stages[MESH] = mesh.View();
+
+    TempDirectory directory;
+    auto options = AsyncOptions(false);
+    options.directory = directory.path;
+    options.graphics_pipeline_library = true;
+    {
+        PipelineCache cold{*vulkan->device, options};
+        const auto pipeline = cold.GetGraphics(request);
+        REQUIRE(pipeline);
+        REQUIRE(pipeline->mesh_emulation.has_value());
+        cold.Flush();
+        CHECK(cold.Stats().compiled_at_runtime == 1);
+    }
+
+    PipelineCache warm{*vulkan->device, options};
+    warm.Flush();
+    REQUIRE(warm.Stats().loaded == 1);
+    const auto restored = warm.GetGraphics(request);
+    REQUIRE(restored);
+    REQUIRE(restored->mesh_emulation.has_value());
+    CHECK(restored->mesh_emulation->has_task);
+    CHECK(restored->mesh_emulation->task_pipeline);
+    CHECK(restored->mesh_emulation->mesh_pipeline);
+    CHECK(restored->mesh_emulation->vertices_per_group == 3);
+    CHECK(restored->mesh_emulation->payload_stride == 32);
+    CHECK(restored->QueriesMatch(oracle));
+    CHECK(warm.Stats().compiled_at_runtime == 0);
+    CHECK(warm.Stats().gpl_shader_sets_warmed == 0);
 }
 
 TEST_CASE("The load progress sink forwards to the callback set and ignores calls without one",
@@ -4549,6 +4790,7 @@ TEST_CASE("NVN shader sets compare only the state their stages read", "[nvn]") {
     check([](auto& s) { s.alpha_func = 1; }, false);
     check([](auto& s) { s.convert_depth_mode = 1; }, false);
     check([](auto& s) { s.dual_source_blend = 1; }, false);
+    check([](auto& s) { s.alpha_to_coverage = 1; }, false);
     base.alpha_func = 1;
     check([](auto& s) { s.alpha_ref_bits = 1; }, false);
 }
@@ -4893,6 +5135,114 @@ TEST_CASE("GPL: the preload warms parts only after a live fast link", "[nvn]") {
         lazy.Flush();
         REQUIRE(lazy.Stats().loaded == 0);
         REQUIRE(lazy.Stats().gpl_shader_sets_warmed == 0);
+    }
+}
+
+TEST_CASE("NVN preparation retirement respects requests, ownership and cache reset",
+          "[nvn][pipeline-lookahead]") {
+    const auto vulkan = MakeHeadlessVulkan({.nvn_hle = true});
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    using Impl = PipelineCache::Impl;
+    PipelineCacheOptions options;
+    options.prefetch_graphics = true;
+    options.preload = false;
+    Impl cache{*vulkan->device, options};
+    auto program = std::make_shared<TestProgram>(MakeAddProgram(0, 14));
+    std::array<StageProgram, Vulkan::Nvn::STAGE_COUNT> stages{};
+    stages[0] = program->View();
+    const auto prepare = [&] {
+        cache.PrepareProgram(stages, program);
+        cache.Flush();
+        REQUIRE(cache.preparations.size() == 1);
+    };
+    prepare();
+    CHECK_FALSE(cache.PreparationDue(0));
+    CHECK_FALSE(cache.PreparationDue(240));
+    CHECK(cache.PreparationDue(241));
+    cache.present_counter = 241;
+    prepare();
+    CHECK_FALSE(cache.PreparationDue(480));
+    CHECK(cache.PreparationDue(481));
+    cache.present_counter = 481;
+
+    SECTION("pending graphics and compute builds protect stages before lookup") {
+        cache.pending_graphics.try_emplace(Vulkan::Nvn::Detail::GraphicsKey{});
+        cache.TrimPreparations();
+        CHECK(cache.lowered.contains(program->hash));
+        cache.pending_graphics.clear();
+        cache.pending_compute.try_emplace(Vulkan::Nvn::Detail::ComputeKey{});
+        cache.TrimPreparations();
+        CHECK(cache.lowered.contains(program->hash));
+        cache.pending_compute.clear();
+        (void)cache.GetLowered(stages[0], 0);
+        cache.TrimPreparations();
+        CHECK(cache.lowered.contains(program->hash));
+        CHECK(cache.oldest_preparation.load() == 0);
+    }
+    SECTION("live jobs and constant aliases get another grace period") {
+        auto active = cache.lowered.at(program->hash);
+        cache.TrimPreparations();
+        auto constants = active->result.c1;
+        active.reset();
+        cache.present_counter += 240;
+        cache.TrimPreparations();
+        CHECK(cache.lowered.contains(program->hash));
+        constants.reset();
+        cache.present_counter += 240;
+        cache.TrimPreparations();
+        CHECK(cache.lowered.empty());
+        CHECK(cache.oldest_preparation.load() == 0);
+        prepare();
+        cache.ClearShaders();
+        CHECK(cache.preparations.empty());
+        CHECK(cache.oldest_preparation.load() == 0);
+        prepare();
+    }
+    SECTION("reset drains scheduled work before accepting new preparations") {
+        cache.QueuePreparationTrim();
+        cache.ClearShaders();
+        CHECK_FALSE(cache.preparation_trim_pending);
+        CHECK(cache.gpl_outstanding == 0);
+        CHECK(cache.oldest_preparation.load() == 0);
+        prepare();
+        CHECK_FALSE(cache.PreparationDue(720));
+    }
+    SECTION("a foreground lookup wins a reserved stage before the worker starts") {
+        cache.ClearShaders();
+        cache.lowered.emplace(program->hash, std::make_shared<Impl::Lowering>());
+        (void)cache.GetLowered(stages[0], 0);
+        (void)cache.GetLowered(stages[0], 0, true);
+        CHECK(cache.preparations.empty());
+        CHECK(cache.lowered.at(program->hash)->requested);
+    }
+    SECTION("emitted stages stay cached") {
+        cache.lowered.at(program->hash)->emitted.emplace_back();
+        cache.TrimPreparations();
+        CHECK(cache.lowered.contains(program->hash));
+        CHECK(cache.preparations.empty());
+    }
+    SECTION("errors stay cached") {
+        auto failed = std::make_shared<VC::LoweredNvnProgram>();
+        failed->error = "failed";
+        cache.lowered.at(program->hash)->result = {std::move(failed), {}};
+        cache.TrimPreparations();
+        CHECK(cache.lowered.contains(program->hash));
+        CHECK(cache.preparations.empty());
+    }
+    SECTION("one pass visits only a bounded batch") {
+        for (u32 i = 0; i < Impl::TRIM_BATCH; ++i) {
+            const auto other = MakeAddProgram(0, 100 + i);
+            (void)cache.GetLowered(other.View(), 0, true);
+        }
+        REQUIRE(cache.preparations.size() == Impl::TRIM_BATCH + 1);
+        cache.present_counter += 240;
+        cache.TrimPreparations();
+        CHECK(cache.lowered.size() == 1);
+        CHECK_FALSE(cache.lowered.contains(program->hash));
+        cache.TrimPreparations();
+        CHECK(cache.lowered.empty());
     }
 }
 
@@ -5326,6 +5676,66 @@ TEST_CASE("NVN program hints keep every waiting program and follow the last copy
     }
 }
 
+TEST_CASE("NVN program hints prepare one very large program at a time and once",
+          "[nvn][nvn-shader-parts][pipeline-lookahead]") {
+    using namespace Vulkan::Nvn;
+    CHECK_FALSE(Detail::IsLargeStage(128 * 1024));
+    CHECK(Detail::IsLargeStage(128 * 1024 + 1));
+    using Programs = std::array<TestProgram, 3>;
+    const auto program = std::make_shared<Programs>(
+        Programs{MakeAddProgram(0, 2), MakeTexturedFragment(), MakeTexturedFragment()});
+    (*program)[1].code[72] = 0x0f;
+    (*program)[2].code[72] = 0x0f;
+    (*program)[2].code.resize(200 * 1024);
+    const auto small = MakeGraphicsRequest((*program)[0], (*program)[1], nullptr).stages;
+    const auto large = MakeGraphicsRequest((*program)[0], (*program)[2], nullptr).stages;
+    constexpr u64 count = 100;
+    Detail::ProgramWarmup warmup;
+    for (u64 i = 1; i <= count; ++i) {
+        auto stages = i % 2 == 0 ? large : small;
+        stages[STAGE_VERTEX].hash = i;
+        warmup.Enqueue(stages, program);
+    }
+    const auto observe = [&](u64 hash, VkFormat format) {
+        auto request = MakeGraphicsRequest((*program)[0], (*program)[1], nullptr);
+        request.stages[STAGE_VERTEX].hash = hash;
+        request.targets.color[0] = format;
+        warmup.Observe(request);
+    };
+    observe(1000, VK_FORMAT_R8G8B8A8_UNORM);
+    observe(1001, VK_FORMAT_R8G8B8A8_UINT);
+
+    std::map<u64, u32> prepared;
+    u32 running = 0;
+    const auto drain = [&] {
+        while (warmup.Ready()) {
+            if (const auto work = warmup.Next()) {
+                ++prepared[work->stages[STAGE_VERTEX].hash];
+                CHECK(work->large == (work->stages[STAGE_VERTEX].hash % 2 == 0));
+                running += work->large ? 1 : 0;
+            }
+        }
+    };
+    drain();
+    CHECK(running == 1);
+    CHECK(prepared.size() == count / 2 + 1);
+    CHECK(prepared[1] == 2);
+    CHECK(warmup.Backlog().large == count / 2 - 1);
+    for (u64 done = 1; done < count / 2; ++done) {
+        warmup.FinishLarge();
+        REQUIRE(warmup.Ready());
+        drain();
+        REQUIRE(running == done + 1);
+    }
+    warmup.FinishLarge();
+    drain();
+    CHECK(warmup.Backlog().large == 0);
+    CHECK(prepared.size() == count);
+    for (u64 i = 2; i <= count; i += 2) {
+        CHECK(prepared[i] == 1);
+    }
+}
+
 TEST_CASE("NVN program hints cover task and mesh programs with recipes of their own kind",
           "[nvn][nvn-shader-parts][pipeline-lookahead]") {
     using namespace Vulkan::Nvn;
@@ -5529,8 +5939,10 @@ TEST_CASE("GPL: a wrongly guessed pass leaves the first draw as it is without a 
     if (!vulkan || !vulkan->device->IsExtGraphicsPipelineLibrarySupported()) {
         SKIP("no Vulkan device with VK_EXT_graphics_pipeline_library");
     }
+    RequireSpeculativeWarmup(*vulkan);
 
     auto options = GplOptions();
+    options.title_id = Settings::MarioKartWorldProgramId;
     options.prefetch_graphics = true;
     options.gpl_optimize_after_presents = 30;
     FreezableOracle oracle;
@@ -5569,8 +5981,10 @@ TEST_CASE("GPL: an interface hint warms reusable stages without bypassing live v
     if (!vulkan || !vulkan->device->IsExtGraphicsPipelineLibrarySupported()) {
         SKIP("no Vulkan device with VK_EXT_graphics_pipeline_library");
     }
+    RequireSpeculativeWarmup(*vulkan);
 
     auto options = GplOptions();
+    options.title_id = Settings::MarioKartWorldProgramId;
     options.prefetch_graphics = true;
     options.gpl_optimize_after_presents = 30;
     PipelineCache cache{*vulkan->device, options};
@@ -5651,7 +6065,9 @@ TEST_CASE("GPL: a new compute program is warmed once without a present",
     if (!vulkan || !vulkan->device->IsExtGraphicsPipelineLibrarySupported()) {
         SKIP("no Vulkan device with VK_EXT_graphics_pipeline_library");
     }
+    RequireSpeculativeWarmup(*vulkan);
     auto options = GplOptions();
+    options.title_id = Settings::MarioKartWorldProgramId;
     options.prefetch_graphics = true;
     PipelineCache cache{*vulkan->device, options};
     const auto program = std::make_shared<TestProgram>(MakeAddProgram(5, 42));
@@ -5669,14 +6085,39 @@ TEST_CASE("GPL: a new compute program is warmed once without a present",
     CHECK(cache.Stats().compute_programs_warmed == 2);
 }
 
+TEST_CASE("NVN library compilation leaves a concurrent compute reservation untouched",
+          "[nvn][pipeline-lookahead]") {
+    const auto vulkan = MakeHeadlessVulkan({.nvn_hle = true});
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    using Impl = PipelineCache::Impl;
+    PipelineCacheOptions options;
+    options.preload = false;
+    Impl cache{*vulkan->device, options};
+    const auto program = MakeAddProgram(Vulkan::Nvn::STAGE_COMPUTE, 42);
+    const auto reserved = std::make_shared<Impl::Lowering>();
+    cache.lowered.emplace(program.hash, reserved);
+    REQUIRE(cache.CompileComputeAhead(program.View(), true).has_value());
+    REQUIRE(cache.lowered.at(program.hash) == reserved);
+    CHECK_FALSE(reserved->requested);
+    CHECK_FALSE(reserved->result.program);
+    const auto demand = cache.GetLowered(program.View(), Vulkan::Nvn::STAGE_COMPUTE);
+    REQUIRE(demand.program);
+    CHECK(demand.program == reserved->result.program);
+    CHECK(reserved->requested);
+}
+
 TEST_CASE("GPL: a library compute program is compiled before the game asks for it",
           "[nvn][nvn-shader-parts][pipeline-lookahead]") {
     const auto vulkan = MakeHeadlessVulkan({.nvn_hle = true, .nvn_pipeline_library = true});
     if (!vulkan || !vulkan->device->IsExtGraphicsPipelineLibrarySupported()) {
         SKIP("no Vulkan device with VK_EXT_graphics_pipeline_library");
     }
+    RequireSpeculativeWarmup(*vulkan);
     const auto program = MakeAddProgram(5, 42);
     auto options = GplOptions();
+    options.title_id = Settings::MarioKartWorldProgramId;
     options.prefetch_graphics = true;
     options.library_programs = [&program](std::stop_token) {
         VideoCommon::ShaderWarm::LibraryPrograms programs;
@@ -5698,12 +6139,37 @@ TEST_CASE("GPL: a library compute program is compiled before the game asks for i
     CHECK(cache.Stats().library_used_other == 0);
 }
 
+TEST_CASE("GPL: Ocarina of Time does not compile library compute programs early",
+          "[nvn][nvn-shader-parts][pipeline-lookahead]") {
+    const auto vulkan = MakeHeadlessVulkan({.nvn_hle = true, .nvn_pipeline_library = true});
+    if (!vulkan || !vulkan->device->IsExtGraphicsPipelineLibrarySupported()) {
+        SKIP("no Vulkan device with VK_EXT_graphics_pipeline_library");
+    }
+    RequireSpeculativeWarmup(*vulkan);
+    const auto program = MakeAddProgram(5, 42);
+    auto options = GplOptions();
+    options.title_id = Settings::OcarinaOfTimeProgramId;
+    options.prefetch_graphics = true;
+    options.library_programs = [&program](std::stop_token) {
+        VideoCommon::ShaderWarm::LibraryPrograms programs;
+        programs.compute.push_back({program.control, program.code});
+        return programs;
+    };
+    PipelineCache cache{*vulkan->device, options};
+    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    cache.Flush();
+    CHECK(cache.Stats().library_compiled == 0);
+    CHECK(cache.Stats().compute_pipelines == 0);
+    CHECK(cache.Stats().lowered_programs == 0);
+}
+
 TEST_CASE("GPL: a library compute program that reads a buffer texture is compiled as the game uses it",
           "[nvn][nvn-shader-parts][pipeline-lookahead]") {
     const auto vulkan = MakeHeadlessVulkan({.nvn_hle = true, .nvn_pipeline_library = true});
     if (!vulkan || !vulkan->device->IsExtGraphicsPipelineLibrarySupported()) {
         SKIP("no Vulkan device with VK_EXT_graphics_pipeline_library");
     }
+    RequireSpeculativeWarmup(*vulkan);
     static constexpr u32 BUFFER_HANDLE = 0x28;
     static constexpr u32 IMAGE_HANDLE = 0x2a;
     class SceneOracle final : public TextureOracle {
@@ -5750,6 +6216,7 @@ TEST_CASE("GPL: a library compute program that reads a buffer texture is compile
     INFO(prepared->error);
     REQUIRE(prepared->error.empty());
     auto options = GplOptions();
+    options.title_id = Settings::MarioKartWorldProgramId;
     options.prefetch_graphics = true;
     options.library_programs = [&program](std::stop_token) {
         VideoCommon::ShaderWarm::LibraryPrograms programs;
@@ -5833,6 +6300,51 @@ TEST_CASE("GPL: background optimization waits for gpl_optimize_after_presents", 
     REQUIRE(pipeline->Handle() == *pipeline->optimized);
 }
 
+TEST_CASE("GPL: Ocarina of Time keeps fast-linked pipelines unless optimization is enabled",
+          "[nvn]") {
+    const auto vulkan = MakeHeadlessVulkan({.nvn_hle = true, .nvn_pipeline_library = true});
+    if (!vulkan || !vulkan->device->IsExtGraphicsPipelineLibrarySupported()) {
+        SKIP("no Vulkan device with VK_EXT_graphics_pipeline_library");
+    }
+    auto& device = *vulkan->device;
+    if (!device.IsNvidia() && device.GetDriverID() != VK_DRIVER_ID_AMD_PROPRIETARY) {
+        SKIP("live optimization policy differs on this driver");
+    }
+    const char* previous = Common::Switch::Find("EDEN_NX2_NVN_GPL_OPTIMIZE");
+    const std::optional<std::string> saved =
+        previous ? std::optional<std::string>{previous} : std::nullopt;
+    SCOPE_EXIT {
+        Common::Switch::Set("EDEN_NX2_NVN_GPL_OPTIMIZE",
+                            saved ? std::optional<std::string_view>{*saved} : std::nullopt);
+    };
+    Common::Switch::Set("EDEN_NX2_NVN_GPL_OPTIMIZE", std::nullopt);
+    const TestProgram vertex = MakeAddProgram(0, 16);
+    const TestProgram fragment = MakeTexturedFragment();
+    FreezableOracle oracle;
+    const GraphicsRequest request = MakeGraphicsRequest(vertex, fragment, &oracle);
+    const auto check = [&](bool enabled) {
+        PipelineCacheOptions options = GplOptions();
+        options.title_id = Settings::OcarinaOfTimeProgramId;
+        options.gpl_optimize_after_presents = 2;
+        PipelineCache cache{device, options};
+        bool not_ready = false;
+        REQUIRE(cache.GetGraphics(request, &not_ready) == nullptr);
+        REQUIRE(not_ready);
+        cache.Flush();
+        const auto pipeline = cache.GetGraphics(request, &not_ready);
+        REQUIRE(pipeline != nullptr);
+        REQUIRE(pipeline->fast_linked);
+        cache.OnPresent();
+        REQUIRE(cache.GetGraphics(request, &not_ready) == pipeline);
+        cache.Flush();
+        CHECK(cache.Stats().gpl_optimized == (enabled ? 1u : 0u));
+        CHECK((pipeline->optimized_handle.load() != VK_NULL_HANDLE) == enabled);
+    };
+    check(false);
+    Common::Switch::Set("EDEN_NX2_NVN_GPL_OPTIMIZE", "1");
+    check(true);
+}
+
 TEST_CASE("dedup_dynamic_state: dynamic states and unread vertex inputs share one pipeline",
           "[nvn]") {
     const auto vulkan = MakeHeadlessVulkan({.nvn_hle = true, .nvn_pipeline_library = true});
@@ -5874,13 +6386,14 @@ TEST_CASE("dedup_dynamic_state: dynamic states and unread vertex inputs share on
     base.state.attributes[0] = F_RGBA8;
     base.targets.depth = VK_FORMAT_D32_SFLOAT;
 
+    u32 built = 1;
     {
         PipelineCache cold{*vulkan->device, options};
         cold.Flush();
 
         const auto first = cold.GetGraphics(base);
         REQUIRE(first != nullptr);
-        REQUIRE(cold.Stats().compiled_at_runtime == 1);
+        REQUIRE(cold.Stats().compiled_at_runtime == built);
 
         GraphicsRequest unread_attr = base;
         unread_attr.state.attributes[1] = F_RGBA8UI;
@@ -5918,7 +6431,12 @@ TEST_CASE("dedup_dynamic_state: dynamic states and unread vertex inputs share on
             GraphicsRequest a2c_var = base;
             a2c_var.state.multisample[VC::MultisampleState::OFFSET_ALPHA_TO_COVERAGE] = 1;
             a2c_var.state.multisample[VC::MultisampleState::OFFSET_ALPHA_TO_COVERAGE_DITHER] = 1;
-            REQUIRE(cold.GetGraphics(a2c_var) == first);
+            const auto p_a2c = cold.GetGraphics(a2c_var);
+            REQUIRE(p_a2c != nullptr);
+            REQUIRE(p_a2c != first);
+            a2c_var.state.multisample[VC::MultisampleState::OFFSET_ALPHA_TO_COVERAGE_DITHER] = 0;
+            REQUIRE(cold.GetGraphics(a2c_var) == p_a2c);
+            ++built;
         }
         if (dev.IsExtExtendedDynamicState3BlendingSupported() &&
             dev.SupportsDynamicState3LogicOpEnable() &&
@@ -5931,7 +6449,7 @@ TEST_CASE("dedup_dynamic_state: dynamic states and unread vertex inputs share on
                 VC::BlendState::WithSrcRgbFunc(VC::BlendState::Defaults(), 5);
             REQUIRE(cold.GetGraphics(blend_var) == first);
         }
-        REQUIRE(cold.Stats().compiled_at_runtime == 1);
+        REQUIRE(cold.Stats().compiled_at_runtime == built);
 
         GraphicsRequest read_attr = base;
         read_attr.state.attributes[0] = F_RGBA8UI;
@@ -5956,7 +6474,8 @@ TEST_CASE("dedup_dynamic_state: dynamic states and unread vertex inputs share on
         const auto p_dual = cold.GetGraphics(dual_src);
         REQUIRE(p_dual != nullptr);
         REQUIRE(p_dual != first);
-        REQUIRE(cold.Stats().compiled_at_runtime == 4);
+        built += 3;
+        REQUIRE(cold.Stats().compiled_at_runtime == built);
 
         cold.Flush();
     }
@@ -5964,7 +6483,7 @@ TEST_CASE("dedup_dynamic_state: dynamic states and unread vertex inputs share on
     {
         PipelineCache warm{*vulkan->device, options};
         warm.Flush();
-        REQUIRE(warm.Stats().loaded == 4);
+        REQUIRE(warm.Stats().loaded == built);
 
         const auto w_first = warm.GetGraphics(base);
         REQUIRE(w_first != nullptr);

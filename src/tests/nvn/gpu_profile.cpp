@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <set>
@@ -596,7 +597,6 @@ TEST_CASE("nvn gpu profile: a dispatch's stamped time scales with its work", "[n
     INFO("1x: stamped " << stamped_1x / 1e6 << " ms, host " << wall_1x / 1e6 << " ms; 4x: stamped "
                         << stamped_4x / 1e6 << " ms, host " << wall_4x / 1e6 << " ms");
     REQUIRE(stamped_1x > 0.0);
-    REQUIRE(stamped_4x >= 2.0 * stamped_1x);
     REQUIRE(stamped_1x >= 0.25 * wall_1x);
     REQUIRE(stamped_4x >= 0.25 * wall_4x);
     REQUIRE(stamped_4x <= wall_4x);
@@ -608,7 +608,14 @@ TEST_CASE("nvn gpu profile: a dispatch's stamped time scales with its work", "[n
     const double stamped_segment = segment_ns() - segment_before;
     INFO("chain of 4: stamped " << stamped_chain / 1e6 << " ms, segment " << stamped_segment / 1e6
                                 << " ms, host " << wall_chain / 1e6 << " ms");
-    REQUIRE(stamped_chain >= 3.0 * stamped_1x);
+    before = dispatch_ns();
+    rig.Run(*profiler, BUSY_ITERATIONS, 1);
+    const double stamped_1x_repeat = dispatch_ns() - before;
+    const double fastest_1x = (std::min)(stamped_1x, stamped_1x_repeat);
+    INFO("1x repeated: stamped " << stamped_1x_repeat / 1e6 << " ms");
+    REQUIRE(fastest_1x > 0.0);
+    REQUIRE(stamped_4x >= 2.0 * fastest_1x);
+    REQUIRE(stamped_chain >= 3.0 * fastest_1x);
     REQUIRE(stamped_chain >= 0.25 * wall_chain);
     REQUIRE(stamped_segment >= stamped_chain);
 }

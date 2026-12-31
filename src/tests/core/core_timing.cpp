@@ -13,7 +13,10 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
+#include <utility>
 
+#include "common/cpu_features.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/core_timing.h"
@@ -39,7 +42,6 @@ struct ScopeInit final {
         callbacks_ran_flags.reset();
         delays.fill(0);
         expected_callback = 0;
-        core_timing.SetMulticore(true);
         core_timing.Initialize([]() {});
     }
 
@@ -160,27 +162,26 @@ TEST_CASE("CoreTiming keeps the Switch 2 guest counter independent of CPU clock"
 
     Settings::values.sync_core_speed.SetValue(false);
     Core::Timing::CoreTiming timing;
-    timing.SetMulticore(false);
 
     for (const bool switch2 : {true, false}) {
         Settings::SetCurrentProgramIsSwitch2(switch2);
-        for (const u64 step : {1'000'000, 123'456}) {
-            timing.AddTicks(step);
-            Settings::values.cpu_clock.SetValue(Settings::CpuClock::Normal);
-            const u64 normal = timing.GetClockTicks();
-            REQUIRE(normal > 0);
-
-            Settings::values.cpu_clock.SetValue(Settings::CpuClock::Boost);
-            CHECK(timing.GetClockTicks() == (switch2 ? normal : normal * 1734 / 1020));
-            Settings::values.cpu_clock.SetValue(Settings::CpuClock::Overclock);
-            CHECK(timing.GetClockTicks() == (switch2 ? normal : normal * 2040 / 1020));
+        for (const auto& [clock, mhz] :
+             {std::pair{Settings::CpuClock::Normal, u64{1020}},
+              std::pair{Settings::CpuClock::Boost, u64{1734}},
+              std::pair{Settings::CpuClock::Overclock, u64{2040}}}) {
+            const u64 scale = switch2 ? 1020 : mhz;
+            Settings::values.cpu_clock.SetValue(clock);
+            const u64 before = Common::g_wall_clock.GetCNTPCT();
+            const u64 ticks = timing.GetClockTicks();
+            const u64 after = Common::g_wall_clock.GetCNTPCT();
+            CHECK(ticks >= before * scale / 1020);
+            CHECK(ticks <= after * scale / 1020);
         }
     }
 }
 
 TEST_CASE("AdvanceEvents reports the earliest one-shot event separately", "[core][core_timing]") {
     Core::Timing::CoreTiming timing;
-    timing.SetMulticore(false);
     const auto looping = Core::Timing::CreateEvent(
         "looping", [](s64, std::chrono::nanoseconds) -> std::optional<std::chrono::nanoseconds> {
             return std::chrono::nanoseconds{1'000'000};
@@ -189,13 +190,216 @@ TEST_CASE("AdvanceEvents reports the earliest one-shot event separately", "[core
         "one_shot", [](s64, std::chrono::nanoseconds) -> std::optional<std::chrono::nanoseconds> {
             return std::nullopt;
         });
-    timing.ScheduleLoopingEvent(std::chrono::nanoseconds{1'000'000},
-                                std::chrono::nanoseconds{1'000'000}, looping);
-    timing.ScheduleEvent(std::chrono::nanoseconds{5'000'000}, one_shot);
+    const s64 base = timing.GetGlobalTimeNs().count() + 1'000'000'000;
+    timing.ScheduleLoopingEvent(std::chrono::nanoseconds{base},
+                                std::chrono::nanoseconds{1'000'000}, looping, true);
+    timing.ScheduleEvent(std::chrono::nanoseconds{base + 4'000'000}, one_shot, true);
 
     const auto events = timing.AdvanceEvents();
     REQUIRE(events.next.has_value());
     REQUIRE(events.one_shot.has_value());
-    CHECK(*events.next == 1'000'000);
-    CHECK(*events.one_shot == 5'000'000);
+    CHECK(*events.next == base);
+    CHECK(*events.one_shot == base + 4'000'000);
+}
+
+TEST_CASE("CoreTiming rearm coalesces restored duplicates by instance", "[core][core_timing]") {
+    using namespace std::chrono_literals;
+    Core::Timing::CoreTiming timing;
+    const auto timer = Core::Timing::CreateEvent("rearm", HostCallbackTemplate<0>);
+    const auto peer = Core::Timing::CreateEvent("rearm", HostCallbackTemplate<1>);
+    for (int i = 0; i < 16; ++i) {
+        timing.ScheduleEvent(1s + i * 1ms, timer, true);
+    }
+    timing.ScheduleEvent(2s, peer, true);
+    const auto saved = timing.CaptureState();
+    timing.ClearPendingEvents();
+    REQUIRE(timing.RestoreState(saved));
+
+    timing.RescheduleOneShotAt(3s, timer);
+    timing.RescheduleOneShotAt(1s, timer);
+    timing.RescheduleOneShotAt(2s, timer);
+    const auto state = timing.CaptureState();
+    REQUIRE(state.events.size() == 2);
+    CHECK(state.events[0].instance_index == 1);
+    CHECK(state.events[0].fifo_order == 16);
+    CHECK(state.events[1].instance_index == 0);
+    CHECK(state.events[1].fifo_order == saved.event_fifo_id + 2);
+    CHECK(state.events[1].time == 2'000'000'000);
+    CHECK(state.events[1].reschedule_time == 0);
+
+    timing.UnscheduleEvent(timer);
+    const auto remaining = timing.CaptureState();
+    REQUIRE(remaining.events.size() == 1);
+    CHECK(remaining.events.front().instance_index == 1);
+}
+
+TEST_CASE("CoreTiming rearm signals only an earlier or idle wait", "[core][core_timing]") {
+    using namespace std::chrono_literals;
+    Core::Timing::CoreTiming timing;
+    const auto timer = Core::Timing::CreateEvent("rearm wake", HostCallbackTemplate<0>);
+    timing.RescheduleOneShotAt(2s, timer);
+    REQUIRE(timing.event.IsSet());
+    timing.event.Reset();
+    timing.RescheduleOneShotAt(3s, timer);
+    CHECK_FALSE(timing.event.IsSet());
+    timing.RescheduleOneShotAt(1s, timer);
+    CHECK(timing.event.IsSet());
+    timing.event.Reset();
+    timing.wait_set = true;
+    timing.RescheduleOneShotAt(4s, timer);
+    CHECK(timing.event.IsSet());
+    const auto state = timing.CaptureState();
+    REQUIRE(state.events.size() == 1);
+    CHECK(state.events.front().time == 4'000'000'000LL);
+}
+
+TEST_CASE("CoreTiming callback can replace its own loop with a one-shot", "[core][core_timing]") {
+    using namespace std::chrono_literals;
+    Core::Timing::CoreTiming timing;
+    std::shared_ptr<Core::Timing::EventType> timer;
+    int calls = 0;
+    timer = Core::Timing::CreateEvent("rearm callback", [&](s64, std::chrono::nanoseconds) {
+        if (++calls <= 2) {
+            timing.RescheduleOneShotAt(0ns, timer);
+        }
+        return std::optional<std::chrono::nanoseconds>{1h};
+    });
+    timing.ScheduleLoopingEvent(0ns, 1h, timer, true);
+    CHECK_FALSE(timing.Advance().has_value());
+    CHECK(calls == 3);
+}
+
+TEST_CASE("CoreTiming drops a due event when its owner expires", "[core][core_timing][expired-owner]") {
+    using namespace std::chrono_literals;
+    Core::Timing::CoreTiming timing;
+    int fired = 0;
+    const auto callback = [&](s64, std::chrono::nanoseconds) {
+        ++fired;
+        return std::nullopt;
+    };
+    {
+        const auto expired = Core::Timing::CreateEvent("expired timer", callback);
+        timing.ScheduleEvent(0ns, expired, true);
+        timing.ScheduleLoopingEvent(0ns, 1s, expired, true);
+    }
+    const auto live = Core::Timing::CreateEvent("live timer", callback);
+    timing.ScheduleEvent(0ns, live, true);
+    CHECK_FALSE(timing.Advance().has_value());
+    CHECK(fired == 1);
+}
+
+TEST_CASE("CoreTiming rearm preserves order at the same deadline", "[core][core_timing]") {
+    using namespace std::chrono_literals;
+    Core::Timing::CoreTiming timing;
+    std::string order;
+    const auto first = Core::Timing::CreateEvent("first", [&](s64, std::chrono::nanoseconds) {
+        order += 'a';
+        return std::nullopt;
+    });
+    const auto second = Core::Timing::CreateEvent("second", [&](s64, std::chrono::nanoseconds) {
+        order += 'b';
+        return std::nullopt;
+    });
+    timing.ScheduleEvent(0ns, first, true);
+    timing.ScheduleEvent(0ns, second, true);
+    timing.RescheduleOneShotAt(0ns, first);
+    CHECK_FALSE(timing.Advance().has_value());
+    CHECK(order == "ba");
+}
+
+TEST_CASE("CoreTiming rearm invalidates a running loop on another thread", "[core][core_timing]") {
+    using namespace std::chrono_literals;
+    Core::Timing::CoreTiming timing;
+    Common::Event started;
+    Common::Event resume;
+    bool resumed{};
+    const auto timer = Core::Timing::CreateEvent("loop", [&](s64, std::chrono::nanoseconds) {
+        started.Set();
+        resumed = resume.WaitFor(5s);
+        return std::optional<std::chrono::nanoseconds>{1h};
+    });
+
+    timing.ScheduleLoopingEvent(0ns, 1h, timer, true);
+    std::optional<s64> next;
+    std::jthread worker{[&] { next = timing.Advance(); }};
+    const bool running = started.WaitFor(5s);
+    const auto deadline = timing.GetGlobalTimeNs() + 10s;
+    timing.RescheduleOneShotAt(deadline, timer);
+    resume.Set();
+    worker.join();
+
+    REQUIRE(running);
+    REQUIRE(resumed);
+    REQUIRE(next == deadline.count());
+    const auto snapshot = timing.CaptureState();
+    REQUIRE(snapshot.events.size() == 1);
+    CHECK(snapshot.events.front().reschedule_time == 0);
+    timing.UnscheduleEvent(timer);
+    CHECK(timing.CaptureState().events.empty());
+}
+
+TEST_CASE("CoreTiming interrupts a host wait when a timer moves earlier", "[core][core_timing]") {
+    using namespace std::chrono_literals;
+    Common::Event fired;
+    const auto timer = Core::Timing::CreateEvent("wake", [&](s64, std::chrono::nanoseconds) {
+        fired.Set();
+        return std::nullopt;
+    });
+    const auto unrelated = Core::Timing::CreateEvent("other timer", HostCallbackTemplate<0>);
+    ScopeInit guard;
+    auto& timing = guard.core_timing;
+    const auto now = timing.GetGlobalTimeNs();
+    timing.ScheduleEvent(now + 1h, unrelated, true);
+    timing.RescheduleOneShotAt(now + 2h, timer);
+    timing.Pause(false);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (timing.event.IsSet() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    REQUIRE_FALSE(timing.event.IsSet());
+    timing.RescheduleOneShotAt(now + 3h, timer);
+    CHECK_FALSE(timing.event.IsSet());
+    timing.RescheduleOneShotAt(0ns, timer);
+    REQUIRE(fired.WaitFor(5s));
+    timing.UnscheduleEvent(timer);
+    REQUIRE(timing.CaptureState().events.size() == 1);
+    timing.UnscheduleEvent(unrelated);
+}
+
+TEST_CASE("CoreTiming stops dispatch between due callbacks", "[core][core_timing]") {
+    using namespace std::chrono_literals;
+    Core::Timing::CoreTiming timing;
+    int calls{};
+    const auto timer = Core::Timing::CreateEvent("stop", [&](s64, std::chrono::nanoseconds) {
+        ++calls;
+        timing.RequestStop();
+        return std::nullopt;
+    });
+    timing.ScheduleEvent(0ns, timer, true);
+    timing.ScheduleEvent(0ns, timer, true);
+    CHECK_FALSE(timing.Advance().has_value());
+    CHECK(calls == 1);
+    CHECK(timing.CaptureState().events.size() == 1);
+}
+
+TEST_CASE("CoreTiming rearm keeps distinct aliased event instances", "[core][core_timing]") {
+    using namespace std::chrono_literals;
+    Core::Timing::CoreTiming timing;
+    using Core::Timing::EventType;
+    struct Timers {
+        EventType left{HostCallbackTemplate<0>, "left"};
+        EventType right{HostCallbackTemplate<1>, "right"};
+    };
+    auto timers = std::make_shared<Timers>();
+    std::shared_ptr<EventType> left{timers, &timers->left};
+    std::shared_ptr<EventType> right{timers, &timers->right};
+    const auto now = timing.GetGlobalTimeNs();
+    timing.ScheduleEvent(now + 2s, left, true);
+    timing.ScheduleEvent(now + 1s, right, true);
+    timing.RescheduleOneShotAt(now + 3s, left);
+    REQUIRE(timing.Advance() == (now + 1s).count());
+    timing.UnscheduleEvent(left);
+    CHECK(timing.Advance() == (now + 1s).count());
+    timing.UnscheduleEvent(right);
+    CHECK_FALSE(timing.Advance());
 }

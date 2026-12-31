@@ -137,6 +137,32 @@ TEST_CASE("NVN written words: covered only after every word was noted", "[nvn]")
     CHECK(wrong == 0);
 }
 
+TEST_CASE("NVN written words retain consecutive blocks and reject colliding tags",
+          "[nvn][written-words]") {
+    using Vulkan::Nvn::WordBlock;
+    auto words = std::make_unique<Vulkan::Nvn::WrittenWords>();
+    constexpr u64 base = 0xFFFFF * WordBlock::BYTES;
+    constexpr u64 blocks = 3072;
+    u64 hits = 0;
+    for (u64 i = 0; i < blocks; ++i) {
+        const u64 address = base + i * WordBlock::BYTES;
+        hits += words->TestAndSet(address, address + WordBlock::WORD);
+    }
+    CHECK(hits == 0);
+    for (u64 i = 0; i < blocks; ++i) {
+        const u64 address = base + i * WordBlock::BYTES;
+        hits += words->TestAndSet(address, address + WordBlock::WORD);
+    }
+    CHECK(hits == blocks);
+    constexpr u64 collision = base + 8191 * WordBlock::BYTES;
+    CHECK_FALSE(words->TestAndSet(collision, collision + WordBlock::WORD));
+    CHECK(words->TestAndSet(collision, collision + WordBlock::WORD));
+    CHECK_FALSE(words->TestAndSet(base, base + WordBlock::WORD));
+    CHECK(words->TestAndSet(base, base + WordBlock::WORD));
+    words->Clear();
+    CHECK_FALSE(words->TestAndSet(base, base + WordBlock::WORD));
+}
+
 TEST_CASE("NVN small pending writes: no live word is missed", "[nvn]") {
     using Vulkan::Nvn::WordBlock;
     Vulkan::Nvn::SmallPendingWrites writes;

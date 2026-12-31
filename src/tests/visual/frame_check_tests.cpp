@@ -83,6 +83,33 @@ TEST_CASE("Missing content differs from the reference where it is missing", "[vi
     REQUIRE(difference < 0.16f);
 }
 
+TEST_CASE("A color cast at the same brightness is a tint, not a difference", "[visual]") {
+    constexpr std::size_t Width = 64;
+    constexpr std::size_t Height = 36;
+    const auto picture = [](unsigned char red, unsigned char green, unsigned char blue) {
+        std::vector<unsigned char> rgb;
+        for (std::size_t pixel = 0; pixel < Width * Height; ++pixel) {
+            const bool left = pixel % Width < Width / 2;
+            rgb.push_back(left ? red : 40);
+            rgb.push_back(left ? green : 40);
+            rgb.push_back(left ? blue : 40);
+        }
+        return rgb;
+    };
+    const auto plain = picture(148, 124, 88);
+    const auto glowing = picture(226, 105, 50);
+    const Frame reference = Visual::Shrink(glowing.data(), Width, Height);
+    const Frame frame = Visual::Shrink(plain.data(), Width, Height);
+    REQUIRE(Visual::Difference(frame, reference) == 0.0f);
+    REQUIRE(Visual::Tint(frame, reference) > 0.14f);
+    REQUIRE(Visual::Tint(frame, reference) < 0.16f);
+    REQUIRE(Visual::Tint(reference, reference) == 0.0f);
+
+    const Visual::Region left{0.0f, 0.0f, 0.5f, 1.0f};
+    REQUIRE(Visual::Tint(Visual::Shrink(plain.data(), Width, Height, left),
+                         Visual::Shrink(glowing.data(), Width, Height, left)) > 0.29f);
+}
+
 TEST_CASE("One bad frame between good ones is flicker, a cut is not", "[visual]") {
     Frame bad = Scene();
     Fill(bad, 100, 100, 300, 200, 0.0f);

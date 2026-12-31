@@ -1,0 +1,41 @@
+---
+title: "ADR 0059: Guarded fastmem reservation"
+sidebar_label: "0059 Guarded fastmem reservation"
+---
+
+# ADR 0059: Guarded fastmem reservation
+
+- Status: Accepted
+- Date: 2026-12-31
+
+## Context
+
+ScarletNX code must never reach host memory outside the guest arena. Each guest access
+therefore masked its address to 48 bits, compared it with the arena's end and replaced an
+address beyond it with zero. That is three instructions and 22 bytes for each access. In
+Ocarina of Time they were 13% of all generated code and 19% of the bytes in the cache lines
+that ran.
+
+A mask as wide as the arena is enough for safety, but it folds a wild address back into guest
+memory. The game would then read or overwrite its own data instead of faulting.
+
+## Decision
+
+On Linux x86-64, reserve 46 bits of address space for the 39-bit arena and keep the rest
+inaccessible. Generated code masks an address to 46 bits and does nothing else. The result is
+in the arena or in the inaccessible part, where the fault handler reports the masked address.
+A further 2 MiB covers accesses that start at the end of the mask.
+
+Use 46 bits because x86-64 user space has 47 and the process needs the other half. The kernel
+allocates no memory or page tables for the reservation.
+
+If the reservation fails, or `EDEN_SCARLETNX_FASTMEM_GUARD` is `0`, generate the previous check.
+Other platforms keep it as well. The choice is part of the ScarletNX cache keys, because code
+made for the mask alone is only safe with the reservation.
+
+## Consequences
+
+An address that is wrong only in bits 46 and 47 is no longer reported and reads guest memory.
+An address outside the arena is reported as it was used, not as zero. Tools show about 64 TiB
+of virtual memory for the process. A limit on virtual memory, such as `ulimit -v`, selects the
+previous check. The runtime's helper functions keep their own checks.

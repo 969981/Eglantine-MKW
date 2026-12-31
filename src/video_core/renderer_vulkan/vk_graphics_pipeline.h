@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -57,6 +58,20 @@ struct GraphicsPipelineCacheKey {
 
     size_t Size() const noexcept {
         return sizeof(unique_hashes) + state.Size();
+    }
+
+    size_t QuickHash() const noexcept {
+        u64 hash = unique_hashes[1] ^ (unique_hashes[5] * 0x9e3779b97f4a7c15ULL);
+        hash ^= (unique_hashes[0] ^ unique_hashes[2] ^ unique_hashes[3] ^ unique_hashes[4]) *
+                0xbf58476d1ce4e5b9ULL;
+        u64 state_word{};
+        std::memcpy(&state_word, &state, sizeof(state_word));
+        u64 colors{};
+        std::memcpy(&colors, state.color_formats.data(), sizeof(colors));
+        hash ^= (state_word ^ (colors * 0x517cc1b727220a95ULL) ^
+                 (u64{state.raw2} * 0x94d049bb133111ebULL)) *
+                0x9e3779b97f4a7c15ULL;
+        return static_cast<size_t>(hash ^ (hash >> 29));
     }
 };
 static_assert(std::has_unique_object_representations_v<GraphicsPipelineCacheKey>);
@@ -176,6 +191,10 @@ public:
     [[nodiscard]] bool IsMeshPipeline() const noexcept {
         return stage_infos[0].is_task || stage_infos[0].is_mesh;
     }
+
+    [[nodiscard]] u32 LoadedGenerics() const noexcept {
+        return loaded_generics;
+    }
     [[nodiscard]] bool Nx2MayWriteMemory() const noexcept;
 
     [[nodiscard]] bool IsEmulatedMesh() const noexcept {
@@ -232,9 +251,84 @@ public:
 
     void AddTransition(GraphicsPipeline* transition);
 
-    bool Configure(bool is_indexed, bool use_generated_indices) {
-        return !IsRejected() && configure_func(this, is_indexed, use_generated_indices);
+    struct PendingDeferredUniforms {
+        boost::container::small_vector<VideoCommon::DeferredStreamUniform, 16> uniforms;
+        size_t channel_id{};
+        u64 inline_ring_end{};
+    };
+
+    struct PreparedBinding {
+        std::array<u32, Shader::Backend::SPIRV::NUM_TEXTURE_AND_IMAGE_SCALING_WORDS> rescaling{};
+        std::array<u32, Shader::Backend::SPIRV::NUM_TEXTURE_SCALING_WORDS> rectangles{};
+        RenderAreaPushConstant render_area{};
+        std::shared_ptr<std::vector<DescriptorUpdateEntry>> descriptors{};
+        boost::container::small_vector<VideoCommon::DeferredStreamUniform, 16> deferred_uniforms;
+        std::shared_ptr<VkDescriptorSet> mesh_set_slot{};
+        VkDescriptorSet bindless_set{};
+        std::shared_ptr<SeparateArraySet> separate_set{};
+        VkDeviceSize descriptor_buffer_offset{};
+        u32 descriptor_buffer_chunk{};
+        size_t deferred_channel_id{};
+        u64 deferred_inline_ring_end{};
+        u8* deferred_descriptor_buffer_host{};
+        f32 down_factor{};
+        bool bind_pipeline{};
+        bool update_rescaling{};
+        bool bind_descriptor_buffer{};
+        bool update_descriptors{};
+        bool set_descriptor_offset{};
+        bool push_rescaling{};
+        bool push_render_area{};
+        bool push_rectangles{};
+        bool deferred_descriptor_buffer{};
+        bool is_rescaling{};
+    };
+
+    struct UnlendHandleWord {
+        const u8* ptr{};
+        GPUVAddr address{};
+        u32 value{};
+        u16 view_index{};
+        u16 sampler_index{};
+    };
+
+    struct BackHalf {
+        BackHalf() {}
+
+        u64 stamp{};
+        size_t channel_id{};
+        u32 ensure_vertex_mask{};
+        bool handles_ready{true};
+        u64 handle_shim{};
+        std::array<u16, NUM_STAGES> stage_entries{};
+        boost::container::small_vector<u32, 64> handles;
+        boost::container::small_vector<DescriptorUpdateEntry, 24> entries;
+        boost::container::small_vector<VideoCommon::DeferredStreamUniform, 16> stream_uniforms;
+        std::vector<UnlendHandleWord> handle_words;
+        std::array<std::vector<u32>, NUM_STAGES> handle_program_values;
+        std::array<std::vector<u16>, NUM_STAGES> handle_program_views;
+        std::array<std::vector<u16>, NUM_STAGES> handle_program_samplers;
+        u64 inline_ring_end{};
+        VideoCommon::CommandArena commands;
+    };
+
+    [[nodiscard]] bool CanUnlend() const noexcept {
+        return IsBuilt() && !IsRejected() && !unlend_texel_buffers &&
+               depth_feedback == VideoCommon::DepthFeedback::None;
     }
+
+    void ConfigureBack(bool is_indexed, bool delta, bool capture_draw_delta, BackHalf& half,
+                       GuestDescriptorQueue& capture);
+    bool ConfigureRender(BackHalf& half, Tegra::Engines::Maxwell3D& view, bool is_indexed,
+                         bool delta, bool capture_draw_delta);
+
+    bool Configure(bool is_indexed, bool use_generated_indices,
+                   std::optional<PreparedBinding>* deferred = nullptr) {
+        return !IsRejected() &&
+               configure_func(this, is_indexed, use_generated_indices, deferred);
+    }
+
+    void RecordPreparedBinding(PreparedBinding& binding);
 
     [[nodiscard]] GraphicsPipeline* Next(const GraphicsPipelineCacheKey& current_key) noexcept;
 
@@ -299,12 +393,35 @@ public:
         return handle_constant_buffers;
     }
 
+    [[nodiscard]] u8 StagesPresentMask() const noexcept {
+        return stages_present_mask;
+    }
+
+    [[nodiscard]] u8 SsboStagesMask() const noexcept {
+        return ssbo_stages_mask;
+    }
+
+    [[nodiscard]] u8 HandleCbufStagesMask() const noexcept {
+        return handle_cbuf_stages_mask;
+    }
+
+    [[nodiscard]] u8 HandleSsboStagesMask() const noexcept {
+        return handle_ssbo_stages_mask;
+    }
+
     bool ValidateDeltaHandles(Tegra::Engines::Maxwell3D& engine, Tegra::MemoryManager& memory);
     [[nodiscard]] bool DeltaHandleWordsValidated() const noexcept {
         return delta_handle_words_ready;
     }
+    [[nodiscard]] bool HasPendingHandleRefresh() const noexcept {
+        return !delta_handle_refresh.empty() || !delta_program_refresh.empty();
+    }
+    bool ApplyDeltaHandleRefresh();
+    [[nodiscard]] bool CanReuseOwnDeltaState(u32* reject = nullptr) noexcept;
+    [[nodiscard]] bool DeltaImagesCurrent() noexcept;
 
-    bool ConfigureDelta(bool is_indexed);
+    bool TakeDeltaStateFrom(const GraphicsPipeline& other);
+    bool ConfigureDelta(bool is_indexed, std::optional<PreparedBinding>* deferred = nullptr);
 
     void CaptureNextDelta(bool verify) noexcept {
         capture_delta = true;
@@ -345,8 +462,9 @@ public:
 
     template <typename Spec>
     static auto MakeConfigureSpecFunc() {
-        return [](GraphicsPipeline* pl, bool is_indexed, bool use_generated_indices) {
-            return pl->ConfigureImpl<Spec>(is_indexed, use_generated_indices);
+        return [](GraphicsPipeline* pl, bool is_indexed, bool use_generated_indices,
+                  std::optional<PreparedBinding>* deferred) {
+            return pl->ConfigureImpl<Spec>(is_indexed, use_generated_indices, deferred);
         };
     }
 
@@ -359,10 +477,17 @@ private:
     void RunBuild();
 
     template <typename Spec>
-    bool ConfigureImpl(bool is_indexed, bool use_generated_indices);
+    bool ConfigureImpl(bool is_indexed, bool use_generated_indices,
+                       std::optional<PreparedBinding>* deferred);
 
     bool ConfigureDraw(const RescalingPushConstant& rescaling,
-                       const RenderAreaPushConstant& render_are, bool is_indexed);
+                       const RenderAreaPushConstant& render_are, bool is_indexed,
+                       std::optional<PreparedBinding>* deferred,
+                       Tegra::Engines::Maxwell3D* engine_override = nullptr,
+                       PendingDeferredUniforms* pending_deferred = nullptr);
+
+    void RecordBinding(const PreparedBinding& binding,
+                       const DescriptorUpdateEntry* descriptor_data);
 
     bool BindSeparateSet(const SeparateArrayRefs& refs);
 
@@ -373,7 +498,7 @@ private:
     void Validate();
 
     const GraphicsPipelineCacheKey key;
-    const size_t transition_hash{key.Hash()};
+    const size_t transition_hash{key.QuickHash()};
     Tegra::Engines::Maxwell3D* maxwell3d;
     Tegra::MemoryManager* gpu_memory;
     const Device& device;
@@ -384,7 +509,7 @@ private:
     GuestDescriptorQueue& guest_descriptor_queue;
     DescriptorBufferRing& descriptor_buffer_ring;
 
-    bool (*configure_func)(GraphicsPipeline*, bool, bool){};
+    bool (*configure_func)(GraphicsPipeline*, bool, bool, std::optional<PreparedBinding>*){};
 
     std::vector<GraphicsPipelineCacheKey> transition_keys;
     std::vector<GraphicsPipeline*> transitions;
@@ -412,7 +537,7 @@ private:
     VideoCommon::DepthFeedback depth_feedback{};
     std::array<std::vector<VideoCommon::TextureHandleCache>, NUM_STAGES> handle_caches;
     VideoCommon::SampledBindingMemo sampled_bindings;
-    bool direct_sampled_bindings{};
+    bool sampled_bindings_eligible{};
     u8 sampled_binding_misses{};
     std::array<u32, 5> enabled_uniform_buffer_masks{};
     VideoCommon::UniformBufferSizes uniform_buffer_sizes{};
@@ -428,6 +553,9 @@ private:
     u32 color_output_mask{};
     bool writes_storage{};
     bool writes_images{};
+    bool may_write_memory{};
+    bool stores_viewport_index{};
+    bool unlend_texel_buffers{};
 
     DeltaBlocker delta_blocker{};
     bool delta_views_valid{};
@@ -436,19 +564,56 @@ private:
     bool delta_mismatch{};
     std::array<bool, NUM_STAGES> configured_stages{};
     std::array<u32, NUM_STAGES> handle_constant_buffers{};
+    u8 stages_present_mask{};
+    u8 ssbo_stages_mask{};
+    u8 handle_cbuf_stages_mask{};
+    u8 handle_ssbo_stages_mask{};
+    static constexpr u16 InvalidDeltaHandleSlot = ~u16{0};
+    static constexpr size_t MaxDeltaHandleRefresh = 32;
     struct DeltaHandleWord {
         const u8* ptr;
+        GPUVAddr address;
         u32 value;
+        u16 view_index;
+        u16 sampler_index;
     };
     std::vector<DeltaHandleWord> delta_handle_words;
+    std::vector<DeltaHandleWord> built_handle_words;
+    std::vector<u16> delta_handle_refresh;
     std::array<std::vector<u32>, NUM_STAGES> delta_handle_programs;
     std::array<std::vector<u32>, NUM_STAGES> delta_handle_program_values;
+    std::array<std::vector<u16>, NUM_STAGES> delta_handle_program_views;
+    std::array<std::vector<u16>, NUM_STAGES> delta_handle_program_samplers;
+    struct PendingHandleProgramRefresh {
+        u32 value{};
+        u16 view_index{};
+        u16 sampler_index{};
+        u16 stage{};
+        u16 program{};
+    };
+    std::vector<PendingHandleProgramRefresh> delta_program_refresh;
     bool delta_handle_words_ready{};
+    bool delta_via_header_index{};
+    bool delta_blacklist_images{};
     u64 delta_handle_shim{};
+    struct DeltaValidity {
+        u64 map_serial{};
+        u64 syncpoint_shim{};
+        u64 removal_serial{};
+        u64 scale_epoch{};
+        const void* sampler_table{};
+        u64 sampler_changes{};
+        const void* image_table{};
+        u64 image_changes{};
+    };
+    [[nodiscard]] bool DeltaViewsExist() noexcept;
+    DeltaValidity delta_validity{};
     std::vector<VideoCommon::ImageViewInOut> delta_views;
-    std::vector<VideoCommon::SamplerId> delta_samplers;
     std::vector<VideoCommon::ImageViewInOut> delta_draw_views;
+    std::vector<u64> delta_view_serials;
+    std::vector<VideoCommon::SamplerId> delta_samplers;
     bool has_render_area_push_constants{};
+    u32 loaded_generics{~0u};
 
     std::shared_ptr<const PipelineLayouts> layouts;
     VkDescriptorSetLayout descriptor_set_layout{};

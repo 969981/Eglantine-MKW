@@ -30,6 +30,7 @@
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/switches.h"
 #include <ranges>
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/exception.h"
@@ -59,7 +60,7 @@ void SetNativeGeometryAllowed(bool allowed) {
 
 bool NativeGeometryAllowed() {
     static const int forced = [] {
-        const char* value = std::getenv("EDEN_NX2_EXPERIMENTAL_GEOMETRY");
+        const char* value = Common::Switch::Get("EDEN_NX2_EXPERIMENTAL_GEOMETRY");
         if (value == nullptr) {
             return -1;
         }
@@ -84,6 +85,35 @@ u64 NativeShaderHash(std::span<const u64> code) {
     return Common::CityHash64(reinterpret_cast<const char*>(code.data()),
                               code.size() * sizeof(u64)) ^
            0x4f554e4345000002ULL;
+}
+
+Shader::Ampere::ProgramAnalysis AnalyzeNativeShader(
+    std::span<const Shader::Ampere::Instruction> code, Shader::Ampere::LoweringOptions& options,
+    bool allow_cooperative_hmma) {
+    using namespace Shader::Ampere;
+    auto original = AnalyzeProgram(code, options);
+    if (original || !allow_cooperative_hmma || options.tensor || options.compact_tensor) {
+        return original;
+    }
+    const size_t index = original.error_offset / sizeof(Instruction);
+    if (index >= code.size() || Sm86::OpcodeOf(code[index]) != Sm86::Opcode::HMMA) {
+        return original;
+    }
+    auto compact = options;
+    compact.tensor = true;
+    compact.compact_tensor = true;
+    auto retry = AnalyzeProgram(code, compact);
+    const auto supported = [](const Instruction& insn) {
+        if (Sm86::OpcodeOf(insn) != Sm86::Opcode::HMMA || Sm86::GuardPred(insn) == 15) {
+            return true;
+        }
+        return Sm86::GuardPred(insn) == 7 && insn.Bits(75, 2) == 1;
+    };
+    if (!retry || !std::ranges::all_of(code.first(retry.instruction_count), supported)) {
+        return original;
+    }
+    options = compact;
+    return retry;
 }
 
 std::vector<u64> LayOutLoweredNativeCode(std::span<const u64> header,
@@ -622,7 +652,7 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(u32
             break;
         }
         if (status == Shader::Ampere::ProgramCaptureState::Result::InvalidTarget) {
-            if (const char* dir = std::getenv("EDEN_NX2_SHADER_DUMP")) {
+            if (const char* dir = Common::Switch::Get("EDEN_NX2_SHADER_DUMP")) {
                 const auto path = fmt::format("{}/rejected-{:x}.bin", dir, program_base + native_header_size);
                 if (std::FILE* file = std::fopen(path.c_str(), "wb")) {
                     std::fwrite(native.data(), sizeof(Instruction), std::min<size_t>(native.size(), 4096), file);
@@ -642,16 +672,16 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(u32
                                     : stage == Shader::Stage::TessellationEval
                                         ? TessellationStage::Evaluation
                                         : TessellationStage::None;
-    const Shader::Ampere::LoweringOptions opts{
+    Shader::Ampere::LoweringOptions opts{
         .geometry = geometry,
         .tensor = native_tensor,
         .compact_tensor = native_compact_tensor,
         .native_code_address = program_base + native_header_size,
         .tessellation_stage = tessellation_stage,
     };
-    auto analysis = Shader::Ampere::AnalyzeProgram(native, opts);
+    auto analysis = AnalyzeNativeShader(native, opts, native_cooperative_hmma);
     if (static const std::string reject_list = [] {
-            const char* text = std::getenv("EDEN_NX2_REJECT");
+            const char* text = Common::Switch::Get("EDEN_NX2_REJECT");
             return text ? "," + std::string{text} + "," : std::string{};
         }();
         !reject_list.empty() &&
@@ -662,7 +692,7 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(u32
         VideoCommon::Nx2Diag::Diagnostics::Get().RegisterProgram(
             program_base, Shader::Ampere::NativeProgramKey(native));
     }
-    if (static const char* const dump_directory = std::getenv("EDEN_NX2_SHADER_DUMP");
+    if (static const char* const dump_directory = Common::Switch::Get("EDEN_NX2_SHADER_DUMP");
         dump_directory != nullptr) {
         const auto folder = std::filesystem::path{dump_directory};
         const auto path = folder / fmt::format("{:016x}-{}-{:x}.bin", Shader::Ampere::NativeProgramKey(native),
@@ -688,7 +718,7 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(u32
     auto result = std::make_shared<LoweredNativeCode>();
     result->native_program_key = Shader::Ampere::NativeProgramKey(native);
     static const bool hash_for_indirect_reset = [] {
-        const char* value = std::getenv("EDEN_NX2_RESETFIX");
+        const char* value = Common::Switch::Get("EDEN_NX2_RESETFIX");
         return !value || std::string_view{value} != "0";
     }();
     if (hash_for_indirect_reset) {
@@ -722,7 +752,7 @@ std::shared_ptr<const LoweredNativeCode> GenericEnvironment::LowerNativeCode(u32
     }
     if (static const std::string reject_hashes =
             [] {
-                const char* text = std::getenv("EDEN_NX2_REJECT_HASH");
+                const char* text = Common::Switch::Get("EDEN_NX2_REJECT_HASH");
                 std::string list = text ? "," + std::string{text} + "," : std::string{};
                 std::ranges::transform(list, list.begin(), [](unsigned char c) {
                     return static_cast<char>(std::tolower(c));
@@ -778,7 +808,7 @@ GraphicsEnvironment::GraphicsEnvironment(Tegra::Engines::Maxwell3D& maxwell3d_,
             !mesh_slot && !geometry && !tessellation) {
             throw Shader::RuntimeError("Unsupported native graphics shader stage {}", static_cast<u32>(program));
         }
-        if (std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS")) {
+        if (Common::Switch::Get("EDEN_NATIVE_DRAW_DIAGNOSTICS")) {
             const u32 native_stage = program == Maxwell::ShaderType::Pixel ? 4 : 0;
             const auto& table = maxwell3d->state.shader_stages[native_stage].const_buffers[1];
             if (table.enabled && table.size && table.size <= Tegra::Engines::Maxwell3D::Regs::MaxConstBufferSize) {
@@ -1043,7 +1073,7 @@ GraphicsEnvironment::TexturePoolCheck GraphicsEnvironment::CheckTextureReads(
 
 ComputeEnvironment::ComputeEnvironment(Tegra::Engines::KeplerCompute& kepler_compute_,
                                        Tegra::MemoryManager& gpu_memory_, GPUVAddr program_base_,
-                                       u32 start_address_,
+                                       u32 start_address_, bool cooperative_hmma,
                                        std::shared_ptr<const LoweredNativeCode> lowered_native_)
     : GenericEnvironment{gpu_memory_, program_base_, start_address_}, kepler_compute{
                                                                           &kepler_compute_} {
@@ -1059,6 +1089,7 @@ ComputeEnvironment::ComputeEnvironment(Tegra::Engines::KeplerCompute& kepler_com
         is_proprietary_driver = true;
         native_tensor = kepler_compute->EmulatesNativeTensorPrograms();
         native_compact_tensor = kepler_compute->UsesCompactTensorPrograms();
+        native_cooperative_hmma = cooperative_hmma && !kepler_compute->IsDlssDispatch();
         InitializeNativeCode(std::move(lowered_native_), 0);
         start_address = sizeof(sph);
     }
@@ -1285,7 +1316,7 @@ u32 FileEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
         if (guess) {
             return cbuf_index == 0 ? guess->cbuf_bank0 : guess->cbuf_other;
         }
-        throw Shader::LogicError("Uncached read texture type");
+        throw Shader::LogicError("Uncached constant buffer value");
     }
     return it->second;
 }

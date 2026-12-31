@@ -4,14 +4,11 @@
 // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <chrono>
-
 #include "audio_core/adsp/adsp.h"
 #include "audio_core/audio_core.h"
 #include "audio_core/renderer/system_manager.h"
 #include "common/thread.h"
 #include "core/core.h"
-#include "core/core_timing.h"
 
 namespace AudioCore::Renderer {
 

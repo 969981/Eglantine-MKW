@@ -9,7 +9,8 @@ namespace Vulkan::Nvn {
 
 [[nodiscard]] constexpr bool FrameGenTypeSupported(Settings::FrameGenType type) {
 #ifdef HAS_LSFG
-    return type == Settings::FrameGenType::Lsfg || type == Settings::FrameGenType::Fsr3;
+    return type == Settings::FrameGenType::Lsfg || type == Settings::FrameGenType::Fsr3 ||
+           type == Settings::FrameGenType::ApexNr;
 #else
     static_cast<void>(type);
     return false;

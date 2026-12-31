@@ -84,6 +84,8 @@ class StateTracker {
     using Maxwell = Tegra::Engines::Maxwell3D::Regs;
 
 public:
+    using DirtyStateFlags = Tegra::Engines::Maxwell3D::DirtyState::Flags;
+
     explicit StateTracker();
 
     void InvalidateCommandBufferState() {
@@ -318,6 +320,12 @@ public:
 
     void ClearChannel() {
         flags = &default_flags;
+    }
+
+    DirtyStateFlags* SwapFlags(DirtyStateFlags* new_flags) {
+        auto* const old = flags;
+        flags = new_flags;
+        return old;
     }
 
     void InvalidateState();

@@ -31,6 +31,7 @@
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/switches.h"
 #include "common/diag_request.h"
 #include "common/thread.h"
 #include "common/thread_worker.h"
@@ -38,6 +39,8 @@
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/program_header.h"
+#include "shader_recompiler/ray_traversal.h"
+#include "video_core/buffer_cache/raw_coverage.h"
 #include "video_core/nvn/shader/nvn_driver_layout.h"
 #include "video_core/nvn/state_layouts.h"
 #include "video_core/nx2_knobs.h"
@@ -50,6 +53,7 @@
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_impl.h"
 #include "video_core/renderer_vulkan/legends_za_padding.h"
 #include "video_core/shader_environment.h"
+#include "video_core/spirv_inline_control.h"
 #include "video_core/shader_notify.h"
 
 namespace Vulkan::Nvn {
@@ -87,6 +91,10 @@ u64 HashProgramStage(std::span<const u8> control, std::span<const u8> code) {
         }
         control_hash = Common::CityHash64WithSeed(reinterpret_cast<const char*>(layout.data()),
                                                   layout.size(), control_hash);
+        if (control.size() >= VC::ComputeControlBytes && control[0xb7] != 0) {
+            control_hash = Common::CityHash64WithSeed(
+                reinterpret_cast<const char*>(&control[0xb7]), 1, control_hash);
+        }
     }
     const u64 hash = Common::CityHash64WithSeed(reinterpret_cast<const char*>(code.data()),
                                                 code.size(), control_hash);
@@ -184,11 +192,18 @@ std::string MeshLimitExceeded(const Device& device, const Shader::IR::Program& p
     if (!task && program.stage != Shader::Stage::Mesh) {
         return {};
     }
+    const u32 threads = program.workgroup_size[0];
     if (!device.IsExtMeshShaderSupported()) {
-        return "task/mesh programs need VK_EXT_mesh_shader with task and mesh shaders";
+        const auto& limits = device.GetPhysical().GetProperties().limits;
+        const u32 max_threads =
+            (std::min)(limits.maxComputeWorkGroupInvocations, limits.maxComputeWorkGroupSize[0]);
+        if (threads > max_threads) {
+            return fmt::format("{} emulation compute workgroup of {} threads exceeds device's {}",
+                               task ? "task" : "mesh", threads, max_threads);
+        }
+        return {};
     }
     const VkPhysicalDeviceMeshShaderPropertiesEXT& limits = device.MeshShaderProperties();
-    const u32 threads = program.workgroup_size[0];
     const u32 payload = program.mesh.payload_words * static_cast<u32>(sizeof(u32));
     if (payload > limits.maxTaskPayloadSize) {
         return fmt::format("task payload of {} bytes exceeds maxTaskPayloadSize {}", payload,
@@ -247,6 +262,7 @@ ByteBuffer RuntimeKey(u32 nvn_stage, const Shader::RuntimeInfo& info,
     }
     buf.Add(info.convert_depth_mode);
     buf.Add(info.force_early_z);
+    buf.Add(info.alpha_to_coverage);
     buf.Add(static_cast<u32>(info.tess_primitive));
     buf.Add(static_cast<u32>(info.tess_spacing));
     buf.Add(info.tess_clockwise);
@@ -265,6 +281,14 @@ ByteBuffer RuntimeKey(u32 nvn_stage, const Shader::RuntimeInfo& info,
     }
     buf.Add(info.dual_source_blend);
     buf.Add(info.strict_fp_contraction);
+    if (info.mesh_as_compute) {
+        buf.Add(info.mesh_as_compute);
+        buf.Add(info.mesh_output_binding);
+        buf.Add(info.mesh_task_payload_binding);
+        buf.Add(info.mesh_task_offsets_binding);
+        buf.Add(info.mesh_task_args_binding);
+        buf.Add(info.mesh_task_payload_stride);
+    }
     return buf;
 }
 
@@ -291,14 +315,13 @@ u64 HashProfile(const Shader::Profile& profile, const Shader::HostTranslateInfo&
     buf.Add(profile.min_ssbo_alignment);
     buf.Add(profile.max_user_clip_distances);
     buf.Add(profile.support_raw_global_memory);
-    if (profile.support_cooperative_hmma) {
-        buf.Add(profile.support_cooperative_hmma);
-    }
-    if (profile.mesh_global_load_output_parameters) {
-        buf.Add(profile.mesh_global_load_output_parameters);
-    }
+    buf.Add(profile.support_cooperative_hmma);
+    buf.Add(profile.support_ray_query);
+    buf.Add(profile.mesh_global_load_output_parameters);
+    buf.Add(profile.has_broken_mesh_user_sgprs);
     buf.Add(Shader::Profile::RAW_GLOBAL_TABLE_ADDRESS_OFFSET);
     buf.Add(Shader::Profile::RAW_GLOBAL_TABLE_ENTRY_SIZE);
+    buf.Add(host.nvn_bindless_table);
     buf.Add(host.nvn_raw_global_memory);
     constexpr bool alpha_reference_in_driver_bank = true;
     buf.Add(alpha_reference_in_driver_bank);
@@ -505,6 +528,7 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
       host_info{MakeHostInfo(device_, profile)} {
     if (options.raw_miss_reporting && profile.support_raw_global_memory) {
         host_info.raw_coverage = true;
+        host_info.raw_miss_sampling = !VideoCommon::RawCoverageEnabled();
     }
     try_generation_at_init = Common::DiagRequest::TrySwitchGeneration();
     const VkPhysicalDeviceProperties props = device.GetPhysical().GetProperties();
@@ -565,6 +589,7 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
     TranslationSwitches switches = CurrentTranslationSwitches();
     if (options.raw_miss_reporting && profile.support_raw_global_memory) {
         switches.raw_coverage = true;
+        switches.raw_miss_sampling = host_info.raw_miss_sampling;
     }
     switches.tensor_lowering = static_cast<u8>(tensor_lowering);
     disk_header.translation_key = Disk::MakeTranslationKey({
@@ -665,18 +690,19 @@ PipelineCache::Impl::Impl(const Device& device_, PipelineCacheOptions options_)
             part_workers.reset(new Common::ThreadWorker(part_threads, "NvnPipelineParts"));
             optimize_workers.reset(new Common::ThreadWorker(optimize_threads, "NvnPipelineOptimize",
                                                             {}, Common::ThreadPlacement::Background));
-            warm_worker_limit = std::clamp<size_t>(hardware_threads / 4, 1, 4);
-            light_warm_worker_limit = std::clamp<size_t>(hardware_threads / 2, 1, 8);
-            loading_warm_worker_limit = std::clamp<size_t>(hardware_threads * 3 / 4, 1, 12);
-            warm_workers.reset(new Common::ThreadWorker(loading_warm_worker_limit,
+            warm_limits = ProgramWarmup::WorkerLimits::ForDevice(hardware_threads,
+                                                                 device.IsNvidia(), options);
+            warm_workers.reset(new Common::ThreadWorker(warm_limits.loading,
                                                         "NvnPipelineWarm", {},
                                                         Common::ThreadPlacement::Background));
-            prompt_threads = warm_worker_limit > 2 ? 2 : 1;
+            prompt_threads = warm_limits.play > 2 ? 2 : 1;
             prompt_workers.reset(new Common::ThreadWorker(prompt_threads, "NvnComputePrompt"));
             StartLibraryPrograms();
-            LOG_INFO(Render_Vulkan, "[nvn] program warmup workers: {}, {} in light frames, {} while "
-                     "loading",
-                     warm_worker_limit, light_warm_worker_limit, loading_warm_worker_limit);
+            LOG_INFO(Render_Vulkan, "[nvn] program warmup workers: up to {} in play, {} in light "
+                     "frames, {} while loading{}",
+                     warm_limits.ForFrame(false, false, false), warm_limits.light,
+                     warm_limits.loading,
+                     warm_limits.defer_guesses ? " (paused while all requests hit the cache)" : "");
             LOG_INFO(Render_Vulkan,
                      "[nvn] nvn_pipeline_library on: graphics pipelines are fast-linked from "
                      "pipeline libraries when a draw needs them (cull, depth and stencil state {}), "
@@ -797,11 +823,16 @@ void PipelineCache::Impl::ClearShaders() {
         warmup_inbox.Clear();
         program_warmup = ProgramWarmup{feed_missing_inputs};
         warmup_ready = false;
+        warm_attempts.store(0, std::memory_order_relaxed);
     }
     library_cache = std::move(fresh_libraries);
     {
         std::scoped_lock lock{lowered_mutex};
         lowered.clear();
+        preparations.clear();
+        UpdateOldestPreparation();
+        emitted_cache.clear();
+        emitted_cache_bytes = 0;
     }
     {
         std::scoped_lock lock{reject_mutex};
@@ -859,6 +890,47 @@ PipelineCacheStats PipelineCache::Impl::Stats() const {
     {
         std::scoped_lock lock{lowered_mutex};
         stats.lowered_programs = lowered.size();
+        stats.emitted_cache_bytes = emitted_cache_bytes;
+        for (const auto& [hash, job] : lowered) {
+            if (const auto& program = job->result.program; program != nullptr) {
+                stats.lowered_native_bytes += program->native.size() * sizeof(Shader::Ampere::Instruction);
+                stats.lowered_native_bytes += program->branch_targets.size();
+                stats.lowered_native_bytes += program->c1.size() * sizeof(u32);
+            }
+        }
+    }
+    {
+        std::scoped_lock lock{translation_mutex};
+        stats.shader_modules = shader_modules.size();
+        std::unordered_set<const Disk::ShaderRecord*> seen;
+        const auto add_record = [&](const std::shared_ptr<const Disk::ShaderRecord>& record) {
+            if (record == nullptr || !seen.insert(record.get()).second) {
+                return;
+            }
+            stats.shader_record_bytes += sizeof(*record);
+            stats.shader_record_bytes += record->program_constants.capacity() * sizeof(u32);
+            stats.shader_record_bytes += record->spirv.capacity() * sizeof(u32);
+            stats.shader_record_bytes += record->queries.capacity() * sizeof(TextureQuery);
+        };
+        for (const auto& [key, sets] : translations) {
+            stats.translated_sets += sets.size();
+            for (const auto& set : sets) {
+                for (const auto& stage : set->translated.stages) {
+                    add_record(stage.record);
+                }
+            }
+        }
+        for (const auto& [hash, module] : shader_modules) {
+            if (module != nullptr) {
+                add_record(module->source);
+            }
+        }
+    }
+    {
+        size_t size = 0;
+        if (vk_cache && vk_cache.Read(&size, nullptr) == VK_SUCCESS) {
+            stats.driver_cache_bytes = size;
+        }
     }
     return stats;
 }
@@ -879,12 +951,17 @@ LoweredEntry PipelineCache::Impl::GetLowered(const StageProgram& program, u32 nv
     {
         std::scoped_lock lock{lowered_mutex};
         if (const auto it = lowered.find(program.hash); it != lowered.end()) {
+            if (!background && !it->second->requested) {
+                it->second->requested = true;
+                ForgetPreparation(*it->second);
+            }
             if (it->second->result.program) {
                 return it->second->result;
             }
             job = it->second;
         } else {
             job = std::make_shared<Lowering>();
+            job->requested = !background;
             lowered.emplace(program.hash, job);
         }
     }
@@ -894,6 +971,16 @@ LoweredEntry PipelineCache::Impl::GetLowered(const StageProgram& program, u32 nv
         job->result = std::move(entry);
         if (background) {
             ++stat_prepared;
+            const auto& result = job->result;
+            if (!job->requested && result.program && result.program->error.empty() && result.c1) {
+                const auto it = lowered.find(program.hash);
+                if (it != lowered.end() && it->second == job) {
+                    const u64 present = present_counter.load(std::memory_order_relaxed);
+                    job->preparation =
+                        preparations.insert(preparations.end(), {program.hash, present});
+                    UpdateOldestPreparation();
+                }
+            }
         }
     });
     return job->result;
@@ -916,7 +1003,7 @@ LoweredEntry PipelineCache::Impl::LowerProgram(const StageProgram& program, u32 
     if (entry.program && entry.program->error.empty()) {
         entry.c1 = std::shared_ptr<const std::vector<u32>>(entry.program, &entry.program->c1);
         static const bool log_keys = [] {
-            const char* value = std::getenv("EDEN_NX2_NVN_GPU_PROFILE");
+            const char* value = Common::Switch::Get("EDEN_NX2_NVN_GPU_PROFILE");
             return value != nullptr && value[0] != '\0' && value[0] != '0';
         }();
         if (log_keys) {
@@ -968,6 +1055,21 @@ struct PipelineCache::Impl::CachedStage {
     Shader::Backend::Bindings bindings_after;
     StageOutputs outputs;
 };
+
+namespace {
+
+size_t CachedStageBytes(const PipelineCache::Impl::CachedStage& cached) {
+    size_t bytes = sizeof(cached) + cached.runtime.capacity();
+    if (const auto& record = cached.artifact.record; record != nullptr) {
+        bytes += sizeof(*record);
+        bytes += record->program_constants.capacity() * sizeof(u32);
+        bytes += record->spirv.capacity() * sizeof(u32);
+        bytes += record->queries.capacity() * sizeof(TextureQuery);
+    }
+    return bytes;
+}
+
+}
 
 Shader::RuntimeInfo PipelineCache::Impl::MakeRuntimeInfo(
     u32 nvn_stage, const Shader::IR::Program& program, const StageOutputs& previous,
@@ -1026,6 +1128,7 @@ Shader::RuntimeInfo PipelineCache::Impl::MakeRuntimeInfo(
         }
         info.alpha_test_reference = std::bit_cast<float>(ts.alpha_ref_bits);
         info.dual_source_blend = ts.dual_source_blend != 0;
+        info.alpha_to_coverage = ts.alpha_to_coverage != 0;
         for (u32 slot = 0; slot < MAX_COLOR_TARGETS; ++slot) {
             info.color_output_types[slot] =
                 static_cast<Shader::AttributeType>(ts.color_output_types[slot]);
@@ -1107,7 +1210,9 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
                    "enables them)");
             return false;
         }
-        lowered_programs[stage] = GetLowered(source, stage);
+        lowered_programs[stage] = stage == STAGE_COMPUTE && in.library_compute
+                                      ? *in.library_compute
+                                      : GetLowered(source, stage);
         const auto& lowered_program = lowered_programs[stage].program;
         if (!lowered_program || !lowered_program->error.empty()) {
             if (lowered_program && lowered_program->failed_instruction != ~0U) {
@@ -1195,6 +1300,30 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
                               !programs[STAGE_GEOMETRY].is_geometry_passthrough;
     const auto& evaluation = lowered_programs[STAGE_TESS_EVAL].program;
     const auto* tessellation = evaluation ? &evaluation->control.tessellation : nullptr;
+    const bool emulate_mesh =
+        !is_compute && in.programs[STAGE_MESH] != nullptr && !device.IsExtMeshShaderSupported();
+    Shader::Profile guest_warp_profile = translation_profile;
+    if (emulate_mesh) {
+        const Shader::MeshInfo& mesh_info = programs[STAGE_MESH].mesh;
+        auto& emulation = out.mesh_emulation;
+        emulation.has_task = in.programs[STAGE_TASK] != nullptr;
+        emulation.output_binding = Disk::MESH_EMULATION_BASE_BINDING;
+        if (emulation.has_task) {
+            emulation.payload_binding = emulation.output_binding + 1;
+            emulation.offsets_binding = emulation.output_binding + 2;
+            emulation.args_binding = emulation.output_binding + 3;
+            emulation.payload_stride = (std::max)({programs[STAGE_TASK].mesh.payload_words,
+                                                   mesh_info.payload_words, u32{2}});
+        }
+        emulation.block_words = Shader::Backend::SPIRV::MeshEmulationBlockWords(mesh_info);
+        emulation.max_primitives = mesh_info.max_primitives;
+        emulation.primitive_vertices = mesh_info.PrimitiveVertices();
+        emulation.topology = mesh_info.topology;
+        guest_warp_profile.max_subgroup_size = GuestWarpSize;
+        if (translation_profile.support_vote) {
+            guest_warp_profile.warp_size_potentially_larger_than_guest = false;
+        }
+    }
     Shader::Backend::Bindings bindings;
     StageOutputs previous;
     previous.stores.mask.set();
@@ -1205,6 +1334,36 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
             MakeRuntimeInfo(stage, program, previous, in.translation, has_geometry, tessellation,
                             !is_compute && in.programs[STAGE_TASK] != nullptr);
         runtime_info.force_early_z = ForceEarlyFragmentTests(stage, *source.control);
+        const bool emulated_mesh_stage =
+            emulate_mesh && (stage == STAGE_TASK || stage == STAGE_MESH);
+        const std::array<u32, 3> workgroup_size =
+            emulated_mesh_stage ? std::array<u32, 3>{program.workgroup_size[0], 1, 1}
+                                : program.workgroup_size;
+        const Shader::Profile& stage_profile =
+            emulated_mesh_stage && program.info.UsesWarpOps() &&
+                    device.CanRequireGuestWarpForCompute(workgroup_size)
+                ? guest_warp_profile
+                : translation_profile;
+        if (emulated_mesh_stage) {
+            const auto& emulation = out.mesh_emulation;
+            runtime_info.mesh_as_compute = true;
+            runtime_info.mesh_output_binding = emulation.output_binding;
+            if (emulation.has_task) {
+                runtime_info.mesh_task_payload_binding = emulation.payload_binding;
+                runtime_info.mesh_task_offsets_binding = emulation.offsets_binding;
+                runtime_info.mesh_task_args_binding = emulation.args_binding;
+                runtime_info.mesh_task_payload_stride = emulation.payload_stride;
+            }
+            if (stage == STAGE_MESH) {
+                out.mesh_emulation.vertex_spirv = Shader::Backend::SPIRV::EmitMeshEmulationVertex(
+                    translation_profile, program.mesh, emulation.output_binding,
+                    emulation.has_task ? emulation.args_binding : ~0U,
+                    runtime_info.convert_depth_mode && !translation_profile.support_native_ndc,
+                    std::bit_cast<float>(in.translation->point_size_bits));
+            }
+        } else if (emulate_mesh && stage == STAGE_FRAGMENT) {
+            runtime_info.mesh_as_compute = true;
+        }
         auto runtime = RuntimeKey(stage, runtime_info, bindings, in.extra_key, mesh_registers);
         const bool emits_vertices =
             stage == STAGE_GEOMETRY && !(program.is_geometry_passthrough &&
@@ -1256,6 +1415,14 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
 
         VC::DescriptorLayout layout;
         try {
+            if (is_compute && program.info.uses_ray_traversal) {
+                const auto& compute_layout = lowered_programs[stage].program->control.compute;
+                if (compute_layout.end_offset > Shader::RayTraversalTable::Offset ||
+                    compute_layout.acceleration_count > Shader::RayTraversalTable::MaxBindings) {
+                    reject(source.hash, stage, "layout", "ray traversal bindings exceed driver bank");
+                    return false;
+                }
+            }
             const VC::StageInfo info{static_cast<VC::ShaderStage>(stage), program.info,
                                      is_compute ? &lowered_programs[stage].program->control.compute
                                                 : nullptr};
@@ -1297,7 +1464,7 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
             return false;
         }
         if (const auto error =
-                TryEmitSPIRV(translation_profile, runtime_info, program, bindings, spirv)) {
+                TryEmitSPIRV(stage_profile, runtime_info, program, bindings, spirv)) {
             std::string_view kind = "Exception";
             switch (error->kind) {
             case EmitError::Kind::NotImplemented:
@@ -1314,6 +1481,10 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
             }
             reject(source.hash, stage, "emit", fmt::format("{}: {}", kind, error->message));
             return false;
+        }
+        if (device.GetDriverID() != VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
+            (program.stage != Shader::Stage::Task && program.stage != Shader::Stage::Mesh)) {
+            VideoCommon::MarkSharedFunctionsDontInline(spirv, 32, 2);
         }
         if (stage == STAGE_GEOMETRY) {
             const u32 limit = device.GetPhysical().GetProperties().limits.maxGeometryInputComponents;
@@ -1348,6 +1519,12 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
                 std::fwrite(spirv.data(), sizeof(u32), spirv.size(), file);
                 std::fclose(file);
             }
+        }
+        if (emulate_mesh && layout.binding_count > Disk::MESH_EMULATION_BASE_BINDING) {
+            reject(source.hash, stage, "limits",
+                   fmt::format("{} bindings leave no room for the compute mesh fallback",
+                               layout.binding_count));
+            return false;
         }
         if (bindings.unified != layout.binding_count) {
             ++stat_failures;
@@ -1398,8 +1575,8 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
                 }
             }
         }
-        if (is_compute) {
-            record->workgroup_size = program.workgroup_size;
+        if (is_compute || emulated_mesh_stage) {
+            record->workgroup_size = workgroup_size;
             record->shared_memory_size = program.shared_memory_size;
         }
         record->spirv = std::move(spirv);
@@ -1436,14 +1613,28 @@ bool PipelineCache::Impl::Translate(const TranslateInput& in, TranslateOutput& o
             if (stage == STAGE_VERTEX) {
                 cached->outputs = previous;
             }
+            const size_t bytes = CachedStageBytes(*cached);
+            constexpr size_t EmittedCacheBudget = size_t{256} << 20;
             std::scoped_lock lock{lowered_mutex};
             if (const auto it = lowered.find(source.hash); it != lowered.end()) {
                 auto& emitted = it->second->emitted;
+                const std::shared_ptr<const CachedStage> kept = cached;
                 if (emitted.size() < Lowering::MAX_EMITTED) {
-                    emitted.push_back(std::move(cached));
+                    emitted.push_back(kept);
                 } else if (in.purpose != TranslateInput::Purpose::ProgramHint) {
                     std::rotate(emitted.begin(), emitted.begin() + 1, emitted.end());
-                    emitted.back() = std::move(cached);
+                    emitted.back() = kept;
+                }
+                emitted_cache.push_back({source.hash, kept, bytes});
+                emitted_cache_bytes += bytes;
+                while (emitted_cache_bytes > EmittedCacheBudget && !emitted_cache.empty()) {
+                    EmittedCacheEntry old = std::move(emitted_cache.front());
+                    emitted_cache.pop_front();
+                    emitted_cache_bytes =
+                        emitted_cache_bytes > old.bytes ? emitted_cache_bytes - old.bytes : 0;
+                    if (const auto old_it = lowered.find(old.hash); old_it != lowered.end()) {
+                        std::erase(old_it->second->emitted, old.stage);
+                    }
                 }
             }
         }
@@ -1498,11 +1689,11 @@ void PipelineCache::Impl::QueueMovie(const std::shared_ptr<PendingKey>& key,
 }
 
 void PipelineCache::Impl::QueueHelper(Common::UniqueFunction<void> work) {
-    async_helpers->QueueWork([this, work = std::move(work)]() mutable {
+    async_helpers->QueueWork([task = std::move(work)]() mutable {
         Common::RaisableThread thread;
         thread.Raise(Common::ThreadPriority::Normal);
         SCOPE_EXIT { thread.Restore(); };
-        work();
+        task();
     });
 }
 
@@ -2177,6 +2368,7 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::CompileGraphics(
             return stage.hash == 0 || (stage.control != nullptr && stage.code != nullptr);
         });
         if (!GplEnabled() || !complete ||
+            (request.stages[STAGE_MESH].hash != 0 && !device.IsExtMeshShaderSupported()) ||
             (request.stages[STAGE_VERTEX].hash == 0 && request.stages[STAGE_MESH].hash == 0)) {
             return nullptr;
         }
@@ -2215,8 +2407,10 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::CompileGraphics(
     TranslationKey translation_key;
     TranslateOutput fresh;
     bool reused = false;
+    const bool emulate_mesh =
+        request.stages[STAGE_MESH].hash != 0 && !device.IsExtMeshShaderSupported();
     const auto translate_start = std::chrono::steady_clock::now();
-    if (GplEnabled()) {
+    if (GplEnabled() && !emulate_mesh) {
         translation_key.hashes = key.hashes;
         translation_key.state = translation_state;
         translation_key.try_switch_hash = key.try_switch_hash;
@@ -2262,7 +2456,8 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::CompileGraphics(
                           : ready->probe   ? Assembly::ProbeReady
                                            : Assembly::LinkReady;
     auto pipeline = AssembleGraphics(request.state, request.targets, stages, gpl_set, mode,
-                                     ready != nullptr ? &ready->missing_parts : nullptr);
+                                     ready != nullptr ? &ready->missing_parts : nullptr,
+                                     emulate_mesh ? &fresh.mesh_emulation : nullptr);
     const auto create_end = std::chrono::steady_clock::now();
     if (ready != nullptr) {
         ready->parts_ready = pipeline != nullptr;
@@ -2320,7 +2515,7 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::CompileGraphics(
     NoteCompileTime(fmt::format("{} vs {:016x} fs {:016x}", compile_kind, key.hashes[0],
                                 key.hashes[STAGE_FRAGMENT]),
                     key.hash, start, create_start - translate_start, create_end - create_start);
-    if (DiskEnabled()) {
+    if (DiskEnabled() && (!emulate_mesh || key.try_switch_hash == 0)) {
         Disk::GraphicsPipelineRecord record;
         for (u32 stage = 0; stage < GRAPHICS_STAGE_COUNT; ++stage) {
             if (stages[stage] != nullptr) {
@@ -2332,6 +2527,9 @@ std::shared_ptr<GraphicsPipeline> PipelineCache::Impl::CompileGraphics(
         record.targets = request.targets;
         record.push_constant_size = pipeline->push_constant_size;
         record.viewport_count = pipeline->viewport_count;
+        if (emulate_mesh) {
+            record.emulated_mesh = std::move(fresh.mesh_emulation);
+        }
         PostGraphicsRecord(record);
         ++new_since_vk_write;
         MaybeWriteVkCache();
@@ -2766,6 +2964,10 @@ VkRenderPass PipelineCache::GetRenderPass(const RenderPassKey& key, bool read_on
 
 const Shader::Profile& PipelineCache::Profile() const noexcept {
     return impl->profile;
+}
+
+const MeshEmulationHelpers* PipelineCache::GetMeshEmulationHelpers() {
+    return impl->GetMeshEmulationHelpers();
 }
 
 VertexInputMode PipelineCache::VertexInput() const noexcept {

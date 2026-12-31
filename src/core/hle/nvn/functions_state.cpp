@@ -137,6 +137,21 @@ constexpr std::array<u32, 12> BlendEnableCode{
     Thunk::Brk0,
 };
 
+constexpr auto AttribDefaultsCode = Thunk::LeafWords(Thunk::StoreField<u32, 0, 31>);
+constexpr std::array<u32, 8> AttribFormatCode{
+    Load32,
+    InsertField(1, VertexAttribState::Format_SHIFT, VertexAttribState::Format_WIDTH),
+    InsertField(2, VertexAttribState::Offset_SHIFT, VertexAttribState::Offset_WIDTH),
+    Store32, Return, Thunk::Brk0, Thunk::Brk0, Thunk::Brk0,
+};
+constexpr auto AttribStreamCode =
+    SetField32(VertexAttribState::StreamIndex_SHIFT, VertexAttribState::StreamIndex_WIDTH);
+constexpr auto StreamDefaultsCode = Thunk::LeafWords(Thunk::StoreField<u64, 0, 31>);
+constexpr auto StreamStrideCode =
+    Thunk::LeafWords(Thunk::StoreField<u32, VERTEX_STREAM_STATE_STRIDE_OFFSET, 1>);
+constexpr auto StreamDivisorCode =
+    Thunk::LeafWords(Thunk::StoreField<u32, VERTEX_STREAM_STATE_DIVISOR_OFFSET, 1>);
+
 constexpr std::array<u32, 20> ChannelMaskCode{
     0xB9400009,
     0x531E742A,
@@ -839,15 +854,21 @@ void RegisterStateFunctions(Registry& registry) {
     NVN_HLE(registry, nvnDepthStencilStateGetStencilFunc);
     NVN_HLE(registry, nvnDepthStencilStateGetStencilOp);
 
-    NVN_HLE(registry, nvnVertexAttribStateSetDefaults);
-    NVN_HLE(registry, nvnVertexAttribStateSetFormat);
-    NVN_HLE(registry, nvnVertexAttribStateSetStreamIndex);
+    registry.AddGuest<&nvnVertexAttribStateSetDefaults, AttribDefaultsCode>(
+        "nvnVertexAttribStateSetDefaults");
+    registry.AddGuest<&nvnVertexAttribStateSetFormat, AttribFormatCode>(
+        "nvnVertexAttribStateSetFormat");
+    registry.AddGuest<&nvnVertexAttribStateSetStreamIndex, AttribStreamCode>(
+        "nvnVertexAttribStateSetStreamIndex");
     NVN_HLE(registry, nvnVertexAttribStateGetFormat);
     NVN_HLE(registry, nvnVertexAttribStateGetStreamIndex);
 
-    NVN_HLE(registry, nvnVertexStreamStateSetDefaults);
-    NVN_HLE(registry, nvnVertexStreamStateSetStride);
-    NVN_HLE(registry, nvnVertexStreamStateSetDivisor);
+    registry.AddGuest<&nvnVertexStreamStateSetDefaults, StreamDefaultsCode>(
+        "nvnVertexStreamStateSetDefaults");
+    registry.AddGuest<&nvnVertexStreamStateSetStride, StreamStrideCode>(
+        "nvnVertexStreamStateSetStride");
+    registry.AddGuest<&nvnVertexStreamStateSetDivisor, StreamDivisorCode>(
+        "nvnVertexStreamStateSetDivisor");
     NVN_HLE(registry, nvnVertexStreamStateGetStride);
     NVN_HLE(registry, nvnVertexStreamStateGetDivisor);
 }

@@ -581,3 +581,7 @@ OPCODE(DPdxFine,                                            F32,            F32,
 OPCODE(DPdyFine,                                            F32,            F32,                                                                            )
 OPCODE(DPdxCoarse,                                          F32,            F32,                                                                            )
 OPCODE(DPdyCoarse,                                          F32,            F32,                                                                            )
+
+OPCODE(SetRayTraversalWord,                                 Void,           U32,            U32,                                                            )
+OPCODE(GetRayTraversalWord,                                 U32,            U32,                                                                            )
+OPCODE(RunRayTraversal,                                     Void,           U32,                                                                            )

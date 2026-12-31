@@ -14,6 +14,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -53,6 +54,7 @@ constexpr u32 VK_CACHE_VERSION = VideoCommon::NVN_DRIVER_CACHE_VERSION;
 constexpr auto VK_CACHE_MAGIC = VideoCommon::NVN_DRIVER_CACHE_MAGIC;
 constexpr size_t MAX_CACHE_FILES = 6;
 constexpr size_t MAX_WARMED_SHADER_SETS = 1024;
+constexpr size_t MAX_WARMED_PROGRAM_SETS = 512;
 constexpr const char* VK_CACHE_FILE_NAME = VideoCommon::NVN_DRIVER_CACHE_FILE_NAME.data();
 
 constexpr std::array<u32, 7> PIPELINE_ORDER{6, 7, 0, 3, 4, 2, 1};
@@ -382,15 +384,18 @@ struct PipelineCache::Impl {
     struct TranslateInput {
         enum class Purpose { Demand, Prefetch, ProgramHint };
         Purpose purpose{Purpose::Demand};
+        const LoweredEntry* library_compute{};
         std::array<const StageProgram*, STAGE_COUNT> programs{};
         const TranslationState* translation{};
         const TextureOracle* oracle{};
         const VC::NvnEnvironmentOptions* environment{};
         u64 extra_key{};
     };
+    using EmulatedMeshArtifact = Disk::EmulatedMeshArtifact;
     struct TranslateOutput {
         std::array<StageArtifact, STAGE_COUNT> stages;
         VC::ComputeDriverLayout compute_layout;
+        EmulatedMeshArtifact mesh_emulation;
         std::array<std::string, STAGE_COUNT> ir;
         std::array<std::array<u32, LOG_MAX_CBUFS>, STAGE_COUNT> cbuf_used{};
         u32 cbuf_known{};
@@ -407,7 +412,8 @@ struct PipelineCache::Impl {
 
     bool CanUsePush(u32 descriptor_count) const;
     std::shared_ptr<const SharedPipelineLayout> CreateLayoutObjects(
-        const VC::DescriptorLayout& descriptors, bool is_compute, VkShaderStageFlags push_stages);
+        const VC::DescriptorLayout& descriptors, bool is_compute, VkShaderStageFlags push_stages,
+        const EmulatedMeshArtifact* emulated_mesh = nullptr);
     VC::DescriptorLayout MergeLayouts(std::span<const StageArtifact* const> stages);
     struct ShaderSet;
     enum class Assembly { Live, Preload, WarmParts, LinkReady, ProbeReady };
@@ -423,7 +429,8 @@ struct PipelineCache::Impl {
         const GraphicsFixedState& state, const RenderPassKey& targets,
         const std::array<const StageArtifact*, GRAPHICS_STAGE_COUNT>& stages,
         const std::shared_ptr<ShaderSet>& gpl_set = {}, Assembly mode = Assembly::Live,
-        u32* missing_parts = nullptr);
+        u32* missing_parts = nullptr, const EmulatedMeshArtifact* emulated_mesh = nullptr);
+    const MeshEmulationHelpers* GetMeshEmulationHelpers();
     std::shared_ptr<ComputePipeline> AssembleCompute(const StageArtifact& stage,
                                                      const VC::ComputeDriverLayout& layout,
                                                      bool wait_for_other = true);
@@ -481,7 +488,8 @@ struct PipelineCache::Impl {
         return library_cache != nullptr;
     }
     [[nodiscard]] bool LinkPreload() const noexcept {
-        return GplEnabled() && !has_driver_blob && options.gpl_optimize_after_presents != 0;
+        return GplEnabled() && ShouldLinkPreload(device.GetDriverID(), has_driver_blob,
+                                                options.gpl_optimize_after_presents);
     }
     std::shared_ptr<ShaderSet> SavedShaderSet(
         const TranslationKey& key, const std::array<StageArtifact, GRAPHICS_STAGE_COUNT>& artifacts);
@@ -522,11 +530,13 @@ struct PipelineCache::Impl {
                        const GraphicsFixedState& state, const RenderPassKey& targets);
     void ObserveProgram(const GraphicsRequest& request);
     [[nodiscard]] bool WarmupMustYield() const;
+    [[nodiscard]] bool WarmupBudgetExhausted() const;
     [[nodiscard]] size_t WarmWorkerLimit() const;
     [[nodiscard]] bool DrawPipelinesMissing() const;
     [[nodiscard]] bool MayOptimize(std::chrono::steady_clock::time_point requested) const;
     void WarmCompute(const ProgramWarmup::ComputeWork& work);
-    [[nodiscard]] std::optional<Disk::ContentId> CompileComputeAhead(const StageProgram& program);
+    [[nodiscard]] std::optional<Disk::ContentId> CompileComputeAhead(
+        const StageProgram& program, bool from_library = false);
     void StartLibraryPrograms();
     void ReadLibraryPrograms();
     void CompileLibraryPrograms(size_t index);
@@ -683,7 +693,8 @@ struct PipelineCache::Impl {
         const std::unordered_map<Disk::ContentId, StageArtifact, Disk::ContentIdHash>& shaders);
     void BuildSavedGraphics(const GraphicsKey& key,
                             const std::array<StageArtifact, GRAPHICS_STAGE_COUNT>& artifacts,
-                            bool persist_derived);
+                            bool persist_derived,
+                            const EmulatedMeshArtifact* emulated_mesh);
     void BuildSavedCompute(const ComputeKey& key, const StageArtifact& artifact,
                            const VC::ComputeDriverLayout& layout, bool persist_derived);
     void WaitPending(const std::shared_ptr<PendingKey>& pending);
@@ -752,13 +763,36 @@ struct PipelineCache::Impl {
     std::unordered_map<u64, std::string> rejected_stages;
 
     mutable std::mutex lowered_mutex;
+    struct Preparation {
+        u64 hash;
+        u64 present;
+    };
+    using Preparations = std::list<Preparation>;
     struct Lowering {
+        std::optional<Preparations::iterator> preparation;
         std::once_flag once;
+        bool requested{};
         LoweredEntry result;
         static constexpr size_t MAX_EMITTED = 4;
         std::vector<std::shared_ptr<const CachedStage>> emitted;
     };
+    struct EmittedCacheEntry {
+        u64 hash{};
+        std::shared_ptr<const CachedStage> stage;
+        size_t bytes{};
+    };
     std::unordered_map<u64, std::shared_ptr<Lowering>> lowered;
+    static constexpr size_t TRIM_BATCH = 128;
+    Preparations preparations;
+    std::atomic<u64> oldest_preparation{};
+    void UpdateOldestPreparation();
+    void ForgetPreparation(Lowering& job);
+    void RefreshPreparation(Preparations::iterator position);
+    bool PreparationDue(u64 present) const;
+    void QueuePreparationTrim();
+    void TrimPreparations();
+    std::deque<EmittedCacheEntry> emitted_cache;
+    size_t emitted_cache_bytes{};
     size_t preparation_stages{};
     size_t preparation_bytes{};
 
@@ -783,6 +817,9 @@ struct PipelineCache::Impl {
 
     std::mutex layout_cache_mutex;
     std::map<std::vector<u32>, std::shared_ptr<const SharedPipelineLayout>> layout_cache;
+    std::mutex mesh_helpers_mutex;
+    std::unique_ptr<MeshEmulationHelpers> mesh_helpers;
+    bool mesh_helpers_failed{};
 
     mutable std::mutex pipeline_mutex;
     std::unordered_map<GraphicsKey, std::vector<std::shared_ptr<GraphicsPipeline>>, GraphicsKeyHash,
@@ -835,7 +872,7 @@ struct PipelineCache::Impl {
 
     std::shared_ptr<GraphicsPipelineLibraryCache> library_cache;
     bool gpl_dynamic_fixed{};
-    std::mutex translation_mutex;
+    mutable std::mutex translation_mutex;
     std::unordered_multimap<u64, std::shared_ptr<SharedModule>> shader_modules;
     std::unordered_map<TranslationKey, std::vector<std::shared_ptr<ShaderSet>>, TranslationKeyHash,
                        TranslationKeyEqual>
@@ -860,6 +897,7 @@ struct PipelineCache::Impl {
     std::atomic<u64> stat_gpl_whole{};
     std::atomic<u64> stat_gpl_optimized{};
     std::atomic<u64> stat_gpl_warmed{};
+    std::atomic<u64> warm_attempts{};
     std::atomic<u64> stat_compute_warmed{};
     std::atomic<u64> stat_library_compiled{};
     std::atomic<u64> stat_library_used{};
@@ -890,6 +928,7 @@ struct PipelineCache::Impl {
     ProgramWarmup::Activity warmup_activity;
     size_t warming_programs{};
     u64 gpl_outstanding{};
+    bool preparation_trim_pending{};
     std::unordered_map<const GraphicsPipeline*, DeferredOptimize> deferred_optimizes;
     std::unique_ptr<Common::ThreadWorker> part_workers;
     std::unique_ptr<Common::ThreadWorker> optimize_workers;
@@ -915,9 +954,7 @@ struct PipelineCache::Impl {
     std::atomic<bool> library_paused{};
     size_t library_share{};
     std::unique_ptr<Common::ThreadWorker> library_workers;
-    size_t warm_worker_limit{};
-    size_t light_warm_worker_limit{};
-    size_t loading_warm_worker_limit{};
+    ProgramWarmup::WorkerLimits warm_limits{};
     std::unique_ptr<Common::ThreadWorker> prepare_workers;
 
     std::jthread loader;

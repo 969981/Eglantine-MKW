@@ -28,9 +28,14 @@ This documentation includes user guides, build instructions, development guideli
 | --- | --- |
 | [General Build Instructions](./Build) | Build Eglantine |
 | [CMake Options](./Options) | Configure build options |
+| [PGO and LTO builds](./developer/pgo-lto) | Build a faster binary and train the profile it uses |
 | [Cross Compiling](./CrossCompile) | Cross-compilation guidance |
 | [Development Guidelines](./Development) | Development practices |
+| [Developer swarm](./developer/swarm) | Coordinate across developer machines using private GitHub issues |
 | [Qt UI Verification](./developer/qt-ui-verification) | Isolated Qt Widgets tests, evidence, and the verification skill |
+| [Desktop UI source map](./developer/ui-map) | Find the QML, page models, settings and tests for desktop controls |
+| [Desktop UI file index](./developer/ui-file-index) | Search file roles, UI text and related desktop sources |
+| [Cloud saves internals](./developer/CloudSaves) | Shared profile lock, sync rules, storage layout and providers |
 | [NVN verification](./developer/nvn-verification) | NVN HLE, recorder, and Vulkan replay tests, feature map, and platform matrix |
 | [Formal verification](./developer/formal-verification) | Models that try every order of events, and how they stay in step with the code |
 | [Crash report server](./developer/crash-reports-server) | Opt-in crash report API, schema validation, GDPR retention, and hosting |
@@ -56,9 +61,21 @@ This documentation includes user guides, build instructions, development guideli
 | [NX2 Benchmark Save Bank](./nx2/save-bank) | Save export layout and downloads |
 | [NX2 Emulated Bindless Table](./nx2/bindless-table) | Run-time texture handles on the emulated GPU path |
 | [NX2 Separate Texture Array Set](./nx2/separate-texture-arrays) | Retained descriptor set for large graphics texture arrays |
+| [NX2 Frame Compare](./nx2/frame-compare) | Compare emulated-GPU and NVN frame captures draw by draw |
+| [NX2 GPU Thread Split](./nx2/gpu-thread-split) | Front/back GPU thread split: design, sync points, and status |
+| [NX2 Flame Graph](./nx2/flame-graph) | See which module uses the CPU while playing |
+| [ScarletNX CPU backend](./developer/scarletnx) | Integration, current bottlenecks, profiling and development notes for the ScarletNX backend |
+| [Reference checkouts](./developer/references) | Track and query the local Mesa, Vulkan, ScarletNX and analysis references |
+| [Local todo files](./developer/todo-files) | Per-module `todo.txt` files, commands, and the mirrored root overview |
+| [Todo guard](./developer/todo-guard) | Asks agents to record the gaps they name and close the to-dos they finished |
+| [OpenCode hooks](./developer/opencode-hooks) | Runs the same project hooks for DeepSeek and other OpenCode agents |
+| [Commit guard](./developer/commit-guard) | Shader catalogue check on commit and a reminder for "fixed" claims |
+| [GPU map hook](./developer/map-hook) | Shows agents the matching GPU map section when they touch GPU code |
 | [Architecture Decision Records](./adr/README) | Decisions that used to live in code comments |
 | [Switchbrew references](./developer/switchbrew) | Where HLE behaviour comes from on Switchbrew and libnx |
-| [NX2 Determinism Log](./nx2/determinism-log) | Per-present state hashes and SVC/IPC traces to compare two runs; deterministic single-core mode |
+| [HLE IPC services](./developer/ipc-services) | How services bind handlers to the xspe declarations |
+| [Shared fonts](./developer/shared-fonts) | Font stand-ins, their licences, and offline builds |
+| [NX2 Determinism Log](./nx2/determinism-log) | Per-present state hashes and SVC/IPC traces to compare two runs |
 
 ## User Resources
 
@@ -86,7 +103,8 @@ This documentation includes user guides, build instructions, development guideli
 | [macOS](./user/MacOS) | Apple Silicon and MoltenVK notes |
 | [Linux Packaging](./user/LinuxPackaging) | AppImage, tar, and community packages |
 | [Settings](./user/Settings) | Configuration options |
-| [Environment Variables](./user/EnvironmentVariables) | Settings overridden by environment variables |
+| [Cloud Saves](./user/CloudSaves) | Shared cloud profiles and personal save backups |
+| [Launch Switches](./user/EnvironmentVariables) | `--set` and other per-run switches |
 | [Discord Rich Presence](./user/DiscordPresence) | Sharing your current game on Discord |
 | [Update Management](./user/UpdateManagement) | Release channels and experimental branches |
 

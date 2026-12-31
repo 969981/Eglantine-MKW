@@ -186,6 +186,33 @@ TEST_CASE("NVN large staging cache reuses the closest buffer within its limit",
     CHECK_FALSE(cache.Take(16 * MiB));
 }
 
+TEST_CASE("NVN readbacks reuse completed buffers across changes in mirror size",
+          "[nvn][untile-staging][download]") {
+    constexpr u64 MiB = u64{1} << 20;
+    using Cache = Nvn::LargeStagingCache<std::unique_ptr<int>>;
+    CHECK(Nvn::DownloadAllocationSize(16) == 64 * 1024);
+    CHECK(Nvn::DownloadAllocationSize(16 * MiB) == 16 * MiB);
+    CHECK(Nvn::DownloadAllocationSize(16 * MiB + 1) == 20 * MiB);
+    CHECK(Nvn::DownloadAllocationSize(128 * MiB) == Cache::MaxBuffer);
+    CHECK(Nvn::DownloadAllocationSize(Cache::MaxBuffer + 1) == Cache::MaxBuffer + 1);
+    CHECK(Nvn::DownloadAllocationSize(~u64{0}) == ~u64{0});
+
+    constexpr u64 first = 67'266 * 1024;
+    constexpr u64 next = 67'954 * 1024;
+    const u64 capacity = Nvn::DownloadAllocationSize(first);
+    REQUIRE(capacity == 68 * MiB);
+    Cache cache;
+    std::vector<std::unique_ptr<int>> evicted;
+    cache.Put(std::make_unique<int>(1), capacity, evicted);
+    CHECK_FALSE(cache.Take(capacity + 1));
+    auto in_flight = cache.Take(next);
+    REQUIRE(in_flight);
+    CHECK_FALSE(cache.Take(first));
+    cache.Put(std::move(in_flight), capacity, evicted);
+    REQUIRE(cache.Take(first));
+    CHECK(cache.Held() == 0);
+}
+
 TEST_CASE("NVN untile checks every guest page including partial edges", "[nvn][untile-staging]") {
     constexpr u64 start = 4095;
     constexpr u64 length = 4098;

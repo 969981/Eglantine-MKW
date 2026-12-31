@@ -4,6 +4,7 @@
 
 
 #include <bit>
+#include <cstring>
 #include <exception>
 #include <iterator>
 #include <fstream>
@@ -14,6 +15,7 @@
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "video_core/load_progress.h"
+#include "video_core/spirv_inline_control.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_impl.h"
 #include "video_core/renderer_vulkan/nvn/nvn_recipe_schedule.h"
 #include "video_core/renderer_vulkan/nvn/nvn_format.h"
@@ -123,29 +125,28 @@ void PipelineCache::Impl::WriteVkCache() {
     if (vk_cache.Read(&size, nullptr) != VK_SUCCESS || size == 0) {
         return;
     }
-    std::vector<u8> data(size);
-    const VkResult result = vk_cache.Read(&size, data.data());
+    constexpr size_t HEADER = VK_CACHE_MAGIC.size() + sizeof(u32) + sizeof(u64) + sizeof(u32);
+    std::vector<u8> file(HEADER + size);
+    const VkResult result = vk_cache.Read(&size, file.data() + HEADER);
     if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
         return;
     }
-    data.resize(size);
-    std::vector<u8> file;
-    file.reserve(VK_CACHE_MAGIC.size() + 16 + data.size());
-    const auto put = [&file](const void* bytes, size_t count) {
-        const auto* const first = static_cast<const u8*>(bytes);
-        file.insert(file.end(), first, first + count);
+    file.resize(HEADER + size);
+    size_t offset = 0;
+    const auto put = [&file, &offset](const void* bytes, size_t count) {
+        std::memcpy(file.data() + offset, bytes, count);
+        offset += count;
     };
     const u32 version = VK_CACHE_VERSION;
-    const u64 payload_size = data.size();
-    const u32 crc = Disk::Crc32(data);
+    const u64 payload_size = size;
+    const u32 crc = Disk::Crc32(std::span<const u8>{file}.subspan(HEADER));
     put(VK_CACHE_MAGIC.data(), VK_CACHE_MAGIC.size());
     put(&version, sizeof(version));
     put(&payload_size, sizeof(payload_size));
     put(&crc, sizeof(crc));
-    put(data.data(), data.size());
     if (Disk::WriteFileAtomic(vk_cache_path, file)) {
         new_since_vk_write.fetch_sub(claimed);
-        LOG_INFO(Render_Vulkan, "[nvn] driver pipeline cache written: {} bytes", data.size());
+        LOG_INFO(Render_Vulkan, "[nvn] driver pipeline cache written: {} bytes", size);
     } else {
         LOG_ERROR(Render_Vulkan, "[nvn] driver pipeline cache {} could not be written",
                   vk_cache_path.string());
@@ -206,7 +207,7 @@ void PipelineCache::Impl::QueueSavedRecipe(Map& pending, const Key& key,
             SCOPE_EXIT {
                 if (portable) {
                     {
-                        std::scoped_lock lock{pipeline_mutex};
+                        std::scoped_lock pending_lock{pipeline_mutex};
                         --portable_pending;
                     }
                     portable_cv.notify_one();
@@ -255,8 +256,14 @@ bool PipelineCache::Impl::RunSavedRecipe(PendingKey::SavedRecipe& saved,
 void PipelineCache::Impl::PreloadGraphics(
     const Disk::GraphicsPipelineRecord& record,
     const std::unordered_map<Disk::ContentId, StageArtifact, Disk::ContentIdHash>& shaders) {
+    if (!record.shaders[STAGE_MESH].IsZero() &&
+        record.emulated_mesh.has_value() == device.IsExtMeshShaderSupported()) {
+        NotePreloadStep();
+        return;
+    }
     GraphicsKey key;
     std::array<StageArtifact, GRAPHICS_STAGE_COUNT> artifacts;
+    u32 binding_count = 0;
     for (u32 stage = 0; stage < GRAPHICS_STAGE_COUNT; ++stage) {
         if (record.shaders[stage].IsZero()) {
             continue;
@@ -267,8 +274,24 @@ void PipelineCache::Impl::PreloadGraphics(
             NotePreloadStep();
             return;
         }
+        const auto& shader = *it->second.record;
+        if (record.emulated_mesh && (stage == STAGE_TASK || stage == STAGE_MESH) &&
+            (shader.workgroup_size[0] == 0 || shader.workgroup_size[1] != 1 ||
+             shader.workgroup_size[2] != 1)) {
+            NoteRow("disk cache: invalid mesh emulation compute workgroup");
+            NotePreloadStep();
+            return;
+        }
         artifacts[stage] = it->second;
-        key.hashes[stage] = it->second.record->program_hash;
+        key.hashes[stage] = shader.program_hash;
+        binding_count = std::max(binding_count, shader.layout.binding_count);
+    }
+    if (record.emulated_mesh &&
+        (record.emulated_mesh->output_binding != Disk::MESH_EMULATION_BASE_BINDING ||
+         binding_count > Disk::MESH_EMULATION_BASE_BINDING)) {
+        NoteRow("disk cache: invalid mesh emulation output binding");
+        NotePreloadStep();
+        return;
     }
     key.state = record.state;
     key.targets = record.targets;
@@ -281,20 +304,21 @@ void PipelineCache::Impl::PreloadGraphics(
                                   artifact.record->queries.end());
         }
     }
-    saved->build = [this, key, artifacts = std::move(artifacts)](
+    saved->build = [this, key, saved_artifacts = std::move(artifacts),
+                    saved_mesh = record.emulated_mesh](
                        const std::shared_ptr<PendingKey>& pending) {
         SCOPE_EXIT {
             ReleasePending(pending_graphics, key, pending);
             NotePreloadStep();
         };
-        BuildSavedGraphics(key, artifacts, false);
+        BuildSavedGraphics(key, saved_artifacts, false, saved_mesh ? &*saved_mesh : nullptr);
     };
     QueueSavedRecipe(pending_graphics, key, std::move(saved));
 }
 
 void PipelineCache::Impl::BuildSavedGraphics(
     const GraphicsKey& key, const std::array<StageArtifact, GRAPHICS_STAGE_COUNT>& artifacts,
-    bool persist_derived) {
+    bool persist_derived, const EmulatedMeshArtifact* emulated_mesh) {
     if (stopping.load()) {
         return;
     }
@@ -305,7 +329,7 @@ void PipelineCache::Impl::BuildSavedGraphics(
         }
     }
     std::shared_ptr<ShaderSet> set;
-    if (LinkPreload()) {
+    if (LinkPreload() && emulated_mesh == nullptr) {
         TranslationKey translation_key;
         translation_key.hashes = key.hashes;
         translation_key.state = MakeTranslationState(key.state, key.targets, vertex_input_mode,
@@ -314,7 +338,8 @@ void PipelineCache::Impl::BuildSavedGraphics(
         translation_key.Finalize();
         set = SavedShaderSet(translation_key, artifacts);
     }
-    auto pipeline = AssembleGraphics(key.state, key.targets, stages, set, Assembly::Preload);
+    auto pipeline = AssembleGraphics(key.state, key.targets, stages, set, Assembly::Preload,
+                                     nullptr, emulated_mesh);
     if (!pipeline) {
         return;
     }
@@ -345,6 +370,9 @@ void PipelineCache::Impl::BuildSavedGraphics(
         native.targets = key.targets;
         native.push_constant_size = pipeline->push_constant_size;
         native.viewport_count = pipeline->viewport_count;
+        if (emulated_mesh != nullptr) {
+            native.emulated_mesh = *emulated_mesh;
+        }
         PostGraphicsRecord(native);
     }
 }
@@ -687,7 +715,10 @@ void PipelineCache::Impl::BuildObserved(const Key& key,
     if constexpr (std::is_same_v<Key, ComputeKey>) {
         BuildSavedCompute(key, translated.stages[STAGE_COMPUTE], translated.compute_layout, true);
     } else {
-        BuildSavedGraphics(key, translated.stages, true);
+        const bool emulated =
+            translated.stages[STAGE_MESH].record != nullptr && !device.IsExtMeshShaderSupported();
+        BuildSavedGraphics(key, translated.stages, true,
+                           emulated ? &translated.mesh_emulation : nullptr);
     }
 }
 
@@ -867,6 +898,10 @@ void PipelineCache::Impl::RunLoader(std::stop_token stop) {
         shaders.reserve(contents.shaders.size());
         auto observations = ReadObservedInputs(prepared);
         for (Disk::ShaderRecord& record : contents.shaders) {
+            if (device.GetDriverID() != VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
+                (record.stage != STAGE_TASK && record.stage != STAGE_MESH)) {
+                VideoCommon::MarkSharedFunctionsDontInline(record.spirv, 32, 2);
+            }
             StageArtifact artifact;
             if (record.has_program_constants) {
                 artifact.constants =

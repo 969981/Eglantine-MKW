@@ -9,8 +9,9 @@
 
 #pragma once
 
-#include <chrono>
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <string_view>
 #include <type_traits>
 #include <fmt/ranges.h>

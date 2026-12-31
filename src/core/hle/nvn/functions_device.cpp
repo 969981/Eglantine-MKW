@@ -5,16 +5,18 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <optional>
+#include <vector>
 
 #include "common/boot_counter.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/switches.h"
 #include "core/core.h"
-#include "core/core_timing.h"
 #include "core/hle/nvn/hle_call.h"
 #include "core/hle/nvn/hle_runtime.h"
+#include "core/hle/nvn/thunk_encoding.h"
+#include "video_core/nvn/acceleration_structure.h"
 #include "video_core/nvn/timestamp_mode.h"
 
 namespace Core::NvnHle::Hle {
@@ -119,22 +121,20 @@ s32 OlderSdkDeviceInfo(u32 item, s32 value) {
     }
 }
 
-void nvnDeviceGetInteger(Call& c) {
-    static_cast<void>(c.args.NextPointer());
-    const u32 item = c.args.NextU32();
-    const u64 out = c.args.NextPointer();
-    if (const auto sdk = c.runtime.device.SdkInfo()) {
+u64 SignExtend(s32 id);
+
+s32 DeviceIntegerValue(const DeviceState& device, u32 item) {
+    if (const auto sdk = device.SdkInfo()) {
         if (const std::optional<s32> answer = sdk->Get(item)) {
-            c.Store<s32>(out, *answer);
-            return;
+            return *answer;
         }
     }
     s32 value = item < DeviceInfo.size() ? DeviceInfo[item] : 0;
     if (item == ItemAddressRangeReserved &&
-        (c.runtime.device.flags.load(std::memory_order_relaxed) & DeviceFlagNoAddressReservation) != 0) {
+        (device.flags.load(std::memory_order_relaxed) & DeviceFlagNoAddressReservation) != 0) {
         value = 0;
     }
-    const bool older_sdk = c.runtime.device.OlderSdk();
+    const bool older_sdk = device.OlderSdk();
     if (older_sdk) {
         value = OlderSdkDeviceInfo(item, value);
     }
@@ -143,12 +143,45 @@ void nvnDeviceGetInteger(Call& c) {
         LOG_INFO(Core, "[nvn] GetInteger item {:#x} -> {} ({} sdk answers)", item, value,
                  older_sdk ? "1.0.0-generation" : "3.2.0-generation");
     }
-    c.Store<s32>(out, value);
+    return value;
+}
+
+void nvnDeviceGetInteger(Call& c) {
+    static_cast<void>(c.args.NextPointer());
+    const u32 item = c.args.NextU32();
+    const u64 out = c.args.NextPointer();
+    c.Store<s32>(out, DeviceIntegerValue(c.runtime.device, item));
+}
+
+bool TryDeviceGetInteger(VideoCommon::Nvn::Recorder& rec, u64&, const std::array<u64, 6>& args) {
+    const u32 item = static_cast<u32>(args[0]);
+    const s32 value = DeviceIntegerValue(Runtime::Instance().device, item);
+    return rec.ScalarWriteGuest(args[1], &value, sizeof(value));
+}
+
+bool TryDeviceGetTexelFetchHandle(VideoCommon::Nvn::Recorder&, u64& x0,
+                                  const std::array<u64, 6>& args) {
+    x0 = SignExtend(static_cast<s32>(static_cast<u32>(args[0])));
+    return true;
+}
+
+bool TryDeviceGetSeparateTextureHandle(VideoCommon::Nvn::Recorder&, u64& x0,
+                                       const std::array<u64, 6>& args) {
+    x0 = static_cast<u32>(args[0]);
+    return true;
+}
+
+bool TryDeviceGetSeparateSamplerHandle(VideoCommon::Nvn::Recorder&, u64& x0,
+                                       const std::array<u64, 6>& args) {
+    x0 = static_cast<u64>(static_cast<u32>(args[0])) << 20;
+    return true;
 }
 
 u64 SignExtend(s32 id) {
     return static_cast<u64>(static_cast<s64>(id));
 }
+
+constexpr auto ImageHandleCode = Thunk::LeafWords(0x93407C20u);
 
 void nvnDeviceGetImageHandle(Call& c) {
     static_cast<void>(c.args.NextPointer());
@@ -169,7 +202,7 @@ u64 CombinedHandle(s32 texture_id, s32 sampler_id) {
     return SignExtend(texture_id) | SignExtend(sampler_id) << 20;
 }
 
-bool TryTextureHandle(VideoCommon::Nvn::Recorder&, u64& result, const std::array<u64, 4>& args) {
+bool TryTextureHandle(VideoCommon::Nvn::Recorder&, u64& result, const std::array<u64, 6>& args) {
     const auto texture_id = static_cast<s32>(args[0]);
     if (texture_id == 0) {
         return false;
@@ -280,7 +313,7 @@ void nvnDeviceGetTimestampInNanoseconds(Call& c) {
     const u64 counter_data = c.args.NextPointer();
     const u64 field = c.Load<u64>(counter_data + 8);
     static const u64 dk_lr_low = [] {
-        const char* value = std::getenv("EDEN_NX2_NVN_DKFRAME");
+        const char* value = Common::Switch::Get("EDEN_NX2_NVN_DKFRAME");
         return value != nullptr ? static_cast<u64>(std::strtoull(value, nullptr, 16)) : u64{0};
     }();
     if (dk_lr_low != 0 && (c.ctx.lr & 0xfff) == dk_lr_low) {
@@ -354,28 +387,31 @@ void nvnDeviceCalculateAccelerationStructureMemoryRequirements(Call& c) {
     const u64 size_out = c.args.NextPointer();
     const u64 scratch_out = c.args.NextPointer();
     const u64 update_out = c.args.NextPointer();
-    constexpr u32 GeometryInstances = 3;
-    constexpr u64 InstanceBytes = 0x130;
-    constexpr u64 InstanceScratchBytes = 0x70;
-    constexpr u64 HeaderBytes = 0x1000;
+    constexpr u64 ScratchBytes = 0x100;
     constexpr u64 FallbackBytes = 0x100000;
 
     u64 size = FallbackBytes;
     u64 scratch = FallbackBytes;
-    const u64 geometries = info != 0 ? c.Load<u64>(info + 0x08) : 0;
-    const u64 count = info != 0 ? c.Load<u64>(info + 0x10) : 0;
-    const u32 type = geometries != 0 ? c.Load<u32>(geometries) : 0;
-    if (count == 1 && type == GeometryInstances) {
-        const u64 instances = std::min<u64>(c.Load<u64>(geometries + 0x10), 1u << 24);
-        size = HeaderBytes + instances * InstanceBytes;
-        scratch = instances * InstanceScratchBytes;
+    const u64 address = info != 0 ? c.Load<u64>(info + 0x08) : 0;
+    const u32 count = info != 0 ? c.Load<u32>(info + 0x10) : 0;
+    std::vector<VideoCommon::Nvn::AccelerationInput> inputs;
+    if (address != 0 && count <= VideoCommon::Nvn::MaxAccelerationInputs) {
+        for (u32 i = 0; i < count; ++i) {
+            using Input = VideoCommon::Nvn::GuestAccelerationInput;
+            inputs.push_back(VideoCommon::Nvn::MakeAccelerationInput(
+                c.Load<Input>(address + i * sizeof(Input))));
+        }
+    }
+    if (const auto required = VideoCommon::Nvn::AccelerationStructureSize(inputs)) {
+        size = *required;
+        scratch = ScratchBytes;
     } else {
         static std::atomic<bool> logged{};
         if (!logged.exchange(true, std::memory_order_relaxed)) {
             LOG_WARNING(Core,
                         "[nvn] nvnDeviceCalculateAccelerationStructureMemoryRequirements: {} "
                         "geometries of type {}, answering {:#x} bytes",
-                        count, type, FallbackBytes);
+                        count, inputs.empty() ? 0 : inputs[0].type, FallbackBytes);
         }
     }
     if (size_out != 0) {
@@ -405,12 +441,13 @@ void RegisterDeviceFunctions(Registry& registry) {
     registry.Add<&AcceptCheckpointSetting>("nvnDeviceSetCheckpointCallStacksEnable");
     registry.Add<&AcceptCheckpointSetting>("nvnDeviceSetCheckpointMaxCallStacksDepth");
     registry.Add<&AcceptCheckpointSetting>("nvnDeviceSetAutomaticCheckpointsMask");
-    NVN_HLE(registry, nvnDeviceGetInteger);
+    registry.Add<&nvnDeviceGetInteger>("nvnDeviceGetInteger", &TryDeviceGetInteger);
     NVN_HLE(registry, nvnDeviceGetCurrentTimestampInNanoseconds);
     NVN_HLE(registry, nvnDeviceSetIntermediateShaderCache);
     registry.Add<&nvnDeviceGetTextureHandle>("nvnDeviceGetTextureHandle", &TryTextureHandle);
-    NVN_HLE(registry, nvnDeviceGetTexelFetchHandle);
-    NVN_HLE(registry, nvnDeviceGetImageHandle);
+    registry.Add<&nvnDeviceGetTexelFetchHandle>("nvnDeviceGetTexelFetchHandle",
+                                                &TryDeviceGetTexelFetchHandle);
+    registry.AddGuest<&nvnDeviceGetImageHandle, ImageHandleCode>("nvnDeviceGetImageHandle");
     NVN_HLE(registry, nvnDeviceInstallDebugCallback);
     NVN_HLE(registry, nvnDeviceGenerateDebugDomainId);
     NVN_HLE(registry, nvnDeviceSetWindowOriginMode);
@@ -431,8 +468,10 @@ void RegisterDeviceFunctions(Registry& registry) {
     NVN_HLE(registry, nvnDeviceGetTimestampInNanoseconds);
     NVN_HLE(registry, nvnDeviceApplyDeferredFinalizes);
     NVN_HLE(registry, nvnDeviceFinalizeCommandHandle);
-    NVN_HLE(registry, nvnDeviceGetSeparateTextureHandle);
-    NVN_HLE(registry, nvnDeviceGetSeparateSamplerHandle);
+    registry.Add<&nvnDeviceGetSeparateTextureHandle>("nvnDeviceGetSeparateTextureHandle",
+                                                     &TryDeviceGetSeparateTextureHandle);
+    registry.Add<&nvnDeviceGetSeparateSamplerHandle>("nvnDeviceGetSeparateSamplerHandle",
+                                                     &TryDeviceGetSeparateSamplerHandle);
     NVN_HLE(registry, nvnDeviceIsExternalDebuggerAttached);
     NVN_HLE(registry, nvnDeviceGetFlags);
     NVN_HLE(registry, nvnSetExternalDebuggerEnabledNVX);

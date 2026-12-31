@@ -4,13 +4,11 @@
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 
 #include "common/common_types.h"
-#include "core/core.h"
-#include "video_core/control/channel_state.h"
+#include "video_core/control.h"
 #include "video_core/dirty_flags.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"

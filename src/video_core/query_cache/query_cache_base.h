@@ -9,6 +9,10 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <map>
+#include <atomic>
 #include <cstdlib>
 #include <functional>
 #include <mutex>
@@ -21,7 +25,7 @@
 #include "common/assert.h"
 #include "common/bit_field.h"
 #include "common/common_types.h"
-#include "video_core/control/channel_state_cache.h"
+#include "video_core/control.h"
 #include "video_core/gpu_split.h"
 #include "video_core/nx2_gpu_side.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
@@ -67,6 +71,9 @@ public:
     ~QueryCacheBase();
 
     void InvalidateRegion(VAddr addr, std::size_t size) {
+        if (!page_filter.Any(addr, size)) {
+            return;
+        }
         IterateCache<true>(addr, size,
                            [this](QueryLocation location) { InvalidateQuery(location); });
     }
@@ -78,12 +85,149 @@ public:
     }
 
     bool SemiFlushRegion(VAddr addr, std::size_t size) {
+        if (!page_filter.Any(addr, size)) {
+            return false;
+        }
         bool result = false;
         IterateCache<false>(addr, size, [this, &result](QueryLocation location) {
             result |= SemiFlushQueryDirty(location);
             return result;
         });
         return result;
+    }
+
+    [[nodiscard]] bool HoldsQueries(VAddr addr, size_t size) {
+        if (size == 0) {
+            return false;
+        }
+        constexpr u64 report_size = 16;
+        const u64 begin = addr >= report_size - 1 ? addr - (report_size - 1) : 0;
+        const u64 end = addr + size;
+        if (HasPendingReports(addr, size)) {
+            return true;
+        }
+        if (!page_filter.Any(begin, end - begin)) {
+            return false;
+        }
+        std::scoped_lock lock{cache_mutex};
+        for (u64 page = begin >> Core::DEVICE_PAGEBITS; page <= (end - 1) >> Core::DEVICE_PAGEBITS;
+             ++page) {
+            const auto it = cached_queries.find(page);
+            if (it == cached_queries.end()) {
+                continue;
+            }
+            const u64 page_start = page << Core::DEVICE_PAGEBITS;
+            for (const auto& entry : it->second) {
+                const u64 query = page_start + entry.first;
+                if (query >= begin && query < end) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void NotePendingReport(DAddr addr) {
+        std::scoped_lock lock{pending_reports_mutex};
+        if (++pending_reports[addr] == 1) {
+            const DAddr p0 = addr >> Core::DEVICE_PAGEBITS;
+            const u32 s0 = static_cast<u32>((addr & Core::DEVICE_PAGEMASK) >> 4);
+            const DAddr p1 = (addr + 15) >> Core::DEVICE_PAGEBITS;
+            const u32 s1 = static_cast<u32>(((addr + 15) & Core::DEVICE_PAGEMASK) >> 4);
+            auto add_slot = [&](DAddr page, u32 slot) {
+                PendingPage& entry = pending_pages[page];
+                if (++entry.slot_counts[slot] == 1) {
+                    entry.mask[slot >> 6] |= u64{1} << (slot & 63);
+                }
+                ++entry.page_count;
+            };
+            add_slot(p0, s0);
+            if (p1 != p0 || s1 != s0) {
+                add_slot(p1, s1);
+            }
+            pending_total.fetch_add(1, std::memory_order_release);
+        }
+    }
+    bool NoteReportLanded(DAddr addr) {
+        std::scoped_lock lock{pending_reports_mutex};
+        const auto it = pending_reports.find(addr);
+        if (it == pending_reports.end()) {
+            return false;
+        }
+        if (--it->second == 0) {
+            pending_reports.erase(it);
+            const DAddr p0 = addr >> Core::DEVICE_PAGEBITS;
+            const u32 s0 = static_cast<u32>((addr & Core::DEVICE_PAGEMASK) >> 4);
+            const DAddr p1 = (addr + 15) >> Core::DEVICE_PAGEBITS;
+            const u32 s1 = static_cast<u32>(((addr + 15) & Core::DEVICE_PAGEMASK) >> 4);
+            auto remove_slot = [&](DAddr page, u32 slot) {
+                if (auto pit = pending_pages.find(page); pit != pending_pages.end()) {
+                    PendingPage& entry = pit->second;
+                    if (--entry.slot_counts[slot] == 0) {
+                        entry.mask[slot >> 6] &= ~(u64{1} << (slot & 63));
+                    }
+                    if (--entry.page_count == 0) {
+                        pending_pages.erase(pit);
+                    }
+                }
+            };
+            remove_slot(p0, s0);
+            if (p1 != p0 || s1 != s0) {
+                remove_slot(p1, s1);
+            }
+            pending_total.fetch_sub(1, std::memory_order_release);
+        }
+        return true;
+    }
+    [[nodiscard]] bool HasPendingReports(DAddr addr, u64 size) {
+        if (size == 0 || pending_total.load(std::memory_order_acquire) == 0) {
+            return false;
+        }
+        const DAddr end = addr + size;
+        const DAddr first_page = addr >> Core::DEVICE_PAGEBITS;
+        const DAddr last_page = (end - 1) >> Core::DEVICE_PAGEBITS;
+        const auto page_overlaps = [&](DAddr page, const PendingPage& entry) noexcept -> bool {
+            const u32 lo = page == first_page ? static_cast<u32>(addr & Core::DEVICE_PAGEMASK) : 0U;
+            const u32 hi = page == last_page
+                               ? static_cast<u32>((end - 1) & Core::DEVICE_PAGEMASK)
+                               : static_cast<u32>(Core::DEVICE_PAGEMASK);
+            const u32 first_slot = lo >> 4;
+            const u32 last_slot = hi >> 4;
+            const u32 fw = first_slot >> 6;
+            const u32 lw = last_slot >> 6;
+            for (u32 w = fw; w <= lw; ++w) {
+                u64 m = ~u64{0};
+                if (w == fw) {
+                    m &= (~u64{0}) << (first_slot & 63);
+                }
+                if (w == lw) {
+                    m &= (~u64{0}) >> (63 - (last_slot & 63));
+                }
+                if ((entry.mask[w] & m) != 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        std::scoped_lock lock{pending_reports_mutex};
+        if (pending_pages.empty()) {
+            return false;
+        }
+        if (last_page - first_page < pending_pages.size()) {
+            for (DAddr p = first_page; p <= last_page; ++p) {
+                if (const auto pit = pending_pages.find(p);
+                    pit != pending_pages.end() && page_overlaps(p, pit->second)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        for (const auto& [page, entry] : pending_pages) {
+            if (page >= first_page && page <= last_page && page_overlaps(page, entry)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     bool TryFlushHostQueryRegion(VAddr addr, std::size_t size);
@@ -105,6 +249,9 @@ public:
     }
 
     [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size) {
+        if (!page_filter.Any(addr, size)) {
+            return false;
+        }
         bool result = false;
         IterateCache<false>(addr, size, [this, &result](QueryLocation location) {
             result |= IsQueryDirty(location);
@@ -119,8 +266,12 @@ public:
 
     void CounterClose(QueryType counter_type);
 
+    struct PostedReport {
+        DAddr device;
+        bool pending_noted{};
+    };
     void CounterReport(GPUVAddr addr, QueryType counter_type, QueryPropertiesFlags flags,
-                       u32 payload, u32 subreport);
+                       u32 payload, u32 subreport, const PostedReport* posted = nullptr);
 
     void NotifyWFI();
 
@@ -138,11 +289,16 @@ public:
 
     void NotifySegment(bool resume);
 
+    void EndHostConditionalRendering();
+
     void BindToChannel(s32 id) override;
+
+    Tegra::Engines::Maxwell3D* SwapMaxwell3D(Tegra::Engines::Maxwell3D* engine);
 
 protected:
     template <bool remove_from_cache, typename Func>
     void IterateCache(VAddr addr, std::size_t size, Func&& func) {
+        std::scoped_lock streamer_lock{streamer_mutex};
         static constexpr bool RETURNS_BOOL =
             std::is_same_v<std::invoke_result<Func, QueryLocation>, bool>;
         if (size == 0) {
@@ -154,6 +310,44 @@ protected:
         }
         const u64 addr_begin = addr;
         const u64 addr_end = addr_begin + size;
+
+        static constexpr u64 MaxProbes = 32;
+        const u64 page_first = (addr_begin >> Core::DEVICE_PAGEBITS) << Core::DEVICE_PAGEBITS;
+        const u64 probe_first =
+            (std::max)(addr_begin >= sizeof(u32) - 1 ? addr_begin - (sizeof(u32) - 1) : 0,
+                       page_first);
+        if (addr_end > probe_first && addr_end - probe_first <= MaxProbes) {
+            std::scoped_lock lock(cache_mutex);
+            u64 cached_page = ~u64{0};
+            ::Common::unordered_map<u32, QueryLocation>* contents = nullptr;
+            for (u64 query_addr = probe_first; query_addr < addr_end; ++query_addr) {
+                const u64 page = query_addr >> Core::DEVICE_PAGEBITS;
+                if (page != cached_page) {
+                    cached_page = page;
+                    const auto it = cached_queries.find(page);
+                    contents = it != cached_queries.end() ? &it->second : nullptr;
+                }
+                if (contents == nullptr) {
+                    continue;
+                }
+                const auto query =
+                    contents->find(static_cast<u32>(query_addr & Core::DEVICE_PAGEMASK));
+                if (query == contents->end()) {
+                    continue;
+                }
+                if constexpr (RETURNS_BOOL) {
+                    if (func(query->second)) {
+                        return;
+                    }
+                } else {
+                    func(query->second);
+                }
+                if constexpr (remove_from_cache) {
+                    contents->erase(query);
+                }
+            }
+            return;
+        }
 
         const u64 page_end = (addr_end - 1) >> Core::DEVICE_PAGEBITS;
         std::scoped_lock lock(cache_mutex);
@@ -211,6 +405,16 @@ protected:
 
     ::Common::unordered_map<u64, ::Common::unordered_map<u32, QueryLocation>> cached_queries;
     std::mutex cache_mutex;
+    struct PendingPage {
+        std::array<u64, 4> mask{};
+        std::array<u16, 256> slot_counts{};
+        u32 page_count{};
+    };
+    std::mutex pending_reports_mutex;
+    ::Common::unordered_map<DAddr, u32> pending_reports;
+    ::Common::unordered_map<DAddr, PendingPage> pending_pages;
+    std::atomic<u32> pending_total{0};
+    mutable std::recursive_mutex streamer_mutex;
 
     struct QueryCacheBaseImpl;
     friend struct QueryCacheBaseImpl;

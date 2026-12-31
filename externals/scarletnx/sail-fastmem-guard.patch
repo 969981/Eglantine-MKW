@@ -1,0 +1,110 @@
+diff --git a/src/common/cpu/recompiler/codegen.h b/src/common/cpu/recompiler/codegen.h
+--- a/src/common/cpu/recompiler/codegen.h
++++ b/src/common/cpu/recompiler/codegen.h
+@@ -42,6 +42,7 @@
+     int check_fetch;
+     int hook_direct_calls;
+     int guarded_links; /* native calls inside this batch, with invalidation checks */
++    int guarded_fastmem; /* the mask alone confines an address (snx_recompiler_set_guarded_fastmem) */
+     /* the words read from a module whose copy can change while it is read (SnxCodeImage.generation), each taken from
+        the module once, so discovery, the jump tables, the emitter and the JIT cache's hash agree on one version of
+        every word: the one the code is built from. One block: read_capacity addresses, as many words, as many marks */
+diff --git a/src/common/cpu/recompiler/library.c b/src/common/cpu/recompiler/library.c
+--- a/src/common/cpu/recompiler/library.c
++++ b/src/common/cpu/recompiler/library.c
+@@ -80,6 +80,7 @@
+     int verbose;
+     int hook_direct_calls;
+     int local_links;
++    int guarded_fastmem;
+     snx_progress_fn progress; /* told as each code unit finishes, NULL for nobody */
+     void* progress_user;
+     int live_code; /* the modules' JIT reads the caller's code ranges in place, not a copy */
+@@ -337,6 +338,9 @@
+ void snx_recompiler_set_local_links(struct snx_recompiler* r, int enabled) {
+     if (r) r->local_links = enabled != 0;
+ }
++void snx_recompiler_set_guarded_fastmem(struct snx_recompiler* r, int enabled) {
++    if (r) r->guarded_fastmem = enabled != 0;
++}
+ void snx_recompiler_set_verbose(struct snx_recompiler* r, int verbose) { r->verbose = verbose; }
+ 
+ int snx_recompiler_set_keep_ir(struct snx_recompiler* r, const char* folder) {
+@@ -980,6 +984,7 @@
+     key_u64(&k, r->features);
+     key_u64(&k, codegen->guarded_links ? 2 : (uint64_t)codegen->hook_direct_calls);
+     key_u64(&k, (uint64_t)prune_rtlib);
++    if (codegen->guarded_fastmem) key_bytes(&k, "guarded-fastmem", 16);
+     {
+         /* the native back end that made the code, and the host's features it made it with */
+         const char* native = snx_native_name();
+@@ -1506,6 +1511,7 @@
+         return NULL;
+     }
+     codegen.hook_direct_calls = r->hook_direct_calls;
++    codegen.guarded_fastmem = r->guarded_fastmem;
+     free(views);
+     report(r, "%lu functions, %lu instructions\n", (unsigned long)codegen.function_count,
+            (unsigned long)codegen.instruction_count);
+@@ -1533,6 +1539,7 @@
+         return NULL;
+     }
+     codegen.hook_direct_calls = r->hook_direct_calls;
++    codegen.guarded_fastmem = r->guarded_fastmem;
+     free(views);
+     report(r, "from 0x%llx: %lu functions, %lu instructions\n", (unsigned long long)hints[0],
+            (unsigned long)codegen.function_count, (unsigned long)codegen.instruction_count);
+diff --git a/src/common/cpu/recompiler/mach/mach_codegen.inc b/src/common/cpu/recompiler/mach/mach_codegen.inc
+--- a/src/common/cpu/recompiler/mach/mach_codegen.inc
++++ b/src/common/cpu/recompiler/mach/mach_codegen.inc
+@@ -3833,6 +3833,7 @@
+     u.a.machine = &u;
+     u.a.reloc = unit_reloc;
+     u.g->features = snx_a64_features(codegen->features);
++    u.g->guarded_fastmem = codegen->guarded_fastmem;
+     u.g->origin = -1;
+     u.g->x.features = host;
+     u.g->x.flags_ins = -1;
+diff --git a/src/common/cpu/recompiler/snx_recompiler.h b/src/common/cpu/recompiler/snx_recompiler.h
+--- a/src/common/cpu/recompiler/snx_recompiler.h
++++ b/src/common/cpu/recompiler/snx_recompiler.h
+@@ -105,6 +105,9 @@
+ /* With direct call hooks enabled, allow guarded links inside a recompiled batch.
+    The caller must not install replacement functions inside the batch through CPU.disp. */
+ SNX_RECOMPILER_API void snx_recompiler_set_local_links(struct snx_recompiler* r, int enabled);
++/* Confine a guest address with CPU.fastmem_mask alone. The caller must own every host address from CPU.mem to
++   CPU.mem + CPU.fastmem_mask plus a page, with everything outside the guest's memory inaccessible. Off by default */
++SNX_RECOMPILER_API void snx_recompiler_set_guarded_fastmem(struct snx_recompiler* r, int enabled);
+ /* Progress lines on stdout, as the scarletnx command prints them; off by default */
+ SNX_RECOMPILER_API void snx_recompiler_set_verbose(struct snx_recompiler* r, int verbose);
+ /* Optional Linux x86-64 loader for newly linked snx_recompile_from deltas only.
+diff --git a/src/common/cpu/recompiler/x64/x64_codegen.c b/src/common/cpu/recompiler/x64/x64_codegen.c
+--- a/src/common/cpu/recompiler/x64/x64_codegen.c
++++ b/src/common/cpu/recompiler/x64/x64_codegen.c
+@@ -815,6 +815,7 @@
+     fact64(put, user, codegen->features);
+     fact64(put, user, (SnxU64)codegen->direct_svc);
+     fact64(put, user, (SnxU64)codegen->hook_direct_calls);
++    fact64(put, user, (SnxU64)codegen->guarded_fastmem);
+     fact64(put, user, (SnxU64)options->jit);
+     if (options->jit && options->table_name) put(user, options->table_name, strlen(options->table_name) + 1);
+     fact64(put, user, (SnxU64)options->stale);
+diff --git a/tools/sailgen/mach_a64.h b/tools/sailgen/mach_a64.h
+--- a/tools/sailgen/mach_a64.h
++++ b/tools/sailgen/mach_a64.h
+@@ -21,6 +21,7 @@
+     SnxU32 word;
+     SnxU64 pc;
+     SnxU64 features; /* the guest's (SNX_A64_FEAT_*) */
++    int guarded_fastmem; /* SnxCodegen.guarded_fastmem */
+     int branched, undefined;
+     SgD target; /* BranchTo's: where, and when (0: always) */
+     SgB taken;
+@@ -699,6 +700,7 @@
+ static inline SgD sgx_fastmem_offset(SgCtx* g, SgD address) {
+     SgD mask = sgx_fastmem_state(g, (int)offsetof(CPU, fastmem_mask));
+     SgD offset = sg_d_and(g, mask, address);
++    if (g->guarded_fastmem) return offset;
+     SgD limit = sgx_fastmem_state(g, (int)offsetof(CPU, fastmem_limit));
+     SgB valid = sgx_d_ult(g, offset, limit);
+     SgD zero = sgx_fastmem_state(g, (int)offsetof(CPU, fastmem_zero));

@@ -48,6 +48,7 @@ struct Frame {
     bool renderer_paced{true};
     std::chrono::steady_clock::time_point light_frame_arrival{};
     bool is_generated{};
+    bool generated_pool{};
     u32 generation_index{};
     u32 generation_count{};
 };
@@ -110,6 +111,7 @@ private:
     void CheckPresentationResult(VkResult result, const char* operation, const Frame& frame);
 
     void SetImageCount();
+    void ReturnToPoolLocked(Frame* frame);
 
 private:
     const vk::Instance& instance;
@@ -123,6 +125,7 @@ private:
     std::vector<Frame> frames;
     boost::container::deque<Frame*> present_queue;
     boost::container::deque<Frame*> free_queue;
+    boost::container::deque<Frame*> generated_queue;
     std::condition_variable_any frame_cv;
     std::condition_variable free_cv;
     std::mutex swapchain_mutex;
@@ -136,6 +139,7 @@ private:
     bool wake_present_hold{};
     bool surface_needs_recreation{};
     bool presentation_unavailable{};
+    std::size_t reserved_frame_count{};
     std::atomic<std::size_t> image_count{};
     std::atomic<std::size_t> swapchain_image_count{};
     std::atomic<VkFormat> swapchain_image_format{};

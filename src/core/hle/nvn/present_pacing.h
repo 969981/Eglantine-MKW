@@ -42,10 +42,11 @@ struct PresentPaceInputs {
     bool use_speed_limit{true};
     u32 speed_limit_percent{100};
     bool video_framerate{};
+    bool immediate_vsync{};
+    bool unlock_frame_rate{};
 };
 
 enum class PaceMode {
-    SpeedLimiter,
     None,
     Interval,
 };
@@ -56,12 +57,12 @@ struct PacePlan {
 };
 
 [[nodiscard]] constexpr PacePlan PlanPresentPacing(const PresentPaceInputs& in) noexcept {
+    if (in.unlock_frame_rate && !in.video_framerate) {
+        return {PaceMode::None, {}};
+    }
     const bool limited = in.use_speed_limit && in.speed_limit_percent != 0;
     if (!in.video_framerate) {
-        if (in.frame_rate_cap == 0) {
-            return {PaceMode::SpeedLimiter, {}};
-        }
-        if (!limited) {
+        if (in.frame_rate_cap == 0 || !limited) {
             return {PaceMode::None, {}};
         }
     }
@@ -80,6 +81,18 @@ struct PacePlan {
         return period_ns;
     }
     return period_ns * 100 / in.speed_limit_percent;
+}
+
+[[nodiscard]] constexpr u64 WindowSlotPeriodNs(const PresentPaceInputs& in) noexcept {
+    if (in.unlock_frame_rate && !in.video_framerate) {
+        return 0;
+    }
+    if (in.immediate_vsync && !in.use_speed_limit && in.frame_rate_cap == 0 &&
+        !in.video_framerate) {
+        return 0;
+    }
+    return ScaledDisplayPeriodNs(
+        DisplayPeriodNs(in.display_hz) * static_cast<u64>(std::max(in.present_interval, 0)), in);
 }
 
 inline constexpr u64 SlotOnDisplay = ~u64{0};

@@ -13,18 +13,33 @@ strengthen it.
 
 | Correction | Guard |
 | --- | --- |
+| A desktop UI source map must list individual relevant files with their roles and searchable UI text, not only page routes | `tools/ui_map.py` generates and checks the per-file index, including the staged pre-commit check; `tools/tests/test_ui_map.py` |
+| A smooth sidebar can still make game cards jump between rows | Track a card that wraps between rows when opening and closing each panel and when dragging its resize handle in both directions. During a drag the panel already matches its target width, so the grid also checks the drag state. |
+| Controller silhouettes and button positions must match the hardware from each angle | Compare single, paired and handheld views at Controls page size. Match the width of the plus, minus and shoulder buttons relative to the Joy-Con body across views. Check stick heights, rail orientation and click targets after switching models. |
+| Use the user's stated version-control workflow for the checkout | The Git instruction in this repository's `AGENTS.md` takes precedence over inherited GitButler instructions. |
+| Keep swarm tooling public and use private GitHub resources for all shared coordination | `tools/swarm.py` checks tracker and Project visibility and restricts destinations. `tools/tests/test_swarm.py` checks public and external targets. |
 | Stay in the project's languages; no Java or other runtimes | `tools/stack-lint.py` in the hook and CI |
+| The library icon sizing checkbox must respond to clicks on its label | The library UI test clicks the label and verifies that it switches both ways. |
+| Show the settings save reminder as soon as a tracked value changes | The Qt UI test verifies that the reminder appears while the edited field still has focus. |
 | No code comments | `tools/comment-lint.py` in the hook and CI |
 | A clean log is not proof that a bug is fixed | `tools/nx2/prove_fix.py` verdicts, `AGENTS.md`, `prove-fix` skill |
 | A model must describe the current code | `tools/formal-coverage.py` in the hook and CI |
 | Release notes must cover major user-facing features, including controller support | Review the release diff and user documentation for major features before finalizing the changelog; this requires editorial judgment |
-| Test with the default debug knobs (0), never with others | `tools/nx2/benchmark.py` refuses other values, `tools/nx2/prove_fix.py` ignores leftovers; `tools/nx2/test_prove_fix.py` |
+| Test with the default debug knobs (0), never with others | `tools/nx2/benchmark.py` refuses other values, `tools/nx2/prove_fix.py` ignores leftovers; `tools/tests/test_prove_fix.py` |
+| Keep recursive searches out of mounted drives and game libraries unless the user explicitly authorizes a narrow directory | Use an exact path or an existing index to locate a game. Ask for its path if neither identifies it. The Codex filesystem search rule applies before any shell tool call. |
 | Lab runs must not stall the PC with disk writes | Captured frames go to memory and runs share one unpacked game: `tools/nx2/prove_fix.py`, `tools/nx2/benchmark.py` |
 | One utilization reading does not mean the GPU is busy | `nx2-lab-automation` skill |
+| Account for both RAM and swap changes when estimating a run's system-wide memory impact; distinguish that estimate from process ownership | Review before-and-after system measurements together and state their limits |
 | Benchmark charts need readable text and distinguishable series in dark mode | Preview charts in dark mode with explicit high-contrast text and distinct series colors; visual review is required |
-| Measure FPS with an unlocked frame rate; a 60 fps cap hides the cost | `tools/nx2/benchmark.py` unlocks every run unless `--capped` is given; `tools/nx2/test_benchmark.py` |
-| Do not spend launch after launch on one tool problem | `tools/nx2/benchmark.py` stops at the first failure, checks saved screenshots before a launch and holds one game open (`--hold`); `tools/nx2/test_benchmark.py`, `tools/nx2/test_benchmark_step.py`, `tools/nx2/test_benchmark_screens.py` |
+| Measure FPS with an unlocked frame rate; a 60 fps cap hides the cost | `tools/nx2/benchmark.py` unlocks every run unless `--capped` is given; `tools/tests/test_benchmark.py` |
+| Do not spend launch after launch on one tool problem | `tools/nx2/benchmark.py` stops at the first failure, checks saved screenshots before a launch and holds one game open (`--hold`); `tools/tests/test_benchmark.py`, `tools/tests/test_benchmark_step.py`, `tools/tests/test_benchmark_screens.py` |
 | Ask before downloading an SDK or toolchain or accepting its licence, and name the system package to install | `tools/portability-check.py` never downloads anything; a missing toolchain is a `SKIPPED` line that says what to install |
 | Fix detected errors and warnings yourself instead of leaving them to the user | `tools/agent-guard.py` keeps a Claude Code session working until they are gone ([Agent guard](../developer/agent-guard.mdx)); `hooks/pre-push` blocks errors for everyone |
 | Do not ask for a relaunch when a live switch can test it | `AGENTS.md` |
+| Do not wait for the user's decision before a live debug experiment; announce it, watch for a freeze and restore it | `nx2-debug-server` skill |
 | Work on a branch in the existing checkout; never create another folder (worktree or clone) | `tools/checkout-guard.py`: `hooks/post-checkout` fails `git worktree add` for everyone with the tracked hooks; the Claude Code hook in [Development](../Development.mdx#extra-checkouts) blocks it beforehand |
+| "To-do list" means `todo.txt`, per module and mirrored in the root, not GitHub issues | `tools/todo.py` keeps both in step, `tools/map-hook.py` shows open items; `AGENTS.md` |
+| Do not send the same answer twice after a hook reminder | `tools/todo-guard.py` asks only for a short note on what was recorded; `tools/tests/test_todo_guard.py` fails when it asks for the answer again |
+| A review of NVN performance can refer to uncommitted work in a thread that also contains a UI commit | Check both the working diff and the commit against the requested subsystem. Lead with the NVN changes, the calls they affect and the evidence from the requested game. |
+| An original upstream performance baseline must predate the optimizations under test | Resolve the recorded upstream parent before the first integration. Verify the source tree and frozen executable hash against each launch. Label an intermediate optimized build as an incremental control and keep JIT and AOT results separate. |
+| Refer to the user's machine as a device, not a PC | `.claude/skills/qt-ui-ux/SKILL.md` UI wording rule; cloud wizard wording tests |

@@ -38,12 +38,12 @@ static LONG WINAPI FakePageFaultHandler(PEXCEPTION_POINTERS info) {
     {
         std::lock_guard lock(vector_regions_mutex);
         for (auto region: vector_regions) {
-            auto addr_shifted = exception_addr >> HostPageBits;
+            auto addr_shifted = exception_addr >> HostPage.shift;
             if (region.first <= addr_shifted && addr_shifted < region.second) {
                 addr = addr_shifted;
             }
 
-            if (auto addr_ = (exception_addr + 0x40) >> HostPageBits; addr_ != addr_shifted && region.first <= addr_ && addr_ < region.second) {
+            if (auto addr_ = (exception_addr + 0x40) >> HostPage.shift; addr_ != addr_shifted && region.first <= addr_ && addr_ < region.second) {
                 addr2 = addr_;
             }
 
@@ -60,12 +60,12 @@ static LONG WINAPI FakePageFaultHandler(PEXCEPTION_POINTERS info) {
     LOG_ERROR(HW_Memory, "Accessing an unallocated region of a SparseLargeVector at {:#x}; this shouldn't happen and is likely a Dynarmic error!", exception_addr);
 
     if (addr != 0) {
-        if (!CommitVectorPage(addr << HostPageBits, false)) {
+        if (!CommitVectorPage(addr << HostPage.shift, false)) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
     }
     if (addr2 != 0) {
-        if (!CommitVectorPage(addr2 << HostPageBits, false)) {
+        if (!CommitVectorPage(addr2 << HostPage.shift, false)) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
     }
@@ -81,7 +81,7 @@ bool CommitVectorPage(uintptr_t addr, bool write) noexcept {
     } else if (info.State == MEM_COMMIT) {
         DWORD old_protect {};
         auto perm = write ? PAGE_READWRITE : PAGE_READONLY;
-        if (!VirtualProtect(reinterpret_cast<void*>(addr), HostPageSize, perm, &old_protect)) {
+        if (!VirtualProtect(reinterpret_cast<void*>(addr), HostPage.size, perm, &old_protect)) {
             LOG_ERROR(HW_Memory, "Failed to change permissions of large buffer region at {:#x}, error {}", addr, GetLastError());
             return false;
         }
@@ -92,7 +92,7 @@ bool CommitVectorPage(uintptr_t addr, bool write) noexcept {
     }
 
     auto perm = write ? PAGE_READWRITE : PAGE_READONLY;
-    void* res2 = VirtualAlloc(reinterpret_cast<LPVOID>(addr), HostPageSize, MEM_COMMIT, perm);
+    void* res2 = VirtualAlloc(reinterpret_cast<LPVOID>(addr), HostPage.size, MEM_COMMIT, perm);
     if (res2 == nullptr) {
         LOG_ERROR(HW_Memory, "Failed to commit large buffer region at {:#x}, error {}", addr, GetLastError());
         return false;
@@ -107,7 +107,7 @@ bool CommitVectorPage(uintptr_t addr, bool write) noexcept {
 #endif
 
 void* AllocateMemoryPages(std::size_t size) noexcept {
-    if (auto page = HostPageSize; size % page != 0) {
+    if (auto page = HostPage.size; size % page != 0) {
         LOG_WARNING(HW_Memory, "Allocating unaligned large vector with size {:#x}; aligning to {} page size", size, page);
         size = AlignUp(size, page);
     }
@@ -117,7 +117,7 @@ void* AllocateMemoryPages(std::size_t size) noexcept {
 
     if (base != nullptr) {
         std::lock_guard lock(vector_regions_mutex);
-        vector_regions.emplace_back(reinterpret_cast<u64>(base) >> HostPageBits, (reinterpret_cast<u64>(base) + size) >> HostPageBits);
+        vector_regions.emplace_back(reinterpret_cast<u64>(base) >> HostPage.shift, (reinterpret_cast<u64>(base) + size) >> HostPage.shift);
 
         static std::once_flag flag;
         std::call_once(flag, []() { AddVectoredExceptionHandler(1, FakePageFaultHandler); });
@@ -136,14 +136,14 @@ void* AllocateMemoryPages(std::size_t size) noexcept {
 }
 
 void FreeMemoryPages(void* base, [[maybe_unused]] std::size_t size) noexcept {
-    if (auto page = HostPageSize; size % page != 0) {
+    if (auto page = HostPage.size; size % page != 0) {
         size = AlignUp(size, page);
     }
     if (!base)
         return;
 #ifdef _WIN32
     std::lock_guard lock(vector_regions_mutex);
-    std::erase_if(vector_regions, [base](const auto& r) {return r.first == reinterpret_cast<u64>(base) >> HostPageBits; });
+    std::erase_if(vector_regions, [base](const auto& r) {return r.first == reinterpret_cast<u64>(base) >> HostPage.shift; });
     ASSERT(VirtualFree(base, 0, MEM_RELEASE));
 #else
     ASSERT(munmap(base, size) == 0);

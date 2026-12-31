@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: 2020 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <algorithm>
-#include "common/settings.h"
 #include "input_common/helpers/touch_from_buttons.h"
 
 namespace InputCommon {

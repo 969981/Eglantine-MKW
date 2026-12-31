@@ -7,6 +7,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -37,8 +38,29 @@ struct UploadPiece {
     }
 };
 
+struct PackedDepthUpload {
+    u32 input_bytes{};
+    u32 depth_bytes{};
+    bool depth_high{};
+    bool float_depth{};
+    bool stencil{};
+
+    [[nodiscard]] u64 StencilOffset(u64 texels) const {
+        return Common::AlignUp(texels * depth_bytes, u64{4});
+    }
+
+    [[nodiscard]] u64 StagingSize(u64 texels) const {
+        return stencil ? StencilOffset(texels) + texels : texels * depth_bytes;
+    }
+
+    [[nodiscard]] bool Unpack(std::span<const u8> packed, std::span<u8> staging) const;
+};
+
+[[nodiscard]] std::optional<PackedDepthUpload> PlanPackedDepthUpload(const HostFormat& host,
+                                                                    BlockInfo block);
+
 struct UploadPlan {
-    enum class Decode : u8 { None, Astc, Bcn };
+    enum class Decode : u8 { None, Astc, Bcn, PackedDepth };
 
     std::vector<UploadPiece> pieces;
     u64 staging_size{};
@@ -46,6 +68,7 @@ struct UploadPlan {
     Decode decode{Decode::None};
     VkImageAspectFlags aspect{VK_IMAGE_ASPECT_COLOR_BIT};
     const char* unsupported{nullptr};
+    std::optional<PackedDepthUpload> packed_depth;
 };
 
 struct UploadStats {
@@ -94,6 +117,13 @@ void CopyUploadBytes(u8* destination, const u8* source, size_t size);
 [[nodiscard]] ParallelTask StartUploadRead(std::function<bool(u64, u8*, size_t)> read, u64 address,
                                            u8* destination, size_t size,
                                            std::shared_ptr<std::atomic<bool>> failed);
+
+[[nodiscard]] inline bool RetainGuestHashes(const Storage& s, const Pool* tracked_pool,
+                                             u32 gpu_levels) {
+    return !tracked_pool || tracked_pool->serial == 0 || gpu_levels != 0 ||
+           (s.origin == StorageOrigin::Cpu && s.dynamic && s.pool_serial != tracked_pool->serial &&
+            tracked_pool->raw_write_gen != 0);
+}
 
 [[nodiscard]] u64 HashGuestBytes(const u8* data, u64 size);
 [[nodiscard]] u64 HashGuestLevel(const Storage& s, const UploadPlan& plan, u32 level,

@@ -12,6 +12,9 @@
 #include <iterator>
 #include <cstring>
 #include <memory>
+#include <limits>
+#include <new>
+#include <type_traits>
 
 namespace Common {
 
@@ -75,6 +78,23 @@ public:
             buffer = std::make_unique_for_overwrite<T[]>(buffer_capacity);
         }
         last_requested_size = size;
+    }
+
+    [[nodiscard]] bool try_resize_destructive(size_type size) noexcept
+        requires(std::is_trivially_default_constructible_v<T> && std::is_trivially_destructible_v<T>) {
+        if (size > buffer_capacity) {
+            if (size > static_cast<size_type>((std::numeric_limits<difference_type>::max)()) / sizeof(T)) {
+                return false;
+            }
+            std::unique_ptr<T[]> next{new (std::nothrow) T[size]};
+            if (!next) {
+                return false;
+            }
+            buffer = std::move(next);
+            buffer_capacity = size;
+        }
+        last_requested_size = size;
+        return true;
     }
 
     [[nodiscard]] pointer data() noexcept {

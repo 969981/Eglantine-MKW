@@ -208,6 +208,70 @@ TEST_CASE("ShaderPrecache: tensor flags only change the key for HMMA programs",
     CHECK(restored->options.compact_tensor);
 }
 
+TEST_CASE("Native compute retries supported half precision HMMA after the device test",
+          "[video_core][tensor][ampere]") {
+    using namespace Shader::Ampere;
+    constexpr Instruction multiply{{0x1018723c, 0x20, 0x08ff, 0}};
+    constexpr Instruction accumulate{{0x0418723c, 0x08, 0x0818, 0}};
+    constexpr Instruction exit{{0x0000794d, 0, 0x03800000, 0}};
+    constexpr std::array program{multiply, accumulate, exit};
+
+    SECTION("a successful retry persists the compact translation in the shader key") {
+        LoweringOptions options{.native_code_address = 0x2000};
+        const auto analysis = VideoCommon::AnalyzeNativeShader(program, options, true);
+        REQUIRE(analysis);
+        CHECK(analysis.instruction_count == program.size());
+        CHECK(options.native_code_address == 0x2000);
+        CHECK(options.tensor);
+        CHECK(options.compact_tensor);
+        constexpr std::array<u64, 10> header{};
+        const auto packed = PackNativeAmpereCode(header, program, options, false);
+        const auto restored = UnpackNativeAmpereCode(packed);
+        REQUIRE(restored);
+        CHECK(restored->options.tensor);
+        CHECK(restored->options.compact_tensor);
+    }
+    SECTION("the ordinary path and previously selected lowering keep their options") {
+        LoweringOptions options{};
+        CHECK(VideoCommon::AnalyzeNativeShader(std::array{exit}, options, true));
+        CHECK_FALSE(options.tensor);
+        CHECK_FALSE(options.compact_tensor);
+        options.tensor = true;
+        CHECK(VideoCommon::AnalyzeNativeShader(program, options, true));
+        CHECK_FALSE(options.compact_tensor);
+    }
+    SECTION("without a verified backend the original refusal stands") {
+        LoweringOptions options{};
+        const auto original = AnalyzeProgram(program);
+        REQUIRE_FALSE(original);
+        const auto analysis = VideoCommon::AnalyzeNativeShader(program, options, false);
+        CHECK_FALSE(analysis);
+        CHECK(analysis.error == original.error);
+        CHECK(analysis.error_offset == original.error_offset);
+        CHECK_FALSE(options.tensor);
+        CHECK_FALSE(options.compact_tensor);
+    }
+    SECTION("a mixed program keeps the original refusal for the caller's fallback") {
+        for (const Instruction& other : std::array{
+                 Instruction{{0x0418023c, 0x08, 0x0818, 0}},
+                 Instruction{{0x0418723c, 0x08, 0x0018, 0}},
+                 Instruction{{0x0418723c, 0x08, 0x1818, 0}},
+                 Instruction{{0x0418723c, 0x09, 0x0818, 0}},
+             }) {
+            const std::array mixed{multiply, other, exit};
+            LoweringOptions options{};
+            const auto original = AnalyzeProgram(mixed);
+            REQUIRE_FALSE(original);
+            const auto analysis = VideoCommon::AnalyzeNativeShader(mixed, options, true);
+            CHECK_FALSE(analysis);
+            CHECK(analysis.error == original.error);
+            CHECK(analysis.error_offset == original.error_offset);
+            CHECK_FALSE(options.tensor);
+            CHECK_FALSE(options.compact_tensor);
+        }
+    }
+}
+
 TEST_CASE("ShaderPrecache: restored Ampere gather analysis stops at branch targets",
           "[video_core][ampere]") {
     using namespace Shader::Ampere;

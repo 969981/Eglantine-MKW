@@ -52,6 +52,8 @@ enum class PresentFrameGenAction {
         return "Lsfg";
     case Settings::FrameGenType::Fsr3:
         return "Fsr3";
+    case Settings::FrameGenType::ApexNr:
+        return "ApexNr";
     }
     return "unknown";
 }
@@ -105,7 +107,7 @@ private:
     struct Chain;
 
     [[nodiscard]] bool SelectChain(const Device& device, MemoryAllocator& allocator,
-                                   const Target& wanted);
+                                   const Target& wanted, vk::CommandBuffer cmdbuf);
     void Reset();
 
     NotAppliedWarning not_applied_warning;

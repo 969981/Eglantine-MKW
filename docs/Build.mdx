@@ -22,7 +22,7 @@ cmake --preset release
 cmake --build build --parallel
 ```
 
-The presets use Clang; on Windows use `cmake --preset windows-clang-cl` after loading the Visual C++ environment. Use `cmake --preset release-tests` to configure the test target when needed; tests are off by default so the normal build graph stays smaller. For the optional [ScarletNX CPU backend](./user/Performance#scarletnx-cpu-backend), add `-DENABLE_SCARLETNX=ON` to the configure command for a native build. Windows and Linux daily packages enable it by default. An explicit `-DENABLE_SCARLETNX=OFF` overrides this default.
+The presets use Clang. On Windows use `cmake --preset windows-clang-cl` after loading the Visual C++ environment. Use `cmake --preset release-tests` to configure the test target when needed. Tests are off by default. Emulator builds include the [ScarletNX CPU backend](./user/Performance#scarletnx-cpu-backend).
 
 The supported targets are Linux on x86-64 and ARM64, Android on ARM64, Windows on x86-64 with clang-cl, macOS on Apple Silicon, and FreeBSD on x86-64. Clang is the only supported compiler family: `clang`/`clang++` on Unix, AppleClang on macOS, and clang-cl on Windows against the MSVC ABI. Put Clang, Clang++ and GNU `patch` (or `gpatch`) on PATH. Windows builds use Ninja in a Visual Studio developer shell with the C++ Clang tools component; Visual Studio supplies the MSVC headers, libraries and linker, and Clang builds the pinned recompiler for the same ABI. Run `build/bin/tests "[scarletnx],[cpu-backend]"` in a test build.
 
@@ -163,6 +163,8 @@ The single-configuration build types are `Debug`, `Release`, `RelWithDebInfo`, a
 3. Configure the project with the Ninja generator and specify `clang-cl` as both the C and C++ compiler (see the Windows command-line tab).
 4. Open the cloned directory as a CMake project in Visual Studio and build.
 
+During configure, CMake uses the `clang.exe` driver from the Visual Studio LLVM tools to build the `ctil1` host code generator with Ninja.
+
 </details>
 
 ## Troubleshooting
@@ -201,6 +203,20 @@ python3 tools/configure.py
 
 Options whose prerequisite is disabled are dimmed and cannot be toggled. The defaults use `Release`, Ninja, the `build` directory, `ccache` when it is installed, `ENABLE_UPDATE_CHECKER=ON`, and the bundled-dependency flags from the CI workflows for your platform.
 
+The Qt frontend requires **Qt 6.8 or newer**; CMake rejects older versions. CI and release builds use Qt 6.8.3, and `tools/configure.py` selects a matching Qt automatically. It honors `--qt-prefix`, `Qt6_DIR`, `QT_ROOT_DIR`, `QTDIR`, and `CMAKE_PREFIX_PATH`, then looks for a Qt installation under `~/Qt` (as created by `aqtinstall`), preferring 6.8.3 and otherwise the newest 6.8+ installation, and finally falls back to the system Qt when it is new enough. If Qt 6.8+ is not found, configuration stops with an error instead of generating a build that renders incorrectly on Wayland. Switching a build directory to a different Qt clears its cached Qt entries automatically.
+
+```sh
+python3 tools/configure.py --qt-prefix ~/Qt/6.8.3/gcc_64
+```
+
+Use the Qt prefix for your platform instead of `gcc_64` where needed (for example `msvc2022_64` on Windows or `macos` on macOS).
+
+To install that Qt version locally with `aqtinstall`:
+
+```sh
+aqt install-qt linux desktop 6.8.3 linux_gcc_64 -m qtcharts
+```
+
 Non-interactive uses:
 
 ```sh
@@ -209,6 +225,7 @@ python3 tools/configure.py --dry-run               # print the CMake command
 python3 tools/configure.py --no-tui -B build/release
 python3 tools/configure.py --no-tui --build -j 8
 python3 tools/configure.py --define EGLANTINE_RELEASE_PLATFORM=linux-aarch64
+python3 tools/configure.py --qt-prefix ~/Qt/6.8.3/gcc_64
 ```
 
 ### On Qt Creator
@@ -229,9 +246,77 @@ The Qt application is built to:
 
 The optional SDL command-line frontend (`YUZU_CMD`, enabled by default on non-Android builds) is output as `eden-cli` in the same `build/bin` directory.
 
+## Precompiled headers on Windows
+
+The `windows-clang-cl` preset and Windows CI precompile headers for selected
+emulator targets by default. From a Visual Studio developer shell, run
+
+```sh
+cmake --preset windows-clang-cl
+cmake --build --preset windows-clang-cl --parallel
+```
+
+Files with their own compile definitions build without the target's
+precompiled header so clang-cl sees the definitions for that file.
+These targets invoke clang-cl directly when the C++ launcher is sccache or
+ccache. Other targets and C compilations keep their configured launchers.
+To use the compiler cache across all targets, configure with
+`-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON`. This also disables precompiled
+headers in bundled dependencies. Remove the override with
+`-U CMAKE_DISABLE_PRECOMPILE_HEADERS`.
+
+## Faster cold builds on Linux
+
+For a first build or a machine with an empty compiler cache, use the
+`release-cold` preset. It builds both frontends with Release optimizations
+in a separate `build-cold` directory and disables the top-level ccache
+launcher. ScarletNX has its own compiler cache setting.
+
+```sh
+cmake --preset release-cold
+cmake --build --preset release-cold --parallel
+```
+
+On Linux, builds without a C++ compiler launcher precompile frequently used
+standard library, third-party and project headers separately for each
+selected target. The core shares kernel and IPC declarations, and the Qt
+frontend shares widget and configuration headers. The NVN context sources
+have a separate precompiled header so editing a draw declaration leaves
+unrelated video files alone.
+
+Editing a precompiled header or one of its dependencies rebuilds all sources
+that use it in that target. Sources with different exception settings compile
+separately. Set `-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON` to disable precompiled
+headers across the build, including bundled dependencies.
+
+Use `release` for repeated clean builds or switching between worktrees with
+a populated cache. See the [full build measurements](./developer/modernization-baseline#full-emulator-builds)
+for the cold and incremental timings.
+
+Native Linux Ninja builds use the configured Clang C compiler and Ninja
+for the `ctil1` host tool under `<build>/ctil-ninja`. The host tool builds
+with up to four jobs during configuration.
+Set `CMAKE_BUILD_PARALLEL_LEVEL` in the environment before running CMake
+to choose a different limit.
+
 ## Faster rebuilds
 
-`USE_CCACHE=ON` — the default for the CMake presets and `tools/configure.py` — runs the compiler through [ccache](https://ccache.dev/). The module rewrites absolute paths under the checkout to paths relative to the build directory before hashing, and keeps the working directory and compiler timestamp out of the key, so the same sources compiled in another git worktree hit the shared cache and a fresh worktree mostly links instead of compiling. Entries only match when the build directory sits at the checkout root with the same name (`build`), as the presets and `tools/configure.py` do.
+`USE_CCACHE=ON` runs the compiler through [ccache](https://ccache.dev/).
+All presets except `release-cold` request it. The launcher rewrites paths
+under the checkout relative to the build directory and checks compiler
+contents. For cache sharing across worktrees, use matching compiler flags
+and the same relative build directory in each checkout.
+
+With ccache 4.8 or newer, CMake passes the cache settings directly to ccache,
+saving one process per compile. Older versions and compiler symlinks to ccache
+use the environment wrapper. On Linux, `USE_FASTER_LINKER=ON` also checks
+whether Clang can find lld in its own toolchain when neither mold nor
+an unversioned `ld.lld` is on the search path.
+
+If `ccache -sv` reports many precompiled header misses for bundled SDL3,
+try `-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON` for repeated clean builds with
+a warm cache. This affects all targets and can slow down cold builds.
+Reconfigure with `-U CMAKE_DISABLE_PRECOMPILE_HEADERS` to restore the defaults.
 
 Give the cache room. The 5 GiB default fills up on this project and constantly evicts useful objects:
 
@@ -240,7 +325,14 @@ ccache --max-size 20G
 ccache --show-stats
 ```
 
-A linked worktree also gets a `.cache/cpm` symlink to the main checkout's package cache at configure time, so dependencies are not downloaded again. Set `CPM_SOURCE_CACHE` in the environment to share a different directory instead. Re-run CMake on an existing build directory after upgrading so it picks up the new compiler launcher; changing the launcher rebuilds everything once.
+A linked worktree also gets a `.cache/cpm` symlink to the main checkout's
+package cache at configure time. Set `CPM_SOURCE_CACHE` in the environment
+to share a different directory. When another worktree has cached the same
+package version with different patches, the new variant uses a sibling
+directory with a patch key suffix. Both worktrees can keep their sources.
+
+Re-run CMake on an existing build directory after upgrading so it picks up
+the new compiler launcher. Changing the launcher rebuilds everything once.
 
 ## Scripts
 

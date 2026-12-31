@@ -14,7 +14,6 @@
 #include <iterator>
 
 #include "common/assert.h"
-#include <boost/variant/detail/apply_visitor_binary.hpp>
 #include "dynarmic/mcl/bit.hpp"
 #include "common/common_types.h"
 #include "common/container/unordered_map.h"

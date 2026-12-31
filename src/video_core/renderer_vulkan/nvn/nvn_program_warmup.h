@@ -18,6 +18,7 @@
 #include <variant>
 #include <vector>
 
+#include "common/game_presets.h"
 #include "video_core/renderer_vulkan/nvn/nvn_input_use.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_cache.h"
 
@@ -31,10 +32,42 @@ namespace Vulkan::Nvn::Detail {
     return large_program && live_workers >= 4 ? 1 : 0;
 }
 
+[[nodiscard]] constexpr bool IsLargeStage(size_t code_bytes) {
+    return code_bytes > 128 * 1024;
+}
+
 class ProgramWarmup {
 public:
     using Clock = std::chrono::steady_clock;
     using Stages = std::array<StageProgram, STAGE_COUNT>;
+
+    struct WorkerLimits {
+        size_t play;
+        size_t light;
+        size_t loading;
+        bool defer_guesses;
+
+        [[nodiscard]] static WorkerLimits ForDevice(size_t threads, bool nvidia,
+                                                    const PipelineCacheOptions& options) {
+            return {
+                .play = std::clamp<size_t>(threads / 4, 1, 4),
+                .light = std::clamp<size_t>(threads / 2, 1, 8),
+                .loading = std::clamp<size_t>(threads * 3 / 4, 1, 12),
+                .defer_guesses = nvidia && options.async_compile &&
+                                 options.title_id != Settings::MarioKartWorldProgramId,
+            };
+        }
+
+        [[nodiscard]] size_t ForFrame(bool is_loading, bool light_frames, bool cache_only) const {
+            if (defer_guesses && cache_only) {
+                return 0;
+            }
+            if (is_loading) {
+                return loading;
+            }
+            return light_frames ? light : (defer_guesses ? 0 : play);
+        }
+    };
 
     struct Recipe {
         GraphicsFixedState state;
@@ -46,6 +79,7 @@ public:
         std::shared_ptr<const void> owner;
         Recipe recipe;
         std::optional<Clock::time_point> created{};
+        bool large{};
     };
 
     struct ComputeWork {
@@ -104,6 +138,7 @@ public:
     [[nodiscard]] std::optional<ComputeWork> NextCompute();
 
     std::optional<Clock::time_point> FinishSlow(const Stages& stages, Clock::time_point finished);
+    void FinishLarge();
     [[nodiscard]] std::vector<SlowUse> TakeSlowUses() {
         return std::exchange(slow_uses, {});
     }
@@ -122,6 +157,7 @@ public:
         size_t pending{};
         size_t guesses{};
         size_t alternates{};
+        size_t large{};
     };
 
     [[nodiscard]] const FirstUses& Uses() const {
@@ -129,7 +165,7 @@ public:
     }
 
     [[nodiscard]] Sizes Backlog() const {
-        return {pending.Size(), guesses.Size(), alternates.Size()};
+        return {pending.Size(), guesses.Size(), alternates.Size(), waiting_large.size()};
     }
 
     [[nodiscard]] bool TakeChanged() {
@@ -290,6 +326,7 @@ private:
     void Apply(const ComputeCandidate& note);
 
     [[nodiscard]] static bool IsGraphicsProgram(const Stages& stages);
+    [[nodiscard]] static bool IsLarge(const Stages& stages);
     [[nodiscard]] static Program Identify(const Stages& stages);
     [[nodiscard]] static Signature Describe(const Stages& stages);
     [[nodiscard]] static Shape ShapeOf(const Stages& stages);
@@ -323,6 +360,8 @@ private:
     Queue guesses;
     Queue alternates;
     std::deque<Candidate> settled;
+    std::vector<Candidate> waiting_large;
+    bool large_running{};
     bool feeds_missing_inputs{};
     std::map<u64, ShapeUse> geometry_shapes;
     std::map<u64, ShapeUse> fragment_shapes;

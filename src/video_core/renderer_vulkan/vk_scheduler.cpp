@@ -19,8 +19,11 @@
 
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 
+#include "common/core_pinning.h"
+#include "common/crash_diagnostics.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/switches.h"
 #include "common/thread.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/nx2_perf.h"
@@ -39,6 +42,19 @@
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
+namespace {
+bool BufferArenaEnabledByEnv() {
+    static const bool enabled = [] {
+        const char* const value = Common::Switch::Get("EDEN_NX2_BUFFER_ARENA");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    static const bool follower = [] {
+        const char* const value = Common::Switch::Get("EDEN_NX2_RENDER_FOLLOWER");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled || follower;
+}
+}
 
 void Scheduler::CommandChunk::ExecuteAll(vk::CommandBuffer cmdbuf, Scheduler& scheduler) {
     auto command = first;
@@ -56,6 +72,7 @@ void Scheduler::CommandChunk::ExecuteAll(vk::CommandBuffer cmdbuf, Scheduler& sc
 
 Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
     : device{device_}, state_tracker{state_tracker_},
+      buffer_arena{BufferArenaEnabledByEnv() || VideoCommon::GpuSplit::UnlendEnabled()},
       master_semaphore{std::make_unique<MasterSemaphore>(device)},
       command_pool{std::make_unique<CommandPool>(*master_semaphore, device)},
       upload_batch{std::make_unique<UploadBatch>()} {
@@ -83,6 +100,7 @@ Scheduler::GpuTimeScope::~GpuTimeScope() {
 }
 
 u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
+    JoinRecorders();
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
         VideoCommon::GpuSplit::CheckOwner("Scheduler::Flush");
     }
@@ -94,8 +112,9 @@ u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
 }
 
 bool Scheduler::DeferFlush() {
+    JoinRecorders();
     static const s64 interval_us = [] {
-        const char* value = std::getenv("EDEN_NX2_FENCE_FLUSH_US");
+        const char* value = Common::Switch::Get("EDEN_NX2_FENCE_FLUSH_US");
         if (value != nullptr) {
             return static_cast<s64>(std::atoll(value));
         }
@@ -123,11 +142,16 @@ bool Scheduler::DeferListCopyFlush() {
 }
 
 void Scheduler::FlushDeferred() {
+    JoinRecorders();
     const u64 tick = deferred_flush_tick.load(std::memory_order_acquire);
     if (tick == 0) {
         return;
     }
     auto& split = VideoCommon::GpuSplit::Get();
+    if (VideoCommon::GpuSplit::OnRenderThread()) {
+        Flush();
+        return;
+    }
     if (!VideoCommon::GpuSplit::OnBackThread() && split.BackRunning()) {
         if (WaitSubmitted(tick) || split.BackRunning()) {
             return;
@@ -163,6 +187,57 @@ bool Scheduler::WaitSubmitted(u64 tick) {
     }
 }
 
+VkResult Scheduler::TryWait(u64 tick, double target_fps, bool may_flush) {
+    auto& split = VideoCommon::GpuSplit::Get();
+    if (tick > 0 && !VideoCommon::GpuSplit::OnBackThread() && split.BackRunning()) {
+        if (!WaitSubmitted(tick) && !split.BackRunning() &&
+            tick >= master_semaphore->CurrentTick()) {
+            if (const VkResult result = FlushForWait(tick); result != VK_SUCCESS) {
+                return result;
+            }
+        }
+        if (const VkResult result = master_semaphore->TryWait(tick); result != VK_SUCCESS) {
+            return result;
+        }
+    } else if (tick > 0 && (may_flush || WaitForSubmission(tick))) {
+        if (tick >= master_semaphore->CurrentTick()) {
+            if (const VkResult result = FlushForWait(tick); result != VK_SUCCESS) {
+                return result;
+            }
+        }
+        if (const VkResult result = master_semaphore->TryWait(tick); result != VK_SUCCESS) {
+            return result;
+        }
+    }
+    if (Settings::values.use_speed_limit.GetValue() && target_fps > 0.0) {
+        auto now = std::chrono::steady_clock::now();
+        if (last_target_fps != target_fps) {
+            frame_interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(1.0 / target_fps));
+            max_frame_count = static_cast<int>(0.1 * target_fps);
+            last_target_fps = target_fps;
+            frame_counter = 0;
+            start_time = now;
+        }
+        frame_counter++;
+        auto target_time = start_time + frame_interval * frame_counter;
+        if (target_time >= now) {
+            constexpr auto spin_tail = std::chrono::milliseconds(1);
+            auto sleep_time = target_time - now;
+            if (sleep_time > spin_tail * 2) {
+                std::this_thread::sleep_for(sleep_time - spin_tail);
+            }
+            while (std::chrono::steady_clock::now() < target_time) {
+                std::this_thread::yield();
+            }
+        } else if (frame_counter > max_frame_count) {
+            frame_counter = 0;
+            start_time = now;
+        }
+    }
+    return VK_SUCCESS;
+}
+
 VkResult Scheduler::FlushForWait(u64 tick) try {
     Flush();
     return VK_SUCCESS;
@@ -173,6 +248,7 @@ VkResult Scheduler::FlushForWait(u64 tick) try {
 }
 
 void Scheduler::Finish(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
+    JoinRecorders();
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
         VideoCommon::GpuSplit::CheckOwner("Scheduler::Finish");
     }
@@ -193,6 +269,7 @@ void Scheduler::Finish(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore)
 }
 
 void Scheduler::WaitWorker() {
+    JoinRecorders();
     DispatchWork();
 
     {
@@ -204,6 +281,7 @@ void Scheduler::WaitWorker() {
 }
 
 void Scheduler::DispatchWork() {
+    JoinRecorders();
     if (VideoCommon::GpuSplit::check_owner) [[unlikely]] {
         VideoCommon::GpuSplit::CheckOwner("Scheduler::DispatchWork");
     }
@@ -228,8 +306,10 @@ void Scheduler::DispatchWork() {
 }
 
 void Scheduler::RecordUpload(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies) {
+    JoinRecorders();
     if (VideoCommon::GpuSplit::check_owner) {
         VideoCommon::GpuSplit::CheckOwner("Scheduler::RecordUpload");
+        BufferArena::CheckRecord("Scheduler::RecordUpload", std::source_location::current());
     }
     for (const VkBufferCopy& copy : copies) {
         const std::span<const VkBufferCopy> region{&copy, 1};
@@ -340,6 +420,7 @@ void Scheduler::RealizeDeferredClear() {
 
 bool Scheduler::DeferColorClear(const Framebuffer* framebuffer, u32 rt_slot,
                                 const VkClearValue& value) {
+    JoinRecorders();
     if (IsRenderPassActive()) {
         return false;
     }
@@ -354,6 +435,7 @@ bool Scheduler::DeferColorClear(const Framebuffer* framebuffer, u32 rt_slot,
 }
 
 bool Scheduler::DeferDepthStencilClear(const Framebuffer* framebuffer, const VkClearValue& value) {
+    JoinRecorders();
     if (IsRenderPassActive()) {
         return false;
     }
@@ -368,6 +450,7 @@ bool Scheduler::DeferDepthStencilClear(const Framebuffer* framebuffer, const VkC
 }
 
 void Scheduler::FlushDeferredClear() {
+    JoinRecorders();
     if (deferred_clear.framebuffer == nullptr) {
         return;
     }
@@ -376,6 +459,7 @@ void Scheduler::FlushDeferredClear() {
 }
 
 void Scheduler::RequestRenderpass(const Framebuffer* framebuffer) {
+    JoinRecorders();
     if (deferred_clear.framebuffer == framebuffer) {
         RealizeDeferredClear();
         return;
@@ -422,6 +506,7 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
     Common::SetCurrentThreadName("VulkanWorker");
     Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
     Common::SetCurrentThreadToPerformanceCores();
+    Common::PinCurrentThread(Common::PinnedRole::GpuWorker);
 
     const auto TryPopQueue{[this](auto& work) -> bool {
         if (work_queue.empty()) {
@@ -482,7 +567,7 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
 
 void Scheduler::AllocateWorkerCommandBuffer() {
     static const bool reuse_compute_bindings = [] {
-        const char* value = std::getenv("EDEN_VK_COMPUTE_BIND_CACHE");
+        const char* value = Common::Switch::Get("EDEN_VK_COMPUTE_BIND_CACHE");
         return value == nullptr || value[0] != '0';
     }();
     current_cmdbuf = vk::CommandBuffer(command_pool->Commit(), device.GetDispatchLoader(),
@@ -561,6 +646,7 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
             result = master_semaphore->SubmitQueue(cmdbuf, current_upload_cmdbuf, signal_semaphore,
                                                    wait_semaphore, signal_value);
         }
+        Common::CrashDiagnostics::RecordGpuSubmit(signal_value, string_VkResult(result));
         if (result == VK_SUCCESS) {
             if (GPU::Logging::IsActive() &&
                 Settings::values.gpu_log_vulkan_calls.GetValue()) {
@@ -569,6 +655,7 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
             }
             return;
         }
+        Common::CrashDiagnostics::RecordApiFailure("vkQueueSubmit", string_VkResult(result), 0);
         LOG_CRITICAL(Render_Vulkan, "Submitting GPU tick {} failed: {}", signal_value,
                      string_VkResult(result));
         if (result == VK_ERROR_DEVICE_LOST) {
@@ -588,6 +675,7 @@ void Scheduler::AllocateNewContext() {
 }
 
 void Scheduler::InvalidateState() {
+    JoinRecorders();
     ++recording_epoch;
     state.graphics_pipeline = nullptr;
     state.rescaling_defined = false;
@@ -602,6 +690,7 @@ void Scheduler::EndPendingOperations() {
 
 void Scheduler::EndRenderPass()
     {
+        JoinRecorders();
         RealizeDeferredClear();
         if (!state.renderpass) {
             return;
@@ -674,6 +763,7 @@ void Scheduler::EndRenderPass()
 
 void Scheduler::AcquireNewChunk() {
     chunk = TakeReserveChunk();
+    ++recording_chunk;
 }
 
 std::unique_ptr<Scheduler::CommandChunk> Scheduler::TakeReserveChunk() {
@@ -690,7 +780,7 @@ std::unique_ptr<Scheduler::CommandChunk> Scheduler::TakeReserveChunk() {
 namespace {
 bool PassHoldEnabled() {
     static const bool enabled = [] {
-        const char* value = std::getenv("EDEN_NX2_MESH_HOIST");
+        const char* value = Common::Switch::Get("EDEN_NX2_MESH_HOIST");
         return value == nullptr || value[0] != '0';
     }();
     return enabled;

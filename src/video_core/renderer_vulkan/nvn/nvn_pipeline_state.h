@@ -24,6 +24,8 @@
 namespace Vulkan::Nvn {
 
 [[nodiscard]] Shader::Profile MakeProfile(const Device& device);
+[[nodiscard]] bool SupportsRayQuery(const Device& device);
+
 [[nodiscard]] Shader::HostTranslateInfo MakeHostInfo(const Device& device,
                                                      const Shader::Profile& profile);
 [[nodiscard]] bool CooperativeMatrixLoweringEnabled(bool device_cooperative_matrix,
@@ -44,7 +46,8 @@ struct TranslationSwitches {
     std::string tensor_mode;
     u8 tensor_lowering{};
     bool raw_coverage{};
-    bool lean_global_memory{false};
+    bool raw_miss_sampling{};
+    std::optional<bool> lean_global_memory;
     bool direct_unused_atomics{};
     bool native_f32_atomics{};
     bool atomic_reserve{};
@@ -99,9 +102,10 @@ struct TranslationState {
     u32 alpha_ref_bits;
     u8 convert_depth_mode;
     u8 dual_source_blend;
+    u8 alpha_to_coverage;
     std::array<u8, MAX_COLOR_TARGETS> color_output_types;
     std::array<u8, MAX_VERTEX_ATTRIBUTES> vertex_types;
-    std::array<u8, 6> pad;
+    std::array<u8, 5> pad;
 };
 static_assert(sizeof(TranslationState) == 64, "TranslationState must have no padding");
 static_assert(std::is_trivially_copyable_v<TranslationState>);
@@ -168,6 +172,7 @@ struct GraphicsPipelineParams {
     u32 color_outputs_written{};
     bool has_tessellation{};
     bool mesh{};
+    std::optional<VkPrimitiveTopology> emulated_mesh_topology{};
     VertexInputMode vertex_input{VertexInputMode::Static};
     bool dynamic_fixed{};
     bool dynamic_blend{};

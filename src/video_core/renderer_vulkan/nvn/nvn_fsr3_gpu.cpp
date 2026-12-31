@@ -484,11 +484,11 @@ std::shared_ptr<Fsr3Gpu::Resources> Fsr3Gpu::CreateResources(VkExtent2D render_c
     return res;
 }
 
-VkImage Fsr3Gpu::Record(vk::CommandBuffer cmd, Profile profile, Viewport& viewport,
-                        const Inputs& in, std::vector<std::shared_ptr<void>>& keepalive) {
+Fsr3Gpu::Output Fsr3Gpu::Record(vk::CommandBuffer cmd, Profile profile, Viewport& viewport,
+                                 const Inputs& in, std::vector<std::shared_ptr<void>>& keepalive) {
     if (!SupportsSize(in.render_size, in.upscale_size) || in.color == VK_NULL_HANDLE ||
         in.depth == VK_NULL_HANDLE || in.motion_vectors == VK_NULL_HANDLE) {
-        return VK_NULL_HANDLE;
+        return {};
     }
     EnsureProfile(profile);
     const auto& passes = profile_passes[static_cast<size_t>(profile)];
@@ -897,10 +897,8 @@ VkImage Fsr3Gpu::Record(vk::CommandBuffer cmd, Profile profile, Viewport& viewpo
                             cb_rcas},
                  groups(uw, 16), groups(uh, 16));
     }
-    cmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                        MemoryBarrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT));
     viewport.frame_parity = q;
-    return *res->output.image;
+    return {*res->output.image, *res->output.view};
 }
 
 }

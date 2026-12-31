@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -13,7 +14,9 @@
 
 #include "common/literals.h"
 #include "common/scope_exit.h"
+#include "common/switches.h"
 #include "tests/nvn/vulkan_fixture.h"
+#include "video_core/renderer_vulkan/nvn/nvn_draw_resources.h"
 #include "video_core/renderer_vulkan/nvn/nvn_impl.h"
 #include "video_core/renderer_vulkan/nvn/nvn_memory_policy.h"
 
@@ -24,6 +27,60 @@ namespace Nvn = Vulkan::Nvn;
 using Nvn::ImageCacheBudget;
 using Nvn::MemoryFacts;
 using Nvn::MemoryPolicy;
+
+TEST_CASE("NVN limits guest page imports on Linux hosts with little physical memory",
+          "[nvn][host-import-budget]") {
+    const auto limit = MemoryPolicy::HostImportLimit;
+    CHECK(limit(true, true, 16_GiB, 8188_MiB, false) == 512_MiB);
+    CHECK(limit(true, true, 14_GiB, 7_GiB, false) == 512_MiB);
+    CHECK(limit(true, true, 14_GiB - 1, 7_GiB, false) == 0);
+    CHECK(limit(true, true, 8_GiB, 7_GiB, false) == 0);
+    CHECK_FALSE(limit(false, true, 16_GiB, 8_GiB, false));
+    CHECK_FALSE(limit(true, false, 16_GiB, 8_GiB, false));
+    CHECK(limit(true, true, 0, 8_GiB, false) == 0);
+    CHECK_FALSE(limit(true, true, 0, 8_GiB, true));
+    CHECK_FALSE(limit(true, true, 16_GiB + 1, 8_GiB, false));
+    CHECK_FALSE(limit(true, true, 16_GiB, 7_GiB - 1, false));
+    CHECK_FALSE(limit(true, true, 16_GiB, 8_GiB, true));
+}
+
+TEST_CASE("NVN demand imports return unused capacity after failure and retirement",
+          "[nvn][host-import-budget]") {
+    auto budget = std::make_shared<Nvn::HostImportBudget>(192_MiB, 8);
+    constexpr u64 base = 1_GiB;
+    Nvn::HostImportReservation large;
+    CHECK_FALSE(large.TryReserve(budget, base, 0, 2_GiB));
+    CHECK_FALSE(large.TryReserve(budget, base, 128_MiB + 1, 2_GiB));
+    CHECK_FALSE(large.TryReserve(budget, base, 128_MiB, 896_MiB - 1));
+    REQUIRE(large.TryReserve(budget, base, 128_MiB, 896_MiB));
+    CHECK_FALSE(large.TryReserve(budget, base, 1_MiB, 2_GiB));
+    CHECK(budget->Remaining() == 64_MiB);
+    CHECK_FALSE(budget->Overlaps(base - 1, 1));
+    CHECK(budget->Overlaps(base - 1, 2));
+    CHECK(budget->Overlaps(base, 1));
+    CHECK_FALSE(budget->Overlaps(base + 128_MiB, 1));
+    CHECK_FALSE(budget->Overlaps(base + 1, 0));
+    {
+        Nvn::HostImportReservation other;
+        CHECK_FALSE(other.TryReserve(budget, base, 64_MiB + 1, 2_GiB));
+        REQUIRE(other.TryReserve(budget, base, 64_MiB, 2_GiB));
+        CHECK(budget->Remaining() == 0);
+        large.Release();
+        large.Release();
+        CHECK(budget->Remaining() == 128_MiB);
+        CHECK(budget->Overlaps(base, 4));
+        CHECK_FALSE(budget->Overlaps(base + 64_MiB, 1));
+        REQUIRE(large.TryReserve(budget, base, 64_MiB, 2_GiB));
+        Nvn::HostImportReservation third;
+        CHECK_FALSE(third.TryReserve(budget, base, 1_MiB, 2_GiB));
+        CHECK(budget->Remaining() == 64_MiB);
+    }
+    CHECK(budget->Remaining() == 128_MiB);
+    CHECK(budget->Overlaps(base, 4));
+    large.Release();
+    CHECK_FALSE(budget->Overlaps(base, 4));
+    CHECK(budget->Remaining() == 192_MiB);
+}
 
 struct Card {
     const char* name;
@@ -84,15 +141,8 @@ MemoryFacts Facts(const Card& card, u64 others, u64 images) {
 }
 
 void SetEnvironment(const char* name, const char* value) {
-#ifdef _WIN32
-    _putenv_s(name, value);
-#else
-    if (*value != '\0') {
-        setenv(name, value, 1);
-    } else {
-        unsetenv(name);
-    }
-#endif
+    Common::Switch::Set(name, *value == '\0' ? std::nullopt
+                                             : std::optional<std::string_view>{value});
 }
 
 }
@@ -254,7 +304,7 @@ TEST_CASE("NVN memory policy is not changed on a large card by a passing budget 
 
 TEST_CASE("NVN memory policy places pools and compressed images by a pretend budget",
           "[nvn][nvn-memory-policy][vulkan]") {
-    if (std::getenv("EDEN_NX2_VRAM_LIMIT_MIB") != nullptr) {
+    if (Common::Switch::Find("EDEN_NX2_VRAM_LIMIT_MIB") != nullptr) {
         SKIP("EDEN_NX2_VRAM_LIMIT_MIB is already set");
     }
     SetEnvironment("EDEN_NX2_VRAM_LIMIT_MIB", "1024");
@@ -327,4 +377,183 @@ TEST_CASE("NVN memory policy places pools and compressed images by a pretend bud
     impl.allocator->SetLimitedMemory(false);
     const auto off = make_image(VK_FORMAT_BC7_UNORM_BLOCK, 11);
     CHECK(image_spills() == 1);
+}
+
+TEST_CASE("NVN shadow cache keeps separate scratch sizes within its free budget",
+          "[nvn][nvn-memory-policy][nvn-shadow-reuse][vulkan]") {
+    auto vulkan = NvnTest::MakeHeadlessVulkan();
+    if (!vulkan) {
+        SKIP("no Vulkan device");
+    }
+    Nvn::Context::Impl impl(*vulkan->device, vulkan->submit_mutex, nullptr,
+                            {.background_backing = false});
+    auto& resources = *impl.draw_resources;
+    REQUIRE(resources.free_shadows.empty());
+    impl.limited_vram = false;
+    std::vector<std::shared_ptr<Nvn::ShadowChunk>> chunks;
+
+    SECTION("best fit never consumes large scratch for a standard request") {
+        auto bigger = resources.AcquireShadow(43_MiB + 256);
+        auto smaller = resources.AcquireShadow(35_MiB + 256);
+        REQUIRE(bigger);
+        REQUIRE(smaller);
+        bigger->used = bigger->size;
+        smaller->used = smaller->size;
+        const auto first = *bigger->buffer;
+        const auto second = *smaller->buffer;
+        chunks.push_back(std::move(bigger));
+        chunks.push_back(std::move(smaller));
+        resources.ReleaseShadows(chunks);
+        REQUIRE(chunks.empty());
+        REQUIRE(resources.free_shadows.size() == 2);
+        auto standard = resources.AcquireShadow(8_MiB);
+        REQUIRE(standard);
+        CHECK(standard->size == 8_MiB);
+        const auto allocations = resources.counters.shadow_chunks_created.load();
+        auto a = resources.AcquireShadow(34_MiB);
+        auto b = resources.AcquireShadow(43_MiB);
+        REQUIRE(a);
+        REQUIRE(b);
+        CHECK(*a->buffer == second);
+        CHECK(*b->buffer == first);
+        CHECK(a->used == 0);
+        CHECK(b->used == 0);
+        CHECK(resources.counters.shadow_chunks_created.load() == allocations);
+    }
+    SECTION("a large host buffer is a temporary fallback during pressure") {
+        auto host = std::make_shared<Nvn::ShadowChunk>();
+        host->size = 33_MiB;
+        host->buffer = impl.CreateHostBuffer(host->size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                             Vulkan::MemoryUsage::Download);
+        const auto memory = vulkan->device->GetPhysical().GetMemoryProperties().memoryProperties;
+        const u32 type = host->buffer.Location().memory_type;
+        REQUIRE(type < memory.memoryTypeCount);
+        if ((memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+            SKIP("download memory is also device local");
+        }
+        const auto handle = *host->buffer;
+        const std::weak_ptr<Nvn::ShadowChunk> watched = host;
+        host->used = host->size;
+        chunks.push_back(std::move(host));
+        SECTION("without pressure it leaves the cache") {
+            resources.ReleaseShadows(chunks);
+            CHECK(watched.expired());
+            CHECK(resources.free_shadows.empty());
+            CHECK(resources.counters.shadow_chunks_destroyed.load() == 1);
+        }
+        SECTION("a matching request reuses it until pressure subsides") {
+            resources.SetShadowPressure(true);
+            resources.ReleaseShadows(chunks);
+            REQUIRE_FALSE(watched.expired());
+            auto small = resources.AcquireShadow(8_MiB);
+            REQUIRE(small);
+            CHECK(small->size == 8_MiB);
+            const auto allocations = resources.counters.shadow_chunks_created.load();
+            auto scratch = resources.AcquireShadow(33_MiB);
+            REQUIRE(scratch);
+            CHECK(*scratch->buffer == handle);
+            CHECK(scratch->used == 0);
+            CHECK(resources.counters.shadow_chunks_created.load() == allocations);
+            chunks.push_back(std::move(scratch));
+            resources.ReleaseShadows(chunks);
+            resources.SetShadowPressure(false);
+            CHECK(watched.expired());
+            CHECK(resources.counters.shadow_chunks_destroyed.load() == 1);
+        }
+        SECTION("the fallback keeps only the largest fitting spill") {
+            auto larger = std::make_shared<Nvn::ShadowChunk>();
+            larger->size = 40_MiB;
+            larger->buffer = impl.CreateHostBuffer(larger->size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                                   Vulkan::MemoryUsage::Download);
+            const auto second_type = larger->buffer.Location().memory_type;
+            REQUIRE(second_type < memory.memoryTypeCount);
+            const auto flags = memory.memoryTypes[second_type].propertyFlags;
+            if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+                SKIP("second download memory is device local");
+            }
+            const auto second = *larger->buffer;
+            chunks.push_back(std::move(larger));
+            resources.SetShadowPressure(true);
+            resources.ReleaseShadows(chunks);
+            CHECK(watched.expired());
+            auto scratch = resources.AcquireShadow(33_MiB);
+            REQUIRE(scratch);
+            CHECK(*scratch->buffer == second);
+            resources.SetShadowPressure(false);
+            chunks.push_back(std::move(scratch));
+            resources.ReleaseShadows(chunks);
+            CHECK(resources.counters.shadow_chunks_destroyed.load() == 2);
+        }
+        SECTION("a larger device-local buffer takes priority") {
+            auto local = resources.AcquireShadow(40_MiB);
+            REQUIRE(local);
+            const auto local_type = local->buffer.Location().memory_type;
+            REQUIRE(local_type < memory.memoryTypeCount);
+            const auto flags = memory.memoryTypes[local_type].propertyFlags;
+            if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0) {
+                SKIP("no local buffer available");
+            }
+            const auto local_handle = *local->buffer;
+            chunks.push_back(std::move(local));
+            resources.SetShadowPressure(true);
+            resources.ReleaseShadows(chunks);
+            auto scratch = resources.AcquireShadow(33_MiB);
+            REQUIRE(scratch);
+            CHECK(*scratch->buffer == local_handle);
+            resources.SetShadowPressure(false);
+            CHECK(watched.expired());
+        }
+        SECTION("returning standard chunks can displace it within the byte limit") {
+            resources.SetShadowPressure(true);
+            resources.ReleaseShadows(chunks);
+            REQUIRE_FALSE(watched.expired());
+            for (u32 i = 0; i < 28; ++i) {
+                auto standard = std::make_shared<Nvn::ShadowChunk>();
+                standard->size = 8_MiB;
+                chunks.push_back(std::move(standard));
+            }
+            resources.ReleaseShadows(chunks);
+            CHECK(watched.expired());
+            CHECK(resources.free_shadows.size() == 28);
+            CHECK(resources.counters.shadow_chunks_destroyed.load() == 1);
+        }
+    }
+    SECTION("returning standard chunks reclaim space from larger idle chunks") {
+        const auto release = [&](u64 size, u32 count) {
+            for (u32 i = 0; i < count; ++i) {
+                auto chunk = std::make_shared<Nvn::ShadowChunk>();
+                chunk->size = size;
+                if (size > 32_MiB && size <= 64_MiB) {
+                    chunk->buffer = impl.CreateHostBuffer(4_KiB, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                                          Vulkan::MemoryUsage::DeviceLocal);
+                }
+                chunks.push_back(std::move(chunk));
+            }
+            resources.ReleaseShadows(chunks);
+        };
+        release(64_MiB + 256, 1);
+        CHECK(resources.free_shadows.empty());
+        release(64_MiB, 4);
+        REQUIRE(resources.free_shadows.size() == 4);
+        release(48_MiB, 1);
+        CHECK(resources.free_shadows.size() == 4);
+        release(8_MiB, 33);
+        REQUIRE(resources.free_shadows.size() == 32);
+        for (const auto& chunk : resources.free_shadows) {
+            CHECK(chunk->size == 8_MiB);
+        }
+        CHECK(resources.counters.shadow_chunks_destroyed.load() == 7);
+    }
+    SECTION("limited devices retain their large scratch granularity") {
+        impl.limited_vram = true;
+        auto large = resources.AcquireShadow(33_MiB);
+        REQUIRE(large);
+        CHECK(large->size == 40_MiB);
+        const auto buffer = *large->buffer;
+        chunks.push_back(std::move(large));
+        resources.ReleaseShadows(chunks);
+        auto reused = resources.AcquireShadow(39_MiB);
+        REQUIRE(reused);
+        CHECK(*reused->buffer == buffer);
+    }
 }

@@ -6,6 +6,189 @@ New entries go under `## [Unreleased]`; `tools/ci/bump-version.sh` turns them in
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-31
+
+### Highlights
+
+- Added cloud saves: shared Switch profiles and personal save backups through a folder synced by
+  another program, an rclone remote, SFTP or WebDAV. A setup wizard creates either or both; saves
+  sync before launch and after a game closes, and the per-game **Cloud saves…** menu uploads,
+  downloads and restores earlier versions.
+- The desktop frontend now uses Qt Quick across its settings, controls, menus, status bar, game
+  library, applets and dialogs. It gains new themes, a redesigned controller page, profile picking,
+  and a searchable, reorganized settings window.
+- NVN (VTX-HLE) gets broad replay, pipeline and memory performance work, including direct guest
+  memory access on AMD, task and mesh shader compute fallback, faster shader preparation, and an
+  **Unlock frame rate (VTX-HLE only)** option. Ocarina of Time now defaults to NVN with ScarletNX
+  multithreaded ahead-of-time compilation.
+- OpenGL is removed, leaving Vulkan as the only renderer, and emulation always runs multicore.
+  Emulator switches are now passed with `--set` instead of environment variables.
+
+### Cloud saves
+
+- Shared cloud profiles are normal Switch accounts backed by a cloud location; account name,
+  picture and saves follow the profile between devices. Joining a location that already holds a
+  shared profile joins that account. A per-device claim stops two devices using the same profile at
+  once and expires after about 90 seconds without a heartbeat.
+- Personal backup locations copy the current profile's saves automatically when a game closes and
+  download a newer cloud copy before launch. Conflicts offer **Keep this device's save**, **Keep
+  the cloud save** or **Keep both**, preserving local copies under `<config>/cloud/conflicts/`.
+- The per-game **Cloud saves…** menu uploads the current save, downloads the latest save and
+  restores up to five earlier snapshots. Storage providers are folder, rclone, SFTP and WebDAV
+  (including Nextcloud). Cloud saves remain under development; keep a separate backup.
+
+### Desktop, controls and UI
+
+- The desktop frontend builds its screens with Qt Quick/QML, including settings, per-game
+  properties, controls, menus, status bar, game library, applets and dialogs.
+- Added **Briar Dark**, **High Contrast Light** and **High Contrast Dark** themes, with shared theme
+  colors and focus indicators across controls, icons, dialogs, title bar and status bar. Added a
+  profile switcher to the settings sidebar and theme-aware window decoration.
+- Settings and per-game properties share a sidebar with search across every pane, page preloading
+  and animations, and an unsaved-changes reminder with **Apply** and **Reset**. Categories were
+  reorganized: **Debug** is top-level, performance settings are **CPU & Memory** and **GPU Tuning**,
+  shader cache options are under **Graphics → Shaders**, and the per-game pages follow the same
+  layout.
+- The game library restores the last selected or launched entry on startup, applies favorites to
+  the exact game entry, adds a saved **Sort** control, and supports fixed or relative icon sizes.
+  Banners load asynchronously and crossfade; panels slide or dock with window width, and grid cards
+  animate to new columns.
+- The Controls page has a live controller preview with stick range and deadzone badges, remapping
+  with duplicate-binding highlights, swapping and reset, a pairing Setup Wizard that shows Switch 2
+  controllers as they connect, and per-model default colors. Joy-Con 2 and Switch 2 Pro Controller
+  previews include their current shoulder, rail and logo details.
+- Added a profile picker before a game starts, controlled by **Show profile picker when starting a
+  game**; **Emulation → User Profiles** opens the same cards. Profile pictures are kept at 256
+  pixels and shown in the picker, profile dialog, cloud shared profiles and multiplayer rooms.
+- Switch 2 controllers gain **Find Controller** HD Rumble 2 locating (click, hold for an audible
+  chirp, or ring for five seconds), opt-in host bonding so a paired controller reconnects with a
+  button press, and fixed Linux BLE connection parameters with reconnect backoff. The **PC Mouse,
+  Trackpad & Hybrid** card configures independent PC mice, trackpads or Joy-Con 1 hybrids for
+  players 1–4 without Joy-Con 2 hardware; *Super Mario Galaxy 1 & 2* adds a **Galaxy Mouse &
+  Co-op** per-game tab and in-game overlay.
+- The loading screen shows shader preload progress and the wait for the game's first frame. Crash
+  reports now capture effective graphics settings, commit usage, failed API calls, bounded GPU
+  breadcrumbs, the first failure, recent guest IPC calls, launch sessions and timestamped shutdown
+  events, and match symbols to the exact build and faulting thread.
+
+### Graphics and performance
+
+- NVN (VTX-HLE) replay and HLE work cuts per-frame overhead: it batches op statistics and filters
+  lookahead opcodes, shrinks descriptor replay and shadow-range scans, caches image-set layouts,
+  skips unused image-set reads and unchanged pool pages, reuses uniform snapshots and pass scans,
+  scalarizes uniform, draw and render-target updates, widens the buffer resolve cache, reuses large
+  mirror readback buffers, and runs hot HLE calls and guest-local paths with fewer arguments.
+- NVN pipeline preparation starts whole-pipeline optimization on first use and defers it while the
+  GPU is busy. Ocarina of Time and Mario Kart World keep fast-linked pipelines on NVIDIA and AMD's
+  proprietary drivers; Ocarina of Time skips its unused library compute warmup and uses a shorter
+  VTX-HLE idle spin. Under memory pressure NVN releases unused background shader translations,
+  bounds guest memory imports on low-memory Linux hosts, reuses one large spill buffer, and checks
+  the device budget every two presents.
+- NVN keeps texture aliases coherent across clears and streaming, preserves matched mips in sampled
+  texture views, handles scattered draw inputs and separate samplers, carries active rectangles and
+  color views through DLSS and FSR, replays acceleration structure builds and ray traversal, and
+  picks the right source pixel for unfiltered scaled copies. **Unlock frame rate (VTX-HLE only)**
+  bypasses NVN present pacing and window-slot holds, selects immediate presentation, and still lets
+  video playback sync keep movies at normal speed. **VSync: Immediate** with the Speed Limit off and
+  Frame Pacing **Auto** also releases NVN window slots once the GPU present completes.
+- The Ocarina of Time preset now selects NVN (VTX-HLE), the ScarletNX CPU backend and **ScarletNX
+  multithreaded ahead-of-time compilation**, and disables reactive flushing.
+- **ScarletNX multithreaded ahead-of-time compilation** is a new CPU setting, off by default, that
+  compiles 512 KiB code windows in parallel with up to two workers. ScarletNX shares compiled
+  entry points and guarded local links across cores, records JIT entry points for profile-guided
+  batches, and completes cached x86 stores on the first write fault.
+- **Pin GPU threads** also covers NVN on Linux: each game core, the replay thread and the encode
+  thread get their own CPU core. It stays off by default and needs eight fast cores that share a
+  cache. On a Linux CPU with two six-core halves, such as a Ryzen 9 5900X, it keeps game cores and
+  emulated GPU threads on separate halves. On hybrid CPUs, NVN replay and encode run on efficiency
+  cores and guest threads share four performance cores.
+- NVN (VTX-HLE) reads and writes game memory directly on AMD cards with the RADV driver through
+  `/dev/udmabuf`, instead of keeping copies in video memory. It draws task and mesh shaders on AMD
+  cards through the compute fallback, so grass, leaves and flowers appear in Ocarina of Time without
+  `VK_EXT_mesh_shader`, and compiles those fallback shaders faster.
+- The emulated GPU gains faster command capture, buffer and descriptor paths, deferred uniform
+  updates, an inline uniform ring, render-view packets, unlent draws and mesh work on the render
+  thread, and a render follower. It allocates page-status storage on demand, initializes descriptor
+  entries only when written, and can release pipelines unused for 600 frames under host memory
+  pressure.
+- Frame generation now offers **Apex NR (neural rendering)** on Linux x86_64, in addition to
+  Lossless Scaling (LSFG) and built-in optical flow, and works on both the emulated GPU and VTX-HLE
+  paths. Apex NR uses the ANR FG addon's `dlssg` folder under
+  `~/.local/share/eglantine/apex-nr/dlssg` (or `EDEN_APEX_NR_DIR`). Frame-generation settings apply
+  while a game is running, switching games no longer crashes, and presentation no longer deadlocks
+  across window resizes.
+- The Vulkan and shader compilers gained broader instruction coverage, including global
+  compare-exchange, unsigned highest-set-bit in computed texture handles, array texture gathers,
+  uniform SGXT, half-float FRND rounding, SHF constant-buffer high halves, typed operands and
+  handle expressions in NVN programs, bindless unsigned surface atomic max, and 16-bit integer to
+  half conversion. Star Wars Outlaws' rejected shaders and dirty tile maps are handled.
+- Switch 2 shaders that use a compare-and-swap on global memory are no longer rejected. NVN scaled
+  texture copies without filtering pick the right pixel when a destination pixel falls on the edge
+  between two source pixels; some AMD cards picked its neighbour.
+- The emulated GPU no longer reuses a draw whose sampled images are outdated, fixing the glow around
+  bright areas in Tears of the Kingdom switching off and on. Posted invalidation ranges preserve
+  their sizes, deferred staging buffer cache mutations are serialized, and deferred query writes
+  guard their backing. With ScarletNX and the system overlay on, Linux no longer writes an
+  "Unhandled SIGSEGV" line for every tracked memory write.
+- NVN (VTX-HLE) frees dead render targets promptly, reuses released render-target images, clears
+  images and textures in the format of their views before use, copies buffers whose virtual mapping
+  is split, and sizes its spare-image store from the video memory budget. Vertex and mesh shader
+  positions keep their exact rounding, shared memory is ordered between shader invocations, and the
+  audio cushion is rebuilt after it runs dry.
+
+### Compatibility and fixes
+
+- Emulation is always multicore. The **Multicore CPU Emulation** and **Custom CPU Ticks** settings,
+  the `-s`/`--singlecore` option and deterministic mode (`EDEN_NX2_DETERMINISTIC`) are gone. Save
+  states written single-core are refused.
+- 32-bit games run on Android again, with the ScarletNX CPU backend. 64-bit games still use NCE.
+- 32-bit games start on AArch64 Linux, where they needed a 39-bit fastmem arena that is not reserved.
+- Windows, macOS and ARM64 builds compile again after the Apex NR changes.
+- Tears of the Kingdom no longer stays on its loading screen with ScarletNX and the emulated GPU.
+  A game thread stopped when it used an atomic instruction on memory the graphics cache tracks.
+- ScarletNX checks guest memory addresses with one instruction instead of three on 64-bit x86 Linux,
+  which makes games limited by the CPU faster. Tools such as `top` show about 64 TB of virtual memory
+  for Eglantine as a result. This is reserved address space, not used memory.
+- The free stand-ins for the console's shared fonts are now Noto Sans JP, SC, TC and KR, so
+  Japanese, Chinese and Korean text has glyphs without firmware. The full Noto Sans fills in
+  Latin, Greek and Cyrillic letters in the standard font. Delete the `fonts` folder in the cache
+  directory to re-extract fonts extracted earlier.
+- The NSO loader decodes segments into their destination. Save states keep their read buffer alive
+  across loads, NUP spills have a valid handle, temporary NUP reads stay valid, and cache and
+  temporary saves are keyed by the program id. NCA and partition verification skips invalid or
+  uninitialized readers, and failed indirect reads no longer report success.
+- Kernel teardown releases process storage and skips shutdown jobs before CPU startup, releases
+  exactly the shared memory that was reserved, closes KPageTableBase gaps, and rearms hardware
+  timers in place while discarding expired events. `nvdrv` waits for fence signalling before
+  reusing an event slot; HID starts polling after controller initialization.
+- Wireless and LAN play traffic now goes through the connected room again, and the room browser
+  supports Enter to join, column sorting and expandable room details. Multiplayer rooms show each
+  player's selected profile picture.
+- `am` reads the keyboard settings of library version 0x140010 as native and validates keyboard
+  prefill. `nifm` no longer holds a service thread while the host lists adapters, `vic` skips a
+  frame when progressive slot allocation fails, and `nvn` reports one raw memory miss per emulated
+  mesh invocation instead of flooding the log.
+
+### Developer and build changes
+
+- Emulator switches (`EDEN_NX2_*`, `EDEN_SCARLETNX_*`, `EGLANTINE_*` and similar) are no longer read
+  from the environment. Pass them with `--set NAME=value` in `eden-cli`, the Qt app and tests, list
+  them in `nx2_switches.txt`, or add a `[Switches]` section to the configuration file. Unknown names
+  given to `--set` stop the launch. The Environment Variables guide is now **Launch Switches**.
+- Removed the OpenGL renderer and the GLSL and GLASM shader backends. The Null backend runs through
+  Vulkan without a surface or swapchain.
+- Builds now require Qt 6.8 or newer; CI and release builds use Qt 6.8.3. CMake detects lld for
+  Linux Clang builds, overlaps code generation, supports precompiled headers and ccache 4.8+, builds
+  `ctil` in parallel, adds a `release-cold` preset, and documents PGO and ThinLTO builds. SFTP cloud
+  saves use system libssh2 or fetch 1.11.1 when no package provides it.
+- Settings, UI labels, hotkeys, themes, menus, controller buttons and IPC/SVC tables are declared in
+  Lisp or xspe and generated while configuring. The shader compiler uses declarative xspe-derived
+  Maxwell and Ampere ISA definitions and emission; audio kernels, texture decoders, loaders, crypto,
+  fonts and Vulkan headers also use xspe.
+- NX2 tooling gained UI source-map inventory checks, per-module to-do files, agent hooks, reference
+  checkout tracking, frame comparison, CPU flame graphs, live debug-session changes and a developer
+  swarm dashboard.
+
 ## [1.2.1] - 2026-12-28
 
 ### Fixes and improvements
@@ -27,8 +210,7 @@ New entries go under `## [Unreleased]`; `tools/ci/bump-version.sh` turns them in
   borders. H.264 movie decoding now handles CPU frame threading correctly.
 - Crash reports gained fault categories, memory and context details, other thread stacks on
   freezes, a captured log snapshot and symbolized frames. Automatic reports can now include an
-  optional description; manual bug reports remain unchanged. Senders can also read and reply to
-  maintainer messages in the app, with unread alerts on startup and in the status bar.
+  optional description; manual bug reports remain unchanged.
 - Fixed crashes in core, HID, mouse and camera handling and when a game fails to load. PC mouse
   movement now follows games that re-center the pointer, and the title bar corners no longer
   show a corner artifact.

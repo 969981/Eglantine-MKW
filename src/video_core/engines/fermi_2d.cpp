@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include "common/assert.h"
 #include "common/logging.h"
+#include "common/switches.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/engines/sw_blitter/blitter.h"
 #include "video_core/memory_manager.h"
@@ -65,7 +66,7 @@ void Fermi2D::ConsumeSinkImpl(Core::System& system) {
 
 void Fermi2D::Blit() {
     if (static const u64 trace_destination = [] {
-            const char* value = std::getenv("EDEN_NX2_TRACE_DST");
+            const char* value = Common::Switch::Get("EDEN_NX2_TRACE_DST");
             return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ULL;
         }();
         trace_destination != 0 && regs.dst.Address() >= trace_destination &&
@@ -77,7 +78,7 @@ void Fermi2D::Blit() {
                      regs.dst.width, regs.dst.height);
         }
     }
-    if (static const bool trace = std::getenv("EDEN_NX2_RT_TRACE") != nullptr; trace) {
+    if (static const bool trace = Common::Switch::Get("EDEN_NX2_RT_TRACE") != nullptr; trace) {
         static u32 traced{};
         if (traced++ < 64) {
             LOG_INFO(HW_GPU, "nx2 2D blit {:#x} {}x{} -> {:#x} {}x{}", regs.src.Address(),
@@ -114,8 +115,18 @@ void Fermi2D::Blit() {
         return;
     }
     const auto bytes_per_pixel = BytesPerBlock(*src_pixel_format);
+    // Ported from https://github.com/zortos293/Lichii/commit/e785ba48aa245d7c5c9b5a53f90715f1b85ad7c3
+    const auto& dst = regs.dst;
+    if (src.height == 0 || dst.height == 0 ||
+        (src.linear == MemoryLayout::Pitch ? src.pitch < bytes_per_pixel : src.width == 0) ||
+        (dst.linear == MemoryLayout::Pitch
+             ? dst.pitch < BytesPerBlock(PixelFormatFromRenderTargetFormat(dst.format))
+             : dst.width == 0)) {
+        LOG_DEBUG(HW_GPU, "Skipping blit with an empty source or destination surface");
+        return;
+    }
     const bool delegate_to_gpu = src.width > 512 && src.height > 512 && bytes_per_pixel <= 8 &&
-                                 src.format != regs.dst.format;
+                                 src.format != dst.format;
 
     auto srcX = args.src_x0;
     auto srcY = args.src_y0;

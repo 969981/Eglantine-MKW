@@ -151,6 +151,14 @@ public:
     ~PipelineCache();
 
     [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipeline(bool is_indexed = false);
+    [[nodiscard]] GraphicsPipeline* ReuseGraphicsPipeline(GraphicsPipeline* expected,
+                                                         bool is_indexed = false);
+    [[nodiscard]] u64 GraphicsInvalidationSerial() const noexcept {
+        return InvalidationSerial();
+    }
+    [[nodiscard]] const DynamicFeatures& Features() const noexcept {
+        return dynamic_features;
+    }
     [[nodiscard]] bool IsIndirectResetShader() const;
     [[nodiscard]] u64 Nx2ResolvedEpoch() const noexcept {
         return nx2_resolved_epoch;
@@ -324,6 +332,7 @@ private:
     struct ComputeFastCacheEntry {
         ComputePipelineCacheKey key{};
         ComputePipeline* pipeline{};
+        bool null_slots_empty{true};
     };
     std::array<ComputeFastCacheEntry, ComputeFastCacheSize> compute_fast_cache{};
 

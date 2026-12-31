@@ -3,8 +3,14 @@
  "game": "The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition",
  "notes": "",
  "programs": [
+  {"key": "3e271db55948fee8", "hash": "1ddb2a2ced8900ea", "object": "Bloom bright pass", "how": "frame capture on the emulated GPU: render targets and sampled mip levels of each pass", "updated": "2026-12-31T16:32:56Z"},
+  {"key": "758e6995e57ceca5", "hash": "973ae3583eceee91", "object": "Bloom downsample to one mip level", "how": "frame capture on the emulated GPU: render targets and sampled mip levels of each pass", "updated": "2026-12-31T16:32:56Z"},
+  {"key": "89fc587287408bb1", "hash": "c60e941e532d529e", "object": "Bloom horizontal blur", "how": "frame capture on the emulated GPU: render targets and sampled mip levels of each pass", "updated": "2026-12-31T16:32:56Z"},
+  {"key": "b7acf078add64137", "hash": "1a932d8f3a80fb99", "object": "Bloom upsample and add", "how": "frame capture on the emulated GPU: render targets and sampled mip levels of each pass", "updated": "2026-12-31T16:32:56Z"},
+  {"key": "eae62fee9ddad393", "hash": "4aa819a72ed6917a", "object": "Bloom vertical blur", "how": "frame capture on the emulated GPU: render targets and sampled mip levels of each pass", "updated": "2026-12-31T16:32:56Z"},
   {"key": "8dc5187498a62f5d", "hash": "e78525aa9efa637e", "stage": "pixel", "object": "Cloud composite", "how": "Great Sky Island frame capture, blends half-resolution cloud colour using full and half resolution depth.", "updated": "2026-12-13T06:26:27Z"},
   {"key": "9a336969397121dc", "hash": "cd20fb8d37d63308", "stage": "pixel", "object": "Cloud horizon scene colour and depth", "how": "Great Sky Island frame capture, samples the preceding half-size B10G11R11 result and full-size R32 depth. Stale input showed old scenery below the horizon.", "updated": "2026-12-13T06:26:27Z"},
-  {"key": "f3101c1c66f1677f", "hash": "3863ca219f3504c9", "stage": "pixel", "object": "Half-resolution scene colour after clouds", "how": "Great Sky Island frame capture, samples the composited scene and draws into the padded half-size B10G11R11 target.", "updated": "2026-12-13T06:26:27Z"}
+  {"key": "f3101c1c66f1677f", "hash": "3863ca219f3504c9", "stage": "pixel", "object": "Half-resolution scene colour after clouds", "how": "Great Sky Island frame capture, samples the composited scene and draws into the padded half-size B10G11R11 target.", "updated": "2026-12-13T06:26:27Z"},
+  {"key": "ffbd15ed35575f96", "hash": "b90dbe912a96bab8", "object": "Tone mapping with bloom composite", "how": "frame capture on the emulated GPU: render targets and sampled mip levels of each pass", "updated": "2026-12-31T16:32:56Z"}
  ]
 }

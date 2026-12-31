@@ -178,16 +178,16 @@ void SinkGate::NotifyEventCpu(u64 address, EventCpuChange change, u32 value) {
     }
 }
 
-void SinkGate::NotifyTextureWritten(u64 texture_serial) {
+void SinkGate::NotifyTextureWritten(u64 texture_serial, u32 replacement_mask) {
     std::shared_lock lock{mutex};
     if (target != nullptr) {
-        target->NotifyTextureWritten(texture_serial);
+        target->NotifyTextureWritten(texture_serial, replacement_mask);
     }
 }
 
-bool SinkGate::FlushTextureToGuest(u64 texture_serial) {
+bool SinkGate::FlushTextureToGuest(u64 texture_serial, u32 replacement_mask) {
     std::shared_lock lock{mutex};
-    return target != nullptr && target->FlushTextureToGuest(texture_serial);
+    return target != nullptr && target->FlushTextureToGuest(texture_serial, replacement_mask);
 }
 
 bool SinkGate::WaitsForGuest(std::chrono::nanoseconds timeout) {

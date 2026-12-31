@@ -13,6 +13,7 @@
 #include "common/logging.h"
 #include "core/hle/nvn/hle_call.h"
 #include "core/hle/nvn/hle_runtime.h"
+#include "core/hle/nvn/thunk_encoding.h"
 
 namespace Core::NvnHle::Hle {
 
@@ -25,6 +26,13 @@ constexpr u64 BbPool = 0x08;
 constexpr u64 BbOffset = 0x10;
 constexpr u64 BbSize = 0x18;
 constexpr u64 BbBytes = 0x20;
+
+using Thunk::StoreField;
+constexpr auto BufferDefaultsCode = Thunk::LeafWords(
+    StoreField<u64, BbPool, 31>, StoreField<u64, BbOffset, 31>, StoreField<u64, BbSize, 31>);
+constexpr auto BufferDeviceCode = Thunk::LeafWords(StoreField<u64, BbDevice>);
+constexpr auto BufferStorageCode = Thunk::LeafWords(
+    StoreField<u64, BbPool>, StoreField<u64, BbOffset, 2>, StoreField<u64, BbSize, 3>);
 
 constexpr u32 PoolCpuNoAccess = 0x1;
 constexpr u32 PoolPhysical = 0x100;
@@ -128,7 +136,7 @@ void nvnBufferSetDebugLabel(Call& c) {
 }
 
 template <bool Map>
-bool TryBufferAddress(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 4>&) {
+bool TryBufferAddress(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>&) {
     const auto info = rec.TryGetBuffer(x0);
     if (!info) {
         return false;
@@ -196,25 +204,106 @@ void nvnBufferGetDebugID(Call& c) {
     c.ret.SetU64(0);
 }
 
+template <u64 Offset>
+bool TryBufferBuilderGet(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                         const std::array<u64, 6>&) {
+    u64 value = 0;
+    rec.ScalarReadGuest(x0 + Offset, &value, sizeof(value));
+    x0 = value;
+    return true;
+}
+
+bool TryBufferInitialize(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                         const std::array<u64, 6>& args) {
+    const u64 buffer = x0;
+    const u64 builder = args[0];
+    u64 pool = 0;
+    u64 offset = 0;
+    u64 size = 0;
+    rec.ScalarReadGuest(builder + BbPool, &pool, sizeof(pool));
+    rec.ScalarReadGuest(builder + BbOffset, &offset, sizeof(offset));
+    rec.ScalarReadGuest(builder + BbSize, &size, sizeof(size));
+    const auto pool_info = rec.GetMemoryPool(pool);
+    const std::array<u8, BufferObjectBytes> zeros{};
+    if (pool_info && (pool_info->flags & PoolPhysical) != 0) {
+        rec.ScalarWriteGuest(buffer, zeros.data(), zeros.size());
+        x0 = 0;
+        return true;
+    }
+    if (!pool_info) {
+        rec.ScalarWriteGuest(buffer, zeros.data(), zeros.size());
+    }
+    if (!pool_info || !rec.BufferInitialize(buffer, pool, offset, size)) {
+        x0 = 0;
+        return true;
+    }
+    const u32 pool_offset = Runtime::Instance().device.buffer_pool_offset.load(
+        std::memory_order_relaxed);
+    if (pool_offset != 0) {
+        rec.ScalarWriteGuest(buffer + pool_offset, &pool, sizeof(pool));
+    }
+    x0 = 1;
+    return true;
+}
+
+bool TryBufferFinalize(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                       const std::array<u64, 6>&) {
+    rec.BufferFinalize(x0);
+    return true;
+}
+
+bool TryBufferGetMemoryPool(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                            const std::array<u64, 6>&) {
+    const auto info = rec.GetBuffer(x0);
+    u64 pool_va = 0;
+    u32 flags = 0;
+    x0 = info && FindMemoryPoolBySerial(info->pool_serial, pool_va, flags) ? pool_va : 0;
+    return true;
+}
+
+bool TryBufferGetMemoryOffset(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                              const std::array<u64, 6>&) {
+    const auto info = rec.GetBuffer(x0);
+    x0 = info ? info->offset : 0;
+    return true;
+}
+
+bool TryBufferGetSize(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>&) {
+    const auto info = rec.GetBuffer(x0);
+    x0 = info ? info->size : 0;
+    return true;
+}
+
+bool TryBufferGetDebugID(VideoCommon::Nvn::Recorder&, u64& x0, const std::array<u64, 6>&) {
+    x0 = 0;
+    return true;
+}
+
 }
 
 void RegisterBufferFunctions(Registry& registry) {
-    NVN_HLE(registry, nvnBufferBuilderSetDefaults);
-    NVN_HLE(registry, nvnBufferBuilderSetDevice);
-    NVN_HLE(registry, nvnBufferBuilderSetStorage);
-    NVN_HLE(registry, nvnBufferBuilderGetDevice);
-    NVN_HLE(registry, nvnBufferBuilderGetMemoryPool);
-    NVN_HLE(registry, nvnBufferBuilderGetMemoryOffset);
-    NVN_HLE(registry, nvnBufferBuilderGetSize);
-    NVN_HLE(registry, nvnBufferInitialize);
-    NVN_HLE(registry, nvnBufferFinalize);
+    registry.AddGuest<&nvnBufferBuilderSetDefaults, BufferDefaultsCode>(
+        "nvnBufferBuilderSetDefaults");
+    registry.AddGuest<&nvnBufferBuilderSetDevice, BufferDeviceCode>("nvnBufferBuilderSetDevice");
+    registry.AddGuest<&nvnBufferBuilderSetStorage, BufferStorageCode>("nvnBufferBuilderSetStorage");
+    registry.Add<&nvnBufferBuilderGetDevice>("nvnBufferBuilderGetDevice",
+                                             &TryBufferBuilderGet<BbDevice>);
+    registry.Add<&nvnBufferBuilderGetMemoryPool>("nvnBufferBuilderGetMemoryPool",
+                                                 &TryBufferBuilderGet<BbPool>);
+    registry.Add<&nvnBufferBuilderGetMemoryOffset>("nvnBufferBuilderGetMemoryOffset",
+                                                   &TryBufferBuilderGet<BbOffset>);
+    registry.Add<&nvnBufferBuilderGetSize>("nvnBufferBuilderGetSize",
+                                           &TryBufferBuilderGet<BbSize>);
+    registry.Add<&nvnBufferInitialize>("nvnBufferInitialize", &TryBufferInitialize);
+    registry.Add<&nvnBufferFinalize>("nvnBufferFinalize", &TryBufferFinalize);
     NVN_HLE(registry, nvnBufferSetDebugLabel);
     registry.Add<&nvnBufferGetAddress>("nvnBufferGetAddress", &TryBufferAddress<false>);
     registry.Add<&nvnBufferMap>("nvnBufferMap", &TryBufferAddress<true>);
-    NVN_HLE(registry, nvnBufferGetMemoryPool);
-    NVN_HLE(registry, nvnBufferGetMemoryOffset);
-    NVN_HLE(registry, nvnBufferGetSize);
-    NVN_HLE(registry, nvnBufferGetDebugID);
+    registry.Add<&nvnBufferGetMemoryPool>("nvnBufferGetMemoryPool", &TryBufferGetMemoryPool);
+    registry.Add<&nvnBufferGetMemoryOffset>("nvnBufferGetMemoryOffset",
+                                            &TryBufferGetMemoryOffset);
+    registry.Add<&nvnBufferGetSize>("nvnBufferGetSize", &TryBufferGetSize);
+    registry.Add<&nvnBufferGetDebugID>("nvnBufferGetDebugID", &TryBufferGetDebugID);
     NVN_HLE(registry, nvnBufferFlushMappedRange);
     NVN_HLE(registry, nvnBufferInvalidateMappedRange);
 }

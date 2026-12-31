@@ -70,6 +70,14 @@ void FillComputeDriverBank(const ComputeDriverLayout& layout, const ComputeBankI
     fill_handles(layout.separate_sampler_offset, layout.separate_sampler_count,
                  inputs.separate_samplers);
     fill_handles(layout.image_offset, layout.image_count, inputs.images);
+
+    const size_t structures =
+        (std::min<size_t>)(layout.acceleration_count, inputs.acceleration_structures.size());
+    if (structures != 0 &&
+        layout.acceleration_offset + structures * sizeof(u64) <= bank.size()) {
+        std::memcpy(bank.data() + layout.acceleration_offset,
+                    inputs.acceleration_structures.data(), structures * sizeof(u64));
+    }
 }
 
 std::vector<u8> BuildComputeDriverBank(const ComputeDriverLayout& layout,

@@ -121,6 +121,8 @@ constexpr IPv4Address TranslateIPv4(in_addr addr) {
 
 std::optional<IPv4Address> GetHostIPv4Address();
 
+inline constexpr IPv4Address RoomSubnetMask{255, 255, 0, 0};
+
 std::optional<IPv4Address> GetRoomIPv4Address();
 
 std::string IPv4AddressToString(IPv4Address ip_addr);

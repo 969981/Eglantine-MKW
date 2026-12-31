@@ -88,9 +88,12 @@ VkResult Swapchain::AcquireNextImage(bool may_flush, bool renderer_paced) {
         return VK_ERROR_UNKNOWN;
     }
     if (WaitsForRendererTick(renderer_paced, static_cast<bool>(present_timeline))) {
-        const VkResult wait_result = WaitForRendererTick(resource_ticks[acquired_index], may_flush);
-        if (wait_result != VK_SUCCESS) {
-            return wait_result;
+        const u64 tick = resource_ticks[acquired_index];
+        if (tick < scheduler.CurrentTick()) {
+            const VkResult wait_result = WaitForRendererTick(tick, may_flush);
+            if (wait_result != VK_SUCCESS) {
+                return wait_result;
+            }
         }
         resource_ticks[acquired_index] = scheduler.CurrentTick();
     }

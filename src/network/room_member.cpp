@@ -85,7 +85,8 @@ public:
 
     void SendJoinRequest(const std::string& nickname_,
                          const IPv4Address& preferred_fake_ip = NoPreferredIP,
-                         const std::string& password = "", const std::string& token = "");
+                         const std::string& password = "", const std::string& token = "",
+                         const std::string& avatar_data = {});
 
     void HandleJoinPacket(const ENetEvent* event);
     void HandleRoomInformationPacket(const ENetEvent* event);
@@ -225,7 +226,8 @@ void RoomMember::RoomMemberImpl::Send(Packet&& packet) {
 void RoomMember::RoomMemberImpl::SendJoinRequest(const std::string& nickname_,
                                                  const IPv4Address& preferred_fake_ip,
                                                  const std::string& password,
-                                                 const std::string& token) {
+                                                 const std::string& token,
+                                                 const std::string& avatar_data) {
     Packet packet;
     packet.Write(static_cast<u8>(IdJoinRequest));
     packet.Write(nickname_);
@@ -233,6 +235,7 @@ void RoomMember::RoomMemberImpl::SendJoinRequest(const std::string& nickname_,
     packet.Write(network_version);
     packet.Write(password);
     packet.Write(token);
+    packet.Write(avatar_data);
     Send(std::move(packet));
 }
 
@@ -277,6 +280,30 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
             }
         }
     }
+
+    if (packet && !packet.EndOfPacket()) {
+        u32 magic = 0;
+        packet.Read(magic);
+        if (packet && magic == AvatarExtensionMagic) {
+            std::vector<std::string> avatars;
+            avatars.reserve(member_information.size());
+            for (std::size_t i = 0; i < member_information.size(); ++i) {
+                std::string avatar;
+                packet.Read(avatar);
+                if (!packet || avatar.size() > MaxAvatarSize) {
+                    avatars.clear();
+                    break;
+                }
+                avatars.push_back(std::move(avatar));
+            }
+            if (avatars.size() == member_information.size()) {
+                for (std::size_t i = 0; i < member_information.size(); ++i) {
+                    member_information[i].avatar_data = std::move(avatars[i]);
+                }
+            }
+        }
+    }
+
     Invoke(room_information);
 }
 
@@ -507,7 +534,8 @@ RoomInformation RoomMember::GetRoomInformation() const {
 
 void RoomMember::Join(const std::string& nick, const char* server_addr, u16 server_port,
                       u16 client_port, const IPv4Address& preferred_fake_ip,
-                      const std::string& password, const std::string& token) {
+                      const std::string& password, const std::string& token,
+                      const std::string& avatar_data) {
     if (room_member_impl->loop_thread && room_member_impl->loop_thread->joinable()) {
         Leave();
     }
@@ -539,7 +567,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     if (net > 0 && event.type == ENET_EVENT_TYPE_CONNECT) {
         room_member_impl->nickname = nick;
         room_member_impl->StartLoop();
-        room_member_impl->SendJoinRequest(nick, preferred_fake_ip, password, token);
+        room_member_impl->SendJoinRequest(nick, preferred_fake_ip, password, token, avatar_data);
         SendGameInfo(room_member_impl->current_game_info);
     } else {
         enet_peer_disconnect(room_member_impl->server, 0);

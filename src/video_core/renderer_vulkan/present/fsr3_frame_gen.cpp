@@ -156,9 +156,12 @@ struct InterpPushConstants {
 };
 
 Fsr3FrameGen::Fsr3FrameGen(const Device& device, MemoryAllocator& memory_allocator,
-                           VkExtent2D extent, VkFormat format)
+                           VkExtent2D extent, VkFormat format, bool full_resolution_motion)
     : m_allocator{memory_allocator}, m_extent{extent},
-      m_flow_extent{std::max(1u, extent.width / 2), std::max(1u, extent.height / 2)},
+      m_flow_extent{full_resolution_motion
+                        ? extent
+                        : VkExtent2D{std::max(1u, extent.width / 2),
+                                     std::max(1u, extent.height / 2)}},
       m_format{format} {
     CreateResources(device);
     CreateShaders(device);

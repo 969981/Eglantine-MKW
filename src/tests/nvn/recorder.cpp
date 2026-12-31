@@ -1078,10 +1078,16 @@ TEST_CASE("nvn recorder: ClearTexture keeps its channel mask through submit", "[
     f.memory.Put(SCRATCH, region);
     const std::array<u32, 4> color{1, 2, 3, 4};
     f.memory.Put(SCRATCH + 0x100, color);
+    constexpr u64 VIEW = SCRATCH + 0x200;
+    GuestTextureView view{};
+    view.format = 0x25;
+    f.memory.Put(VIEW, view);
     const u64 handle = f.Record(0, [&] {
         f.recorder.ClearTexture(Fixture::CMD, Obj(10), 0, SCRATCH, SCRATCH + 0x100, 0x1, true);
-        f.recorder.ClearTexture(Fixture::CMD, Obj(10), 0, SCRATCH, SCRATCH + 0x100, 0xF, false);
-        f.recorder.ClearTexture(Fixture::CMD, Obj(10), 0, SCRATCH, SCRATCH + 0x100, 0x6, false);
+        f.recorder.ClearTexture(Fixture::CMD, Obj(10), VIEW, SCRATCH, SCRATCH + 0x100, 0xF, false);
+        view.set_bits = GUEST_VIEW_SET_FORMAT;
+        f.memory.Put(VIEW, view);
+        f.recorder.ClearTexture(Fixture::CMD, Obj(10), VIEW, SCRATCH, SCRATCH + 0x100, 0x6, false);
     });
     REQUIRE(f.recorder.QueueSubmitCommands(Fixture::QUEUE, std::array{handle}) == 1);
     const std::vector<u64>& list = f.sink.submissions.at(0).lists.at(0);
@@ -1091,6 +1097,15 @@ TEST_CASE("nvn recorder: ClearTexture keeps its channel mask through submit", "[
     CHECK(FindRecord(list, Op::ClearTexture, 2)->flags == 0x6);
     CHECK(RecordPayload<ClearTexturePayload>(FindRecord(list, Op::ClearTexture, 0))->is_integer ==
           1);
+    for (u32 i = 0; i < 2; ++i) {
+        const auto* record =
+            RecordPayload<ClearTexturePayload>(FindRecord(list, Op::ClearTexture, i));
+        CHECK(record->view_format == 0);
+    }
+    const auto* clear = RecordPayload<ClearTexturePayload>(FindRecord(list, Op::ClearTexture, 2));
+    CHECK(clear->view_format == 0x25);
+    CHECK(clear->is_integer == 0);
+    CHECK(std::equal(color.begin(), color.end(), clear->color));
 }
 
 TEST_CASE("nvn recorder: objects used by an open recording are not destroyed", "[nvn]") {
@@ -1203,7 +1218,7 @@ TEST_CASE("nvn recorder: BufferBytesFrom tracks overlapping spans across initial
 }
 
 TEST_CASE("nvn recorder: buffer spans crossing chunks and crowded chunks finalize",
-          "[nvn]") {
+          "[nvn][buffer-spans]") {
     Fixture f;
     constexpr u64 CROSS_POOL_VA = 0x4000'0000'0000ULL + 0xFF000ULL;
     REQUIRE(f.recorder.MemoryPoolInitialize(Obj(10), CROSS_POOL_VA, 0x20000, 0));
@@ -1231,8 +1246,22 @@ TEST_CASE("nvn recorder: buffer spans crossing chunks and crowded chunks finaliz
     CHECK(draw_count_at(CROSS_POOL_VA + 0x800) == 0);
     CHECK(draw_count_at(CROSS_POOL_VA + 0x1000) == 0x400);
     CHECK(draw_count_at(CROSS_POOL_VA + 0x1400) == 0);
+    std::array<bool, 48> removed{};
+    for (u32 i = 0; i < 48; ++i) {
+        const u32 index = (i * 17) % 48;
+        const u64 address = CROSS_POOL_VA + 0x12000 + index * 0x400;
+        CHECK(draw_count_at(address) == 0x800);
+        f.recorder.BufferFinalize(Obj(40 + index));
+        removed[index] = true;
+        const u32 remaining = index != 0 && !removed[index - 1] ? 0x400 : 0;
+        CHECK(draw_count_at(address) == remaining);
+        const u64 offset = 0x5000 + index * 0x100;
+        REQUIRE(f.recorder.BufferInitialize(Obj(40 + index), Obj(10), offset, 0x100));
+        CHECK(draw_count_at(CROSS_POOL_VA + offset) == 0x100);
+    }
     for (u32 i = 0; i < 48; ++i) {
         f.recorder.BufferFinalize(Obj(40 + i));
+        CHECK(draw_count_at(CROSS_POOL_VA + 0x5000 + i * 0x100) == 0);
     }
     CHECK(draw_count_at(CROSS_POOL_VA + 0x12000) == 0);
     CHECK(draw_count_at(CROSS_POOL_VA + 0x12000 + 40 * 0x400) == 0);
@@ -1488,14 +1517,13 @@ TEST_CASE("NVN expanded command storage stays with the submitted work",
 TEST_CASE("NVN parallel list expansion matches the serial expansion", "[nvn][recorder][nvn-expand]") {
     constexpr u32 CHILDREN = 48;
     constexpr u32 VIEWS = 3;
-    constexpr u32 CALLS_PER_VIEW = 700;
     struct Result {
         std::vector<std::vector<u64>> words;
         std::vector<std::vector<u64>> refs;
         u64 parallel{};
         u64 unknown{};
     };
-    const auto run = [](u32 helpers) {
+    const auto run = [](u32 helpers, u32 calls_per_view) {
         Fixture f;
         auto& r = f.recorder;
         r.SetCommandListBatching(true);
@@ -1526,7 +1554,7 @@ TEST_CASE("NVN parallel list expansion matches the serial expansion", "[nvn][rec
         std::vector<u64> views;
         for (u32 view = 0; view < VIEWS; ++view) {
             views.push_back(record(0x10000, [&] {
-                for (u32 call = 0; call < CALLS_PER_VIEW; ++call) {
+                for (u32 call = 0; call < calls_per_view; ++call) {
                     if (call % 5 == view) {
                         r.DrawArrays(Fixture::CMD, 4, call, 6, 1, 0);
                     }
@@ -1563,18 +1591,21 @@ TEST_CASE("NVN parallel list expansion matches the serial expansion", "[nvn][rec
         result.unknown = r.Stats().unknown_call_handle;
         return result;
     };
-    const Result serial = run(0);
-    CHECK(serial.parallel == 0);
-    CHECK(serial.unknown == 0);
-    REQUIRE(serial.words.size() == 100);
-    CHECK(std::ranges::count(Ops(serial.words.front()), Op::Draw) > 4 * CALLS_PER_VIEW);
-    for (const u32 helpers : {1U, 3U}) {
-        CAPTURE(helpers);
-        const Result parallel = run(helpers);
-        CHECK(parallel.parallel >= 50);
-        CHECK(parallel.unknown == 0);
-        CHECK(parallel.words == serial.words);
-        CHECK(parallel.refs == serial.refs);
+    for (const u32 calls_per_view : {60U, 700U}) {
+        CAPTURE(calls_per_view);
+        const Result serial = run(0, calls_per_view);
+        CHECK(serial.parallel == 0);
+        CHECK(serial.unknown == 0);
+        REQUIRE(serial.words.size() == 100);
+        CHECK(std::ranges::count(Ops(serial.words.front()), Op::Draw) > 4 * calls_per_view);
+        for (const u32 helpers : {1U, 3U}) {
+            CAPTURE(helpers);
+            const Result parallel = run(helpers, calls_per_view);
+            CHECK(parallel.parallel >= 50);
+            CHECK(parallel.unknown == 0);
+            CHECK(parallel.words == serial.words);
+            CHECK(parallel.refs == serial.refs);
+        }
     }
 }
 

@@ -6,19 +6,12 @@ Tools for Eden and other subprojects. When adding new scripts please use `#!/bin
 
 - [CPMUtil Scripts](./cpm)
 
-## Binaries
-
-- `maxwell-spirv`: Converts Maxwell shaders (dumped from `.ash` files) into SPIR-V code (emitted into STDOUT).
-- `maxwell-disas`: Dumb raw Maxwell disassembler.
-- `maxwell-ir`: Dump generated IR of Maxwell shaders.
-
 ## Scripts
 
-- `configure.py`: Interactive CMake configuration helper; starts from the CI flags and lets you toggle build options, including the ScarletNX backend on supported host platforms.
+- `configure.py`: Interactive CMake configuration helper; starts from the CI flags and lets you toggle build options, including the ScarletNX backend on supported host platforms. It selects Qt 6.8+ automatically (preferring 6.8.3 and `~/Qt` installations) or takes `--qt-prefix`.
 - `generate_converters.py`: Generates converters for given formats of textures (C++ helper).
-- `svc_generator.py`: Generates the files `src/core/hle/kernel/svc.cpp` and `src/core/hle/kernel/svc.h` based off prototypes.
+- `codegen/`: Configure-time generators for settings, IPC, service constructors, SVCs, NVN tables and byte constants, run by `CMakeModules/DeclarativeSources.cmake`.
 - `shellcheck.sh`: Ensure POSIX compliance (and syntax sanity) for all tools in this directory and subdirectories.
-- `llvmpipe-run.sh`: Sets environment variables needed to run any command (or Eden) with llvmpipe.
 - `optimize-assets.sh`: Optimizes PNG assets with OptiPng.
 - `update-cpm.sh`: Updates CPM.cmake to the latest version.
 - `update-icons.sh`: Rebuild all icons (macOS, Windows, bitmaps) based on the master SVG file (`dist/dev.eden_emu.eden.svg`)
@@ -32,6 +25,11 @@ Tools for Eden and other subprojects. When adding new scripts please use `#!/bin
 - `cpp-lint.sh`: Homemade dumb C++ linter.
 - `comment-lint.py`: Enforces the code comment ban with a per-file ratchet baseline (see ADR 0001).
 - `fuzzsettings.cpp`: Fuzz settings files.
+
+## Tests
+
+Python unit tests for the tools and NX2 tooling live in `tools/tests/`. Run one with
+`python3 -I tools/tests/test_<name>.py`.
 
 ## Android
 

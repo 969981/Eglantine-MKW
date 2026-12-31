@@ -13,6 +13,7 @@
 #include <QThread>
 #include <QVersionNumber>
 #include "common/fs/path_util.h"
+#include "common/fs/symlink.h"
 #include "common/scm_rev.h"
 #include "frontend_common/update_checker.h"
 #include "qt_common/config/uisettings.h"
@@ -1405,7 +1406,7 @@ void TesterBuildRunner::ChooseQt() {
 
 bool TesterBuildRunner::Build() {
     ChooseQt();
-    const bool needs_clang_cl = TesterBuild::SourceBuildsWithClangCl(m_layout);
+    const bool needs_clang_cl = TesterBuild::SourceBuildsWithClangCl(m_layout, m_platform);
     if (needs_clang_cl && m_clang_cl.empty()) {
         Log(tr("This commit requires Visual Studio's C++ Clang tools for Windows (clang-cl). "
                "Install the C++ Clang tools component and run the build again."));
@@ -1445,18 +1446,7 @@ void TesterBuildRunner::LinkUserFolder(const fs::path& install) {
     if (!fs::is_directory(user, ec) || fs::exists(link, ec)) {
         return;
     }
-    const TesterBuild::Step step{
-        "junction",
-        "Sharing the user folder",
-        "cmd.exe",
-        {"/d", "/s", "/c",
-         "\"mklink /J \"" + TesterBuild::PathToUtf8(link) + "\" \"" +
-             TesterBuild::PathToUtf8(user) + "\"\""},
-        {},
-        false,
-        false};
-    const auto code = RunStep(step, m_base_env);
-    if (!code || *code != 0) {
+    if (!Common::FS::CreateJunction(user, link)) {
         Log(tr("Could not share the user folder; the experimental build will not see your settings."));
     }
 #else

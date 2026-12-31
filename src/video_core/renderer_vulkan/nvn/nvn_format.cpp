@@ -467,6 +467,23 @@ VkFormat SameSizeUintFormat(u32 bytes) {
     }
 }
 
+u32 HostTexelBytes(const HostFormat& host) {
+    using namespace VideoCore::Surface;
+    if (host.needs_transcode || host.bc_standin || DefaultBlockWidth(host.pixel_format) != 1 ||
+        DefaultBlockHeight(host.pixel_format) != 1) {
+        return 0;
+    }
+    if (host.pixel_format == PixelFormat::B10G11R11_FLOAT &&
+        host.format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+        return 8;
+    }
+    if (host.pixel_format == PixelFormat::R32G32B32_FLOAT &&
+        host.format == VK_FORMAT_R32G32B32A32_SFLOAT) {
+        return 16;
+    }
+    return BytesPerBlock(host.pixel_format);
+}
+
 VkFormat SrgbStorageViewFormat(VkFormat format) {
     switch (format) {
     case VK_FORMAT_A8B8G8R8_SRGB_PACK32:

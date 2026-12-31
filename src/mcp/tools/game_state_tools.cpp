@@ -25,7 +25,6 @@
 #include "common/stb.h"
 #include "core/arm/debug.h"
 #include "core/core.h"
-#include "core/hle/kernel/k_process.h"
 #include "core/memory.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"

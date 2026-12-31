@@ -12,6 +12,7 @@
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/rasterizer_interface.h"
+#include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 
 namespace {
 
@@ -82,6 +83,7 @@ struct FastDrawFixture {
         FastDraw::SetEnabledForTest(previous);
         FastDraw::SetDynamicVertexInputForTest(false);
         FastDraw::SetDynamicStateFeaturesForTest(0);
+        FastDraw::SetLoadedGenericsForTest(~0U);
         FastDraw::g_delta = {};
     }
 
@@ -175,6 +177,52 @@ TEST_CASE("Fast draw keeps the serial across dynamic state and compatible attrib
     CHECK(FastDraw::Serial() != serial);
 }
 
+TEST_CASE("Fast draw keeps the serial across dynamic viewport clip control",
+          "[fast_draw]") {
+    FastDrawFixture f;
+    constexpr u32 clip = MAXWELL3D_REG_INDEX(viewport_clip_control);
+    const u64 serial = FastDraw::Serial();
+    f.Write(clip, f.Reg(clip) ^ (1u << 11));
+    CHECK(FastDraw::Serial() == serial);
+    f.Write(MAXWELL3D_REG_INDEX(viewport_scale_offset_enabled), 1);
+    f.Write(MAXWELL3D_REG_INDEX(zeta_enable), 1);
+    f.Write(MAXWELL3D_REG_INDEX(viewports) +
+                offsetof(Maxwell3D::Regs::Viewport, depth_range_far) / sizeof(u32),
+            0x3f000000);
+    const u64 custom_range_serial = FastDraw::Serial();
+    f.Write(clip, f.Reg(clip) ^ (1u << 11));
+    CHECK(FastDraw::Serial() != custom_range_serial);
+}
+
+TEST_CASE("Fast draw ignores blend state changes on inactive render targets and unused paths",
+          "[fast_draw]") {
+    FastDrawFixture f;
+    FastDraw::SetDynamicVertexInputForTest(true);
+    constexpr u32 rt_format = MAXWELL3D_REG_INDEX(rt) +
+                              offsetof(Maxwell3D::Regs::RenderTargetConfig, format) /
+                                  sizeof(u32);
+    constexpr u32 rt_stride = sizeof(Maxwell3D::Regs::RenderTargetConfig) / sizeof(u32);
+    f.Write(rt_format, static_cast<u32>(Tegra::RenderTargetFormat::A8R8G8B8_UNORM));
+    const u64 serial = FastDraw::Serial();
+    constexpr u32 enable2 = MAXWELL3D_REG_INDEX(blend.enable[2]);
+    f.Write(enable2, f.Reg(enable2) ^ 1);
+    CHECK(FastDraw::Serial() == serial);
+    constexpr u32 per_target0 = MAXWELL3D_REG_INDEX(blend_per_target);
+    f.Write(per_target0 + 3, f.Reg(per_target0 + 3) ^ 1);
+    CHECK(FastDraw::Serial() == serial);
+    f.Write(MAXWELL3D_REG_INDEX(blend_per_target_enabled), 1);
+    CHECK(FastDraw::Serial() != serial);
+    const u64 per_target_enabled_serial = FastDraw::Serial();
+    f.Write(MAXWELL3D_REG_INDEX(blend.color_source),
+            static_cast<u32>(Maxwell3D::Regs::Blend::Factor::SourceAlpha_GL));
+    CHECK(FastDraw::Serial() == per_target_enabled_serial);
+    f.Write(rt_format + rt_stride, static_cast<u32>(Tegra::RenderTargetFormat::A8R8G8B8_UNORM));
+    const u64 second_target_serial = FastDraw::Serial();
+    constexpr u32 enable1 = MAXWELL3D_REG_INDEX(blend.enable[1]);
+    f.Write(enable1, f.Reg(enable1) ^ 1);
+    CHECK(FastDraw::Serial() != second_target_serial);
+}
+
 TEST_CASE("Fast draw keeps the serial across query state writes", "[fast_draw]") {
     FastDrawFixture f;
     const u64 serial = FastDraw::Serial();
@@ -255,6 +303,51 @@ TEST_CASE("Fast draw keeps the serial across dynamic blend state with compatible
     const u64 no_blend_dynamic = FastDraw::Serial();
     f.Write(MAXWELL3D_REG_INDEX(color_mask), f.Reg(MAXWELL3D_REG_INDEX(color_mask)) ^ 1);
     CHECK(FastDraw::Serial() != no_blend_dynamic);
+}
+
+TEST_CASE("Fast draw ignores vertex format changes for unloaded attributes",
+          "[fast_draw]") {
+    FastDrawFixture f;
+    FastDraw::SetDynamicVertexInputForTest(true);
+    constexpr u32 attribute = MAXWELL3D_REG_INDEX(vertex_attrib_format) + 12;
+    FastDraw::SetLoadedGenericsForTest(~(1u << 12));
+    const u64 serial = FastDraw::Serial();
+    f.Write(attribute, f.Reg(attribute) ^ (1u << 27));
+    CHECK(FastDraw::Serial() == serial);
+    f.Write(attribute, f.Reg(attribute) ^ (1u << 6));
+    CHECK(FastDraw::Serial() == serial);
+    FastDraw::SetLoadedGenericsForTest(~0U);
+    const u64 loaded_serial = FastDraw::Serial();
+    f.Write(attribute, f.Reg(attribute) ^ (1u << 27));
+    CHECK(FastDraw::Serial() != loaded_serial);
+}
+
+TEST_CASE("Fixed pipeline state omits inactive attachment blend settings",
+          "[fast_draw]") {
+    FastDrawFixture f;
+    Vulkan::DynamicFeatures features{};
+    features.has_dynamic_vertex_input = true;
+    auto& regs = f.maxwell3d.regs;
+    regs.rt[0].format = Tegra::RenderTargetFormat::A8R8G8B8_UNORM;
+    Vulkan::FixedPipelineState state{};
+    state.Refresh(f.maxwell3d, features);
+    const Vulkan::FixedPipelineState one_target = state;
+    regs.blend.enable[2] ^= 1;
+    state.Refresh(f.maxwell3d, features);
+    CHECK(state == one_target);
+    regs.blend_per_target[2].color_dest = Maxwell3D::Regs::Blend::Factor::One_GL;
+    state.Refresh(f.maxwell3d, features);
+    CHECK(state == one_target);
+    regs.blend.enable[1] ^= 1;
+    state.Refresh(f.maxwell3d, features);
+    CHECK(state == one_target);
+    regs.rt[1].format = Tegra::RenderTargetFormat::A8R8G8B8_UNORM;
+    state.Refresh(f.maxwell3d, features);
+    CHECK(state != one_target);
+    const Vulkan::FixedPipelineState two_targets = state;
+    regs.blend.enable[1] ^= 1;
+    state.Refresh(f.maxwell3d, features);
+    CHECK(state != two_targets);
 }
 
 TEST_CASE("Fast draw serial never moves while disabled", "[fast_draw]") {

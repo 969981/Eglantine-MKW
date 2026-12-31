@@ -23,7 +23,7 @@
 
 #include "common/common_types.h"
 #include "core/file_sys/vfs/vfs_types.h"
-#include "core/hle/service/os/event.h"
+#include "core/hle/service/os.h"
 #include "core/hle/service/kernel_helpers.h"
 
 namespace Core::Frontend {
@@ -134,7 +134,6 @@ class ExclusiveMonitor;
 class GPUDirtyMemoryManager;
 class PerfStats;
 class Reporter;
-class SpeedLimiter;
 
 struct PerfStatsResults;
 
@@ -269,9 +268,7 @@ public:
 
     [[nodiscard]] const Core::PerfStats& GetPerfStats() const;
 
-    [[nodiscard]] Core::SpeedLimiter& SpeedLimiter();
 
-    [[nodiscard]] const Core::SpeedLimiter& SpeedLimiter() const;
 
     [[nodiscard]] u64 GetApplicationProcessProgramID() const;
 
@@ -324,6 +321,11 @@ public:
     [[nodiscard]] Service::APM::Controller& GetAPMController();
     [[nodiscard]] const Service::APM::Controller& GetAPMController() const;
 
+
+    void NoteOpenedSave(u64 title_id, u128 user_id);
+    [[nodiscard]] std::vector<std::pair<u64, u128>> GetOpenedSaves() const;
+    void ClearOpenedSaves();
+
     [[nodiscard]] Service::Account::ProfileManager& GetProfileManager();
     [[nodiscard]] const Service::Account::ProfileManager& GetProfileManager() const;
 
@@ -345,7 +347,6 @@ public:
 
     void RegisterHostThread();
 
-    [[nodiscard]] bool IsMulticore() const;
 
     [[nodiscard]] bool DebuggerEnabled() const;
 
@@ -385,6 +386,9 @@ public:
     void ApplySettings();
 
     struct Impl;
+    mutable std::mutex opened_saves_mutex;
+    std::vector<std::pair<u64, u128>> opened_saves;
+
     std::unique_ptr<Impl> impl;
 };
 

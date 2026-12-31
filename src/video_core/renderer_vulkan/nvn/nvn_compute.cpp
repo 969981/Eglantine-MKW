@@ -8,6 +8,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <set>
 #include <vector>
@@ -17,11 +18,15 @@
 
 #include "common/boot_counter.h"
 #include "common/frame_stats.h"
+#include "common/host_compile_clock.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/scope_exit.h"
+#include "common/switches.h"
 
 #include "shader_recompiler/frontend/ampere/instruction.h"
+#include "shader_recompiler/profile.h"
+#include "shader_recompiler/ray_traversal.h"
 #include "video_core/upscaler.h"
 #include "video_core/shader_log.h"
 #include "video_core/nvn/shader/nvn_compute_bank.h"
@@ -41,6 +46,10 @@ static_assert(sizeof(BufferBinding) == sizeof(VC::BufferRange));
 
 }
 
+u64 DrawContext::AccelerationGeneration() const noexcept {
+    return impl.acceleration ? impl.acceleration->Generation() : 0;
+}
+
 void DrawContext::FillComputeBank(const VC::ComputeDriverLayout& layout, u8* out) const {
     const StageBindings& bound = stages[STAGE_COMPUTE];
     std::array<VC::BufferRange, 32> uniform;
@@ -49,7 +58,10 @@ void DrawContext::FillComputeBank(const VC::ComputeDriverLayout& layout, u8* out
         uniform[i] = {bound.uniform[i].address, bound.uniform[i].size};
         storage[i] = {bound.storage[i].address, bound.storage[i].size};
     }
-    const VC::ComputeBankInputs inputs{
+    namespace Table = Shader::RayTraversalTable;
+    static_assert(Table::Offset + Table::MaxBindings * Table::EntryBytes <=
+                  Shader::Profile::RAW_GLOBAL_TABLE_OFFSET);
+    VC::ComputeBankInputs inputs{
         .uniform_buffers = uniform,
         .storage_buffers = storage,
         .push_constants = PushConstants(true),
@@ -58,8 +70,33 @@ void DrawContext::FillComputeBank(const VC::ComputeDriverLayout& layout, u8* out
         .group_counts = compute_groups,
         .separate_textures = bound.separate_texture,
         .separate_samplers = bound.separate_sampler,
+        .acceleration_structures = {},
     };
-    VC::FillComputeDriverBank(layout, inputs, std::span<u8>{out, DRIVER_BANK_SIZE});
+    const std::span<u8> bank{out, DRIVER_BANK_SIZE};
+    if (!impl.acceleration || layout.acceleration_count == 0 || layout.end_offset > Table::Offset) {
+        VC::FillComputeDriverBank(layout, inputs, bank);
+        return;
+    }
+    std::array<u64, Table::MaxBindings> acceleration{};
+    std::array<u64, Table::MaxBindings> host_addresses{};
+    for (u32 i = 0; i < layout.acceleration_count && i < acceleration.size(); ++i) {
+        const u64 address = impl.acceleration->TopLevelAddress(bound.acceleration[i]);
+        if (address != 0) {
+            acceleration[i] = bound.acceleration[i];
+            host_addresses[i] = address;
+        }
+    }
+    inputs.acceleration_structures = acceleration;
+    VC::FillComputeDriverBank(layout, inputs, bank);
+    u32 count = 0;
+    for (u32 i = 0; i < layout.acceleration_count && i < acceleration.size(); ++i) {
+        if (host_addresses[i] != 0) {
+            const std::array entry{acceleration[i], host_addresses[i]};
+            static_assert(sizeof(entry) == Table::EntryBytes);
+            std::memcpy(out + Table::Offset + count * Table::EntryBytes, entry.data(), sizeof(entry));
+            ++count;
+        }
+    }
 }
 
 void DrawContext::PrefetchBoundCompute(u64 skip_hash) {
@@ -328,7 +365,7 @@ void DrawContext::Dispatch(const VC::DispatchPayload& p) {
                                static_cast<u32>(Settings::values.anti_aliasing.GetValue()));
         });
     }
-    static const bool dlss_trace = std::getenv("EDEN_NX2_DLSS_TRACE") != nullptr;
+    static const bool dlss_trace = Common::Switch::Get("EDEN_NX2_DLSS_TRACE") != nullptr;
     if (dlss_trace) {
         static Common::BootCounter boot;
         static std::unordered_set<u64> traced_programs;
@@ -366,7 +403,7 @@ void DrawContext::Dispatch(const VC::DispatchPayload& p) {
     const bool uses_tensor = ComputeProgramUsesTensorMath(program_hash, program.code[STAGE_COMPUTE],
                                                           control->inst_bytes);
     static const bool movie_network_replace = [] {
-        const char* value = std::getenv("EDEN_NX2_UPSCALE_REPLACE");
+        const char* value = Common::Switch::Get("EDEN_NX2_UPSCALE_REPLACE");
         return value == nullptr || std::string_view{value} != "0";
     }();
     const bool prepare_movie_network =
@@ -381,8 +418,24 @@ void DrawContext::Dispatch(const VC::DispatchPayload& p) {
                tex->storage->type == VK_IMAGE_TYPE_2D &&
                tex->storage->samples == VK_SAMPLE_COUNT_1_BIT;
     };
+    const bool ndsr_shape = VideoCore::Upscaler::IsNdsrDispatchShape(
+        control->thread_group, control->compute.texture_count, control->compute.image_count,
+        PushConstants(true).size());
+    const auto log_movie = [program_hash](u64 subject, std::string_view reason,
+                                          const auto& details) {
+        static Common::BootCounter boot;
+        static std::set<std::tuple<u64, u64, std::string_view>> logged;
+        if (boot.First()) {
+            logged.clear();
+        }
+        if (logged.emplace(program_hash, subject, reason).second) {
+            LOG_INFO(Render_Vulkan, "[nvn] movie network, program {:016x}: {}{}", program_hash,
+                     reason, details());
+        }
+    };
     if (movie_network_skip > 0) {
-        if (!movie_network_input) {
+        if (!movie_network_input || (movie_network_other > 0 && ndsr_shape)) {
+            movie_network_input.reset();
             movie_network_skip = 0;
         } else {
             std::shared_ptr<Texture> output;
@@ -415,6 +468,14 @@ void DrawContext::Dispatch(const VC::DispatchPayload& p) {
             }
             if (output) {
                 auto input_tex = std::move(movie_network_input);
+                log_movie(movie_network_unfinished, "writes the picture", [&] {
+                    return fmt::format(" of network {:016x}, {}x{}x{}, tensor {}, after {} "
+                                       "dispatches without tensor maths",
+                                       movie_network_unfinished, control->thread_group[0],
+                                       control->thread_group[1], control->thread_group[2],
+                                       uses_tensor, movie_network_other);
+                });
+                movie_network_unfinished = 0;
                 movie_network_skip = 0;
                 if (prepare_movie_network &&
                     impl.movie_network.Finish(program_hash, PrefetchMovieProgram(
@@ -429,8 +490,10 @@ void DrawContext::Dispatch(const VC::DispatchPayload& p) {
                     return;
                 }
             } else if (!uses_tensor) {
-                movie_network_input.reset();
-                movie_network_skip = 0;
+                if (++movie_network_other > VideoCore::Upscaler::MovieNetworkOtherDispatches) {
+                    movie_network_input.reset();
+                    movie_network_skip = 0;
+                }
             } else {
                 if (prepare_movie_network) {
                     PrepareDeferredMemory();
@@ -466,35 +529,26 @@ void DrawContext::Dispatch(const VC::DispatchPayload& p) {
             }
             return false;
         };
-        std::shared_ptr<Texture> fallback_tex;
-        std::shared_ptr<Texture> input_tex;
-        size_t chosen_slot = 0;
-        size_t fallback_slot = 0;
+        std::vector<VideoCore::Upscaler::MovieInputCandidate> candidates(tex_limit);
+        std::vector<std::shared_ptr<Texture>> textures(tex_limit);
         for (size_t i = 0; i < tex_limit; ++i) {
             const u64 handle = bound.combined[i];
             if (handle == 0) {
                 continue;
             }
             auto tex = TextureOfId(VideoCommon::Nvn::TextureIdOf(static_cast<u32>(handle)));
-            if (!is_movie_colour(tex) || !tex->storage->image || tex->desc.width < 640 ||
-                tex->desc.height < 360) {
+            if (!tex) {
                 continue;
             }
-            if (recently_compute_written(*tex)) {
-                input_tex = std::move(tex);
-                chosen_slot = i;
-                break;
-            }
-            if (!fallback_tex) {
-                fallback_tex = std::move(tex);
-                fallback_slot = i;
-            }
+            const bool usable = is_movie_colour(tex) && tex->storage->image;
+            candidates[i] = {.width = tex->desc.width,
+                             .height = tex->desc.height,
+                             .usable = usable,
+                             .written = usable && recently_compute_written(*tex)};
+            textures[i] = std::move(tex);
         }
-        if (!input_tex && fallback_tex) {
-            input_tex = std::move(fallback_tex);
-            chosen_slot = fallback_slot;
-        }
-        if (input_tex) {
+        if (const auto chosen_slot = VideoCore::Upscaler::ChooseMovieInput(candidates)) {
+            std::shared_ptr<Texture> input_tex = std::move(textures[*chosen_slot]);
             static Common::BootCounter boot;
             static std::unordered_set<u64> logged;
             if (boot.First()) {
@@ -504,7 +558,7 @@ void DrawContext::Dispatch(const VC::DispatchPayload& p) {
                 LOG_INFO(Render_Vulkan,
                          "[nvn] movie tensor network detected (hash={:016x}, slot={}, input={}x{}); "
                          "replacing chain with HLE upscale",
-                         program_hash, chosen_slot, input_tex->desc.width, input_tex->desc.height);
+                         program_hash, *chosen_slot, input_tex->desc.width, input_tex->desc.height);
             }
             if (prepare_movie_network) {
                 PrepareDeferredMemory();
@@ -513,14 +567,29 @@ void DrawContext::Dispatch(const VC::DispatchPayload& p) {
             }
             movie_network_input = std::move(input_tex);
             movie_network_skip = 16;
+            movie_network_other = 0;
+            if (movie_network_unfinished != 0) {
+                log_movie(movie_network_unfinished, "starts while no program has written a picture",
+                          [&] { return fmt::format(" of network {:016x}", movie_network_unfinished); });
+            }
+            movie_network_unfinished = program_hash;
             skipped();
             return;
         }
+        log_movie(0, "finds no input", [&] {
+            std::string slots;
+            for (size_t i = 0; i < tex_limit; ++i) {
+                slots += textures[i]
+                             ? fmt::format("; slot {}: {}x{} format {:#x} usable {} written {}", i,
+                                           candidates[i].width, candidates[i].height,
+                                           textures[i]->desc.format, candidates[i].usable,
+                                           candidates[i].written)
+                             : fmt::format("; slot {}: no texture", i);
+            }
+            return slots;
+        });
     }
 
-    const bool ndsr_shape = VideoCore::Upscaler::IsNdsrDispatchShape(
-        control->thread_group, control->compute.texture_count, control->compute.image_count,
-        PushConstants(true).size());
     if (replacement_wanted && !ndsr_shape) {
         log_skip(program_hash, "dispatch shape", [&] {
             return fmt::format("hash={:016x} threads={}x{}x{} textures={} images={} push_bytes={}",
@@ -640,6 +709,7 @@ void DrawContext::Dispatch(const VC::DispatchPayload& p) {
             first_dispatch ? std::chrono::steady_clock::now()
                            : std::chrono::steady_clock::time_point{};
         {
+            const Common::HostCompileClock::Scope compiling{Common::g_replay_compile_clock};
             const Common::FrameStats::AlwaysOnStall lookup{
                 Common::FrameStats::Cause::PipelineCompile};
             compute = resources.Cache().GetCompute(request, nullptr, [this](u64 hash) {

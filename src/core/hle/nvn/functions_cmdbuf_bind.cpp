@@ -164,7 +164,7 @@ void BindStateImpl(Call& c) {
 template <StateKind Kind>
 void RegisterState(Registry& registry, std::string_view name) {
     registry.Add<&BindStateImpl<Kind>>(
-        name, [](VideoCommon::Nvn::Recorder& recorder, u64& cmd, const std::array<u64, 4>& args) {
+        name, [](VideoCommon::Nvn::Recorder& recorder, u64& cmd, const std::array<u64, 6>& args) {
             return recorder.TryRecordScalar(VideoCommon::Nvn::ScalarCommand::BindState, cmd,
                                             {args[0], static_cast<u32>(Kind)});
         });
@@ -430,6 +430,170 @@ void nvnCommandBufferShadingRateImagePalette(Call& c) {
                  viewport, count, c.ctx.lr);
 }
 
+bool TrySetRenderTargets(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                         const std::array<u64, 6>& args) {
+    s32 count = static_cast<s32>(static_cast<u32>(args[0]));
+    if (count < 0 || count > MaxRenderTargets) {
+        count = count < 0 ? 0 : MaxRenderTargets;
+    }
+    rec.SetRenderTargets(x0, count, args[1], args[2], args[3], args[4]);
+    return true;
+}
+
+template <bool Integer>
+bool TryClearColor(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.ClearColor(x0, static_cast<s32>(static_cast<u32>(args[0])), args[1],
+                   static_cast<u32>(args[2]), Integer);
+    return true;
+}
+
+bool TrySetViewports(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.SetViewports(x0, static_cast<s32>(static_cast<u32>(args[0])),
+                     static_cast<s32>(static_cast<u32>(args[1])), args[2]);
+    return true;
+}
+
+bool TrySetScissors(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.SetScissors(x0, static_cast<s32>(static_cast<u32>(args[0])),
+                    static_cast<s32>(static_cast<u32>(args[1])), args[2]);
+    return true;
+}
+
+bool TrySetDepthRanges(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.SetDepthRanges(x0, static_cast<s32>(static_cast<u32>(args[0])),
+                       static_cast<s32>(static_cast<u32>(args[1])), args[2]);
+    return true;
+}
+
+bool TrySetViewportSwizzles(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                            const std::array<u64, 6>& args) {
+    const s32 first = static_cast<s32>(static_cast<u32>(args[0]));
+    const s32 count = static_cast<s32>(static_cast<u32>(args[1]));
+    if (first < 0 || count < 0 || count > MaxViewports - first) {
+        return true;
+    }
+    rec.SetViewportSwizzles(x0, first, count, args[2]);
+    return true;
+}
+
+bool TryBindVertexAttribState(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                              const std::array<u64, 6>& args) {
+    rec.BindVertexAttribState(x0, static_cast<s32>(static_cast<u32>(args[0])), args[1]);
+    return true;
+}
+
+bool TryBindVertexStreamState(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                              const std::array<u64, 6>& args) {
+    rec.BindVertexStreamState(x0, static_cast<s32>(static_cast<u32>(args[0])), args[1]);
+    return true;
+}
+
+bool TryBindVertexBuffers(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                          const std::array<u64, 6>& args) {
+    rec.BindVertexBuffers(x0, static_cast<s32>(static_cast<u32>(args[0])),
+                          static_cast<s32>(static_cast<u32>(args[1])), args[2]);
+    return true;
+}
+
+template <bool Uniform, bool Deferred>
+bool TryBindBuffers(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    const u32 stage = static_cast<u32>(args[0]);
+    const s32 first = static_cast<s32>(static_cast<u32>(args[1]));
+    const s32 count = static_cast<s32>(static_cast<u32>(args[2]));
+    if constexpr (Uniform) {
+        rec.BindUniformBuffers(x0, stage, first, count, args[3], Deferred);
+    } else {
+        rec.BindStorageBuffers(x0, stage, first, count, args[3], Deferred);
+    }
+    return true;
+}
+
+template <Op Kind>
+bool TryBindHandle(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.BindHandle(x0, Kind, static_cast<u32>(args[0]), static_cast<s32>(static_cast<u32>(args[1])),
+                   args[2]);
+    return true;
+}
+
+template <Op Kind, bool Deferred>
+bool TryBindHandles(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.BindHandles(x0, Kind, static_cast<u32>(args[0]),
+                    static_cast<s32>(static_cast<u32>(args[1])),
+                    static_cast<s32>(static_cast<u32>(args[2])), args[3], Deferred);
+    return true;
+}
+
+bool TrySetTexturePool(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.SetTexturePool(x0, args[0]);
+    return true;
+}
+
+bool TrySetSamplerPool(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.SetSamplerPool(x0, args[0]);
+    return true;
+}
+
+template <u32 Which>
+bool TrySetStencil(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.SetStencil(x0, static_cast<s32>(static_cast<u32>(args[0])), Which,
+                   static_cast<s32>(static_cast<u32>(args[1])));
+    return true;
+}
+
+bool TrySetBlendColor(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.SetBlendColor(x0, args[0]);
+    return true;
+}
+
+bool TrySetDepthClamp(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.SetDepthClamp(x0, (args[0] & 0xFF) != 0);
+    return true;
+}
+
+bool TrySetPrimitiveRestart(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                            const std::array<u64, 6>& args) {
+    rec.SetPrimitiveRestart(x0, (args[0] & 0xFF) != 0,
+                            static_cast<u32>(args[1]));
+    return true;
+}
+
+bool TrySetRasterizerDiscard(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                          const std::array<u64, 6>& args) {
+    rec.SetRasterizerDiscard(x0, (args[0] & 0xFF) != 0);
+    return true;
+}
+
+bool TrySetSampleMask(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.SetSampleMask(x0, static_cast<u32>(args[0]));
+    return true;
+}
+
+bool TrySetProvokingVertexMode(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                               const std::array<u64, 6>& args) {
+    rec.SetProvokingVertexMode(x0, static_cast<u32>(args[0]));
+    return true;
+}
+
+bool TrySetPatchSize(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.SetPatchSize(x0, static_cast<u32>(args[0]));
+    return true;
+}
+
+bool TrySetRenderEnable(VideoCommon::Nvn::Recorder& rec, u64& x0, const std::array<u64, 6>& args) {
+    rec.SetRenderEnable(x0, (args[0] & 0xFF) != 0);
+    return true;
+}
+
+bool TrySetRenderEnableConditional(VideoCommon::Nvn::Recorder& rec, u64& x0,
+                                   const std::array<u64, 6>& args) {
+    const u32 mode = static_cast<u32>(args[0]);
+    if (mode > 1) {
+        return true;
+    }
+    rec.SetRenderEnableConditional(x0, mode, args[1]);
+    return true;
+}
+
 #undef NVN_LOG_CHANGES
 
 #undef NVN_LOG_ONCE
@@ -437,21 +601,24 @@ void nvnCommandBufferShadingRateImagePalette(Call& c) {
 }
 
 void RegisterCommandBufferBindFunctions(Registry& registry) {
-    NVN_HLE(registry, nvnCommandBufferSetRenderTargets);
-    registry.Add<&ClearColorImpl<false>>("nvnCommandBufferClearColor");
-    registry.Add<&ClearColorImpl<true>>("nvnCommandBufferClearColori");
-    registry.Add<&ClearColorImpl<true>>("nvnCommandBufferClearColorui");
+    registry.Add<&nvnCommandBufferSetRenderTargets>("nvnCommandBufferSetRenderTargets",
+                                                     &TrySetRenderTargets);
+    registry.Add<&ClearColorImpl<false>>("nvnCommandBufferClearColor", &TryClearColor<false>);
+    registry.Add<&ClearColorImpl<true>>("nvnCommandBufferClearColori", &TryClearColor<true>);
+    registry.Add<&ClearColorImpl<true>>("nvnCommandBufferClearColorui", &TryClearColor<true>);
     NVN_HLE(registry, nvnCommandBufferClearDepthStencil);
 
     registry.Add<&nvnCommandBufferSetViewport>("nvnCommandBufferSetViewport",
         &Registry::Record<VideoCommon::Nvn::ScalarCommand::Viewport>);
-    NVN_HLE(registry, nvnCommandBufferSetViewports);
+    registry.Add<&nvnCommandBufferSetViewports>("nvnCommandBufferSetViewports", &TrySetViewports);
     registry.Add<&nvnCommandBufferSetScissor>("nvnCommandBufferSetScissor",
         &Registry::Record<VideoCommon::Nvn::ScalarCommand::Scissor>);
-    NVN_HLE(registry, nvnCommandBufferSetScissors);
+    registry.Add<&nvnCommandBufferSetScissors>("nvnCommandBufferSetScissors", &TrySetScissors);
     NVN_HLE(registry, nvnCommandBufferSetDepthRange);
-    NVN_HLE(registry, nvnCommandBufferSetDepthRanges);
-    NVN_HLE(registry, nvnCommandBufferSetViewportSwizzles);
+    registry.Add<&nvnCommandBufferSetDepthRanges>("nvnCommandBufferSetDepthRanges",
+                                                  &TrySetDepthRanges);
+    registry.Add<&nvnCommandBufferSetViewportSwizzles>("nvnCommandBufferSetViewportSwizzles",
+                                                       &TrySetViewportSwizzles);
 
     registry.Add<&nvnCommandBufferBindProgram>(
         "nvnCommandBufferBindProgram",
@@ -462,57 +629,87 @@ void RegisterCommandBufferBindFunctions(Registry& registry) {
     RegisterState<StateKind::Multisample>(registry, "nvnCommandBufferBindMultisampleState");
     RegisterState<StateKind::Polygon>(registry, "nvnCommandBufferBindPolygonState");
     RegisterState<StateKind::DepthStencil>(registry, "nvnCommandBufferBindDepthStencilState");
-    NVN_HLE(registry, nvnCommandBufferBindVertexAttribState);
-    NVN_HLE(registry, nvnCommandBufferBindVertexStreamState);
+    registry.Add<&nvnCommandBufferBindVertexAttribState>("nvnCommandBufferBindVertexAttribState",
+                                                         &TryBindVertexAttribState);
+    registry.Add<&nvnCommandBufferBindVertexStreamState>("nvnCommandBufferBindVertexStreamState",
+                                                         &TryBindVertexStreamState);
 
     registry.Add<&nvnCommandBufferBindVertexBuffer>("nvnCommandBufferBindVertexBuffer",
         &Registry::Record<VideoCommon::Nvn::ScalarCommand::BindVertexBuffer>);
-    NVN_HLE(registry, nvnCommandBufferBindVertexBuffers);
+    registry.Add<&nvnCommandBufferBindVertexBuffers>("nvnCommandBufferBindVertexBuffers",
+                                                     &TryBindVertexBuffers);
     registry.Add<&nvnCommandBufferBindUniformBuffer>("nvnCommandBufferBindUniformBuffer",
         &Registry::Record<VideoCommon::Nvn::ScalarCommand::BindUniformBuffer>);
     registry.Add<&nvnCommandBufferBindStorageBuffer>("nvnCommandBufferBindStorageBuffer",
         &Registry::Record<VideoCommon::Nvn::ScalarCommand::BindStorageBuffer>);
-    registry.Add<&BindUniformBuffersImpl<false>>("nvnCommandBufferBindUniformBuffers");
-    registry.Add<&BindUniformBuffersImpl<true>>("nvnCommandBufferBindUniformBuffersDeferred");
-    registry.Add<&BindStorageBuffersImpl<false>>("nvnCommandBufferBindStorageBuffers");
-    registry.Add<&BindStorageBuffersImpl<true>>("nvnCommandBufferBindStorageBuffersDeferred");
+    registry.Add<&BindUniformBuffersImpl<false>>("nvnCommandBufferBindUniformBuffers",
+                                                 &TryBindBuffers<true, false>);
+    registry.Add<&BindUniformBuffersImpl<true>>("nvnCommandBufferBindUniformBuffersDeferred",
+                                                &TryBindBuffers<true, true>);
+    registry.Add<&BindStorageBuffersImpl<false>>("nvnCommandBufferBindStorageBuffers",
+                                                 &TryBindBuffers<false, false>);
+    registry.Add<&BindStorageBuffersImpl<true>>("nvnCommandBufferBindStorageBuffersDeferred",
+                                                &TryBindBuffers<false, true>);
 
     registry.Add<&BindHandleImpl<Op::BindTextures>>("nvnCommandBufferBindTexture",
         &Registry::Record<VideoCommon::Nvn::ScalarCommand::BindTexture>);
-    registry.Add<&BindHandleImpl<Op::BindImages>>("nvnCommandBufferBindImage");
-    registry.Add<&BindHandleImpl<Op::BindSeparateTextures>>("nvnCommandBufferBindSeparateTexture");
-    registry.Add<&BindHandleImpl<Op::BindSeparateSamplers>>("nvnCommandBufferBindSeparateSampler");
-    registry.Add<&BindHandlesImpl<Op::BindTextures, false>>("nvnCommandBufferBindTextures");
-    registry.Add<&BindHandlesImpl<Op::BindTextures, true>>("nvnCommandBufferBindTexturesDeferred");
-    registry.Add<&BindHandlesImpl<Op::BindImages, false>>("nvnCommandBufferBindImages");
-    registry.Add<&BindHandlesImpl<Op::BindImages, true>>("nvnCommandBufferBindImagesDeferred");
+    registry.Add<&BindHandleImpl<Op::BindImages>>("nvnCommandBufferBindImage",
+                                                  &TryBindHandle<Op::BindImages>);
+    registry.Add<&BindHandleImpl<Op::BindSeparateTextures>>(
+        "nvnCommandBufferBindSeparateTexture",
+        &TryBindHandle<Op::BindSeparateTextures>);
+    registry.Add<&BindHandleImpl<Op::BindSeparateSamplers>>(
+        "nvnCommandBufferBindSeparateSampler",
+        &TryBindHandle<Op::BindSeparateSamplers>);
+    registry.Add<&BindHandlesImpl<Op::BindTextures, false>>("nvnCommandBufferBindTextures",
+                                                            &TryBindHandles<Op::BindTextures, false>);
+    registry.Add<&BindHandlesImpl<Op::BindTextures, true>>(
+        "nvnCommandBufferBindTexturesDeferred", &TryBindHandles<Op::BindTextures, true>);
+    registry.Add<&BindHandlesImpl<Op::BindImages, false>>("nvnCommandBufferBindImages",
+                                                          &TryBindHandles<Op::BindImages, false>);
+    registry.Add<&BindHandlesImpl<Op::BindImages, true>>(
+        "nvnCommandBufferBindImagesDeferred", &TryBindHandles<Op::BindImages, true>);
     registry.Add<&BindHandlesImpl<Op::BindSeparateTextures, false>>(
-        "nvnCommandBufferBindSeparateTextures");
+        "nvnCommandBufferBindSeparateTextures", &TryBindHandles<Op::BindSeparateTextures, false>);
     registry.Add<&BindHandlesImpl<Op::BindSeparateTextures, true>>(
-        "nvnCommandBufferBindSeparateTexturesDeferred");
+        "nvnCommandBufferBindSeparateTexturesDeferred",
+        &TryBindHandles<Op::BindSeparateTextures, true>);
     registry.Add<&BindHandlesImpl<Op::BindSeparateSamplers, false>>(
-        "nvnCommandBufferBindSeparateSamplers");
+        "nvnCommandBufferBindSeparateSamplers", &TryBindHandles<Op::BindSeparateSamplers, false>);
     registry.Add<&BindHandlesImpl<Op::BindSeparateSamplers, true>>(
-        "nvnCommandBufferBindSeparateSamplersDeferred");
-    NVN_HLE(registry, nvnCommandBufferSetTexturePool);
-    NVN_HLE(registry, nvnCommandBufferSetSamplerPool);
+        "nvnCommandBufferBindSeparateSamplersDeferred",
+        &TryBindHandles<Op::BindSeparateSamplers, true>);
+    registry.Add<&nvnCommandBufferSetTexturePool>("nvnCommandBufferSetTexturePool",
+                                                  &TrySetTexturePool);
+    registry.Add<&nvnCommandBufferSetSamplerPool>("nvnCommandBufferSetSamplerPool",
+                                                  &TrySetSamplerPool);
 
-    registry.Add<&SetStencilImpl<0>>("nvnCommandBufferSetStencilValueMask");
-    registry.Add<&SetStencilImpl<1>>("nvnCommandBufferSetStencilMask");
-    registry.Add<&SetStencilImpl<2>>("nvnCommandBufferSetStencilRef");
+    registry.Add<&SetStencilImpl<0>>("nvnCommandBufferSetStencilValueMask",
+                                    &TrySetStencil<0>);
+    registry.Add<&SetStencilImpl<1>>("nvnCommandBufferSetStencilMask", &TrySetStencil<1>);
+    registry.Add<&SetStencilImpl<2>>("nvnCommandBufferSetStencilRef", &TrySetStencil<2>);
     NVN_HLE(registry, nvnCommandBufferSetPolygonOffsetClamp);
-    NVN_HLE(registry, nvnCommandBufferSetBlendColor);
-    NVN_HLE(registry, nvnCommandBufferSetDepthClamp);
+    registry.Add<&nvnCommandBufferSetBlendColor>("nvnCommandBufferSetBlendColor",
+                                                 &TrySetBlendColor);
+    registry.Add<&nvnCommandBufferSetDepthClamp>("nvnCommandBufferSetDepthClamp",
+                                                 &TrySetDepthClamp);
     NVN_HLE(registry, nvnCommandBufferSetAlphaRef);
-    NVN_HLE(registry, nvnCommandBufferSetPrimitiveRestart);
-    NVN_HLE(registry, nvnCommandBufferSetRasterizerDiscard);
-    NVN_HLE(registry, nvnCommandBufferSetSampleMask);
-    NVN_HLE(registry, nvnCommandBufferSetProvokingVertexMode);
-    NVN_HLE(registry, nvnCommandBufferSetPatchSize);
+    registry.Add<&nvnCommandBufferSetPrimitiveRestart>("nvnCommandBufferSetPrimitiveRestart",
+                                                       &TrySetPrimitiveRestart);
+    registry.Add<&nvnCommandBufferSetRasterizerDiscard>("nvnCommandBufferSetRasterizerDiscard",
+                                                        &TrySetRasterizerDiscard);
+    registry.Add<&nvnCommandBufferSetSampleMask>("nvnCommandBufferSetSampleMask",
+                                                 &TrySetSampleMask);
+    registry.Add<&nvnCommandBufferSetProvokingVertexMode>(
+        "nvnCommandBufferSetProvokingVertexMode", &TrySetProvokingVertexMode);
+    registry.Add<&nvnCommandBufferSetPatchSize>("nvnCommandBufferSetPatchSize",
+                                                &TrySetPatchSize);
     NVN_HLE(registry, nvnCommandBufferSetPointSize);
     NVN_HLE(registry, nvnCommandBufferSetLineWidth);
-    NVN_HLE(registry, nvnCommandBufferSetRenderEnable);
-    NVN_HLE(registry, nvnCommandBufferSetRenderEnableConditional);
+    registry.Add<&nvnCommandBufferSetRenderEnable>("nvnCommandBufferSetRenderEnable",
+                                                   &TrySetRenderEnable);
+    registry.Add<&nvnCommandBufferSetRenderEnableConditional>(
+        "nvnCommandBufferSetRenderEnableConditional", &TrySetRenderEnableConditional);
 
     NVN_HLE(registry, nvnCommandBufferSetDepthBounds);
     NVN_HLE(registry, nvnCommandBufferSetConservativeRasterEnable);

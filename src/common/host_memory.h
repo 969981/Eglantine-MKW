@@ -38,7 +38,7 @@ class HostMemory {
 public:
     static constexpr size_t BackingViewSize = size_t{64} << 20;
 
-    explicit HostMemory(size_t backing_size_, size_t virtual_size_);
+    explicit HostMemory(size_t backing_size_, size_t virtual_size_, u32 guard_bits_ = 0);
     ~HostMemory();
 
     HostMemory(const HostMemory& other) = delete;
@@ -57,6 +57,13 @@ public:
     void EnableDirectMappedAddress();
 
     void ClearBackingRegion(size_t physical_offset, size_t length, u32 fill_value);
+
+    struct BackingFileRange {
+        int fd;
+        size_t offset;
+    };
+    [[nodiscard]] std::optional<BackingFileRange> FindBackingFileRange(const void* host,
+                                                                       size_t length) const;
 
     bool PinHostRange(const void* host, size_t length);
     void UnpinHostRange(const void* host, size_t length);
@@ -96,6 +103,10 @@ public:
         return virtual_size;
     }
 
+    [[nodiscard]] u64 GuardMask() const noexcept {
+        return virtual_base && guard_bits != 0 ? (u64{1} << guard_bits) - 1 : 0;
+    }
+
     bool IsInVirtualRange(void* address) const noexcept {
         return address >= virtual_base && address < virtual_base + virtual_size;
     }
@@ -103,6 +114,7 @@ public:
 private:
     size_t backing_size{};
     size_t virtual_size{};
+    u32 guard_bits{};
 
 #if !(defined(__OPENORBIS__) || defined(__managarm__))
     class Impl;
@@ -117,12 +129,16 @@ private:
     static constexpr u8 GranuleDirty = 1 << 1;
     std::unique_ptr<std::atomic<u8>[]> granules;
     size_t num_granules{};
-    bool fallback_buffer{false};
+    struct FallbackDeleter {
+        size_t size{};
+        void operator()(u8* ptr) const noexcept;
+    };
+    std::unique_ptr<u8, FallbackDeleter> fallback_buffer{nullptr, FallbackDeleter{}};
 
     class PinState;
     void PinBackingRange(size_t physical_offset, size_t length);
     void UnpinBackingRange(size_t physical_offset, size_t length);
-    [[nodiscard]] bool IsBackingPinned(size_t begin, size_t end);
+    [[nodiscard]] bool IsBackingPinnedLocked(size_t begin, size_t end);
 
     std::unique_ptr<PinState> pin_state;
 };

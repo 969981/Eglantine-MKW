@@ -41,8 +41,8 @@ public:
     [[nodiscard]] GpuWriteState PollGpuWrites(u64 marker, u64 guest_address, u64 size,
                                               u64 max_seq) override;
     void NotifyEventCpu(u64 address, EventCpuChange change, u32 value) override;
-    void NotifyTextureWritten(u64 texture_serial) override;
-    bool FlushTextureToGuest(u64 texture_serial) override;
+    void NotifyTextureWritten(u64 texture_serial, u32 replacement_mask = 0) override;
+    bool FlushTextureToGuest(u64 texture_serial, u32 replacement_mask = 0) override;
     [[nodiscard]] bool WaitsForGuest(std::chrono::nanoseconds timeout) override;
     bool WaitIdleForSaveState(std::chrono::nanoseconds timeout, std::string& reason) override;
     bool CaptureVirtualMappings(std::vector<VirtualPoolMapping>& out) override;

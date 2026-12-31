@@ -8,6 +8,8 @@ sidebar_label: Design Overview
 
 The emulator uses high-level emulation (HLE) for many system services: rather than reproducing every underlying device in detail, it implements guest-visible interfaces. For example, filesystem services map guest file operations onto host storage, and audio is processed by the emulator and sent to host audio output. This approach has accuracy and compatibility limits; behavior may differ from the original hardware.
 
+The Nintendo Switch 2 mixer output (`nx2:audsmx:u`) is read from the ring shared with the game every 5 ms and queued in the host sink. The queue holds a cushion of 20 ms. When a late game or a busy host has used part of it, the next reads take more frames than real time until the cushion is back, so one late write does not leave the output on the edge of running empty.
+
 :::
 
 ## Subsystems
@@ -21,7 +23,7 @@ The emulator uses high-level emulation (HLE) for many system services: rather th
 | [`src/dynarmic/`](https://github.com/Eglantine-Community/Eglantine/tree/nx2/src/dynarmic) | Dynarmic dependency and integration for dynamic recompilation of guest CPU code. See [Dynarmic](./dynarmic). |
 | [`src/hid_core/`](https://github.com/Eglantine-Community/Eglantine/tree/nx2/src/hid_core) | HID services and resources for controllers, buttons, motion, and other input devices. |
 | [`src/mcp/`](https://github.com/Eglantine-Community/Eglantine/tree/nx2/src/mcp) | Built-in Model Context Protocol server and tools for emulator control and inspection. |
-| [`src/shader_recompiler/`](https://github.com/Eglantine-Community/Eglantine/tree/nx2/src/shader_recompiler) | Translates guest Maxwell shaders through an intermediate representation to GLSL, GLASM, or SPIR-V. |
+| [`src/shader_recompiler/`](https://github.com/Eglantine-Community/Eglantine/tree/nx2/src/shader_recompiler) | Translates guest Maxwell shaders through an intermediate representation to SPIR-V. |
 | [`src/video_core/`](https://github.com/Eglantine-Community/Eglantine/tree/nx2/src/video_core) | GPU emulation, renderer backends, shader and texture caches, and host graphics support. Includes the NVN implementation, including VTX-HLE components. |
 | [`src/yuzu/`](https://github.com/Eglantine-Community/Eglantine/tree/nx2/src/yuzu) | Qt desktop frontend, including the main window, configuration, game management, and frontend integration. |
 

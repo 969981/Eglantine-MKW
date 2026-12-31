@@ -284,6 +284,53 @@ TEST_CASE("Ampere global atomic exchange rejects increment and decrement", "[vid
     }
 }
 
+TEST_CASE("Ampere global compare-exchange keeps its comparator and new value",
+          "[video_core][ampere]") {
+    const std::array<Instruction, 4> logged{{
+        {{0x000073a9U, 0x00000008U, 0x001ee109U, 0x000ea400U}},
+        {{0x242473a9U, 0x00000026U, 0x001ee127U, 0x000ea400U}},
+        {{0x261e73a9U, 0x0000001eU, 0x001ee11fU, 0x000ea400U}},
+        {{0x282473a9U, 0x00000024U, 0x001ee125U, 0x000ea400U}},
+    }};
+    for (const auto& atom : logged) {
+        CAPTURE(atom.words[0]);
+        CHECK(static_cast<bool>(AnalyzeProgram(std::array{atom, Exit})));
+    }
+
+    const Instruction ptr0{{0xff107624U, 0x20U << 6, 0x078e00ffU, Sched}};
+    const Instruction ptr1{{0xff117624U, 0x24U << 6, 0x078e00ffU, Sched}};
+    const auto constant = [](u32 reg, u32 value) {
+        return Instruction{{0x00007802U | (reg << 16), value, 0x00000f00U, Sched}};
+    };
+    const Instruction atom{{0x100673a9U, 0x00001008U, 0x001ee109U, Sched}};
+    IrPools pools;
+    const auto program = TranslateDirect(
+        pools, std::array{ptr0, ptr1, constant(8, 0x1234U), constant(9, 0x5678U), atom, Exit});
+    unsigned exchanges = 0;
+    for (const auto* block : program.blocks) {
+        for (const auto& inst : block->Instructions()) {
+            const auto opcode = inst.GetOpcode();
+            if (opcode != Shader::IR::Opcode::GlobalAtomicCompareExchange32 &&
+                opcode != Shader::IR::Opcode::StorageAtomicCompareExchange32) {
+                continue;
+            }
+            ++exchanges;
+            const size_t last = inst.NumArgs() - 1;
+            REQUIRE(inst.Arg(last - 1).Resolve().IsImmediate());
+            REQUIRE(inst.Arg(last).Resolve().IsImmediate());
+            CHECK(inst.Arg(last - 1).Resolve().U32() == 0x1234U);
+            CHECK(inst.Arg(last).Resolve().U32() == 0x5678U);
+        }
+    }
+    CHECK(exchanges == 1U);
+
+    for (const u32 mode : {0x001ee309U, 0x001ee009U, 0x081ee109U}) {
+        CAPTURE(mode);
+        const Instruction other{{0x100673a9U, 0x00000008U, mode, Sched}};
+        CHECK_FALSE(static_cast<bool>(AnalyzeProgram(std::array{other, Exit})));
+    }
+}
+
 TEST_CASE("Ampere direct-offset LDGSTS preserves conditional zero fill", "[video_core][ampere]") {
     const Instruction ptr0{{0xff107624U, 0x20U << 6, 0x078e00ffU, Sched}};
     const Instruction ptr1{{0xff117624U, 0x24U << 6, 0x078e00ffU, Sched}};

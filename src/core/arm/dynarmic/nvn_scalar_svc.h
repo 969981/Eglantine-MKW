@@ -92,7 +92,7 @@ bool TryNvnScalarSvc(Dynarmic::A64::Jit& jit, u32 svc, ReadCode&& read_code, Dis
          words != NvnHle::Thunk::SlotWords(svc - NvnHle::Thunk::SvcBase))) {
         return false;
     }
-    std::array<u64, 4> values{};
+    std::array<u64, 6> values{};
     for (size_t i = 0; i < values.size(); ++i) {
         values[i] = jit.GetRegister(i + 1);
     }

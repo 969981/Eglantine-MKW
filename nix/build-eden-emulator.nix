@@ -114,14 +114,12 @@ let
           && !(lib.hasSuffix ".md" base)
           && !(builtins.elem base [
             ".mcp.json"
-            "relower_words.cpp"
             ".clang-format"
             ".clang-tidy"
             ".editorconfig"
             ".gitattributes"
             ".gitignore"
             ".shellcheckrc"
-            "Doxyfile"
             "flake.lock"
             "flake.nix"
             "shell.nix"
@@ -195,6 +193,30 @@ let
     in
     lib.mapAttrs (name: entry: mkDep patchRoot name entry) (
       lib.removeAttrs (fetchable manifest) excluded
+    );
+
+  plFontsOf =
+    xspe:
+    let
+      pins = builtins.fromJSON (builtins.readFile "${xspe}/cpmfile.json");
+    in
+    pkgs.linkFarm "eglantine-shared-fonts" (
+      map
+        (key: {
+          name = builtins.baseNameOf pins.${key}.url;
+          path = pkgs.fetchurl {
+            url = pins.${key}.url;
+            hash = hashOf pins.${key}.hash;
+          };
+        })
+        [
+          "noto-sans-jp-subset"
+          "noto-sans-sc-subset"
+          "noto-sans-tc-subset"
+          "noto-sans-kr-subset"
+          "yuzu-oss-extension"
+          "noto-sans"
+        ]
     );
 
   customDirFlags =
@@ -304,7 +326,9 @@ in
         '' + (args.preConfigure or "");
 
         # see CPM manifest resolution above
-        cmakeFlags = [ "-DCPMUTIL_FORCE_SYSTEM=OFF" ] ++ customDirFlags src deps ++ cmakeFlags
+        cmakeFlags = [ "-DCPMUTIL_FORCE_SYSTEM=OFF" ] ++ customDirFlags src deps
+        ++ lib.optional (deps ? xspe) "-DEGLANTINE_PL_FONT_DIR=${plFontsOf deps.xspe}"
+        ++ cmakeFlags
         ++ lib.optional ccache "-DUSE_CCACHE=ON";
       }
       // lib.removeAttrs args [

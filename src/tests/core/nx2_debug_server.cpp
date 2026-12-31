@@ -1190,6 +1190,12 @@ TEST_CASE("VTX-HLE capture frame names images, caps readbacks and filters sample
     REQUIRE_FALSE(frame.WantSampled(8));
     REQUIRE(DebugCaptureFrame{{.sampled = true}}.WantSampled(8));
     REQUIRE_FALSE(DebugCaptureFrame{}.WantSampled(7));
+    REQUIRE_FALSE(DebugCaptureFrame{}.WantUpscaleImages());
+    REQUIRE_FALSE(frame.WantUpscaleImages());
+    DebugCaptureFrame unfiltered{{.sampled = true, .max_bytes = 8}};
+    REQUIRE(unfiltered.WantUpscaleImages());
+    REQUIRE_FALSE(unfiltered.Reserve("upscale", DebugCaptureImage{.bytes = 16}));
+    REQUIRE_FALSE(unfiltered.WantUpscaleImages());
 
     int storage = 0;
     REQUIRE(frame.FirstSampledUse(0, &storage, 0, 0));
@@ -1312,6 +1318,10 @@ TEST_CASE("VTX-HLE capture writes buffer files by content hash and keeps records
     job.images.push_back(DebugCaptureImage{
         .entry = DebugCaptureEntry::Record,
         .tags = R"({"kind":"launch","dispatch":0,"after_draws":1,"grid":[1,1,1]})"});
+    job.images.push_back(DebugCaptureImage{
+        .entry = DebugCaptureEntry::Record,
+        .tags = R"({"kind":"streamline","upscale":null,"auto_exposure":true,)"
+                R"("motion_scale_bits":[1065353216,2143289344],"history_reset":false})"});
     const auto outcome = Vulkan::Nvn::WriteDebugCapture(job, {}, [] { return true; });
     REQUIRE(outcome.error.empty());
     REQUIRE(outcome.buffers == 2);
@@ -1328,6 +1338,11 @@ TEST_CASE("VTX-HLE capture writes buffer files by content hash and keeps records
     REQUIRE(entries[4]["skipped"] == "readback");
     REQUIRE_FALSE(entries[4].contains("raw"));
     REQUIRE(entries[5]["kind"] == "launch");
+    REQUIRE(entries[6]["kind"] == "streamline");
+    REQUIRE(entries[6]["upscale"].is_null());
+    REQUIRE(entries[6]["auto_exposure"] == true);
+    REQUIRE(entries[6]["motion_scale_bits"][1] == 2143289344u);
+    REQUIRE(entries[6]["history_reset"] == false);
     const json& summary = entries.back();
     REQUIRE(summary["buffers"] == 2);
     REQUIRE(summary["buffer_files"] == 1);
@@ -1376,7 +1391,8 @@ TEST_CASE("VTX-HLE capture writes pass, depth, sampled and dispatch images befor
     block[1] = 0xff;
     job.images.push_back({
         .name = "0002_pass000_tex00_s1_tic7_ASTC_2D_4X4_UNORM_4x4_a000000",
-        .tags = R"("kind":"sampled","pass":0,"draw":3,"stage":1,"tic":7,"index":0)",
+        .tags = R"("kind":"sampled","pass":0,"draw":3,"stage":1,"tic":7,"index":0,)"
+                R"("binding":5,"element":1,"view_format":133)",
         .format = PixelFormat::ASTC_2D_4X4_UNORM,
         .host_blocks = PixelFormat::BC1_RGBA_UNORM,
         .width = 4,
@@ -1439,6 +1455,9 @@ TEST_CASE("VTX-HLE capture writes pass, depth, sampled and dispatch images befor
     const json& sampled = entries[3];
     REQUIRE(sampled["kind"] == "sampled");
     REQUIRE(sampled["tic"] == 7);
+    REQUIRE(sampled["binding"] == 5);
+    REQUIRE(sampled["element"] == 1);
+    REQUIRE(sampled["view_format"] == 133);
     REQUIRE(sampled["format"] == "ASTC_2D_4X4_UNORM");
     REQUIRE(sampled["host_format"] == "BC1_RGBA_UNORM");
     REQUIRE(sampled["preview"] == "decoded");
@@ -1725,7 +1744,6 @@ TEST_CASE("Debug server astc_fusion answers have one shape", "[core][nx2_debug_s
     using Core::Nx2Debug::AstcFusionOutcome;
     using Core::Nx2Debug::AstcFusionReply;
     const std::vector<json> replies{
-        AstcFusionReply(AstcFusionOutcome::NotVulkan, true, {}),
         AstcFusionReply(AstcFusionOutcome::VtxHle, std::nullopt, {}),
         AstcFusionReply(AstcFusionOutcome::Queued, false, {}),
         AstcFusionReply(AstcFusionOutcome::Done, false,
@@ -1741,20 +1759,17 @@ TEST_CASE("Debug server astc_fusion answers have one shape", "[core][nx2_debug_s
             REQUIRE(reply.contains(key));
         }
     }
-    REQUIRE(replies[0]["requested"] == true);
-    REQUIRE(replies[0]["enabled"].is_null());
-    REQUIRE(replies[0]["note"].get<std::string>().find("Vulkan") != std::string::npos);
-    REQUIRE(replies[1]["graphics_path"] == "vtx_hle");
-    REQUIRE(replies[1]["requested"].is_null());
+    REQUIRE(replies[0]["graphics_path"] == "vtx_hle");
+    REQUIRE(replies[0]["requested"].is_null());
+    REQUIRE(replies[0]["applied"] == false);
+    REQUIRE(replies[1]["queued"] == true);
     REQUIRE(replies[1]["applied"] == false);
-    REQUIRE(replies[2]["queued"] == true);
-    REQUIRE(replies[2]["applied"] == false);
-    REQUIRE(replies[3]["applied"] == true);
-    REQUIRE(replies[3]["enabled"] == false);
-    REQUIRE(replies[3]["marked_for_refresh"] == 4);
-    REQUIRE_FALSE(replies[3].contains("note"));
-    REQUIRE(replies[4]["applied"] == false);
-    REQUIRE(replies[4].contains("note"));
+    REQUIRE(replies[2]["applied"] == true);
+    REQUIRE(replies[2]["enabled"] == false);
+    REQUIRE(replies[2]["marked_for_refresh"] == 4);
+    REQUIRE_FALSE(replies[2].contains("note"));
+    REQUIRE(replies[3]["applied"] == false);
+    REQUIRE(replies[3].contains("note"));
 }
 
 TEST_CASE("Debug control reports which renderers are registered", "[core][nx2_debug_server]") {

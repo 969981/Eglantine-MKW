@@ -89,6 +89,7 @@ public:
         std::string username;
         std::string display_name;
         std::string avatar_url;
+        std::string avatar_data;
         GameInfo game_info;
         IPv4Address fake_ip;
     };
@@ -120,7 +121,8 @@ public:
     void Join(const std::string& nickname, const char* server_addr = "127.0.0.1",
               u16 server_port = DefaultRoomPort, u16 client_port = 0,
               const IPv4Address& preferred_fake_ip = NoPreferredIP,
-              const std::string& password = "", const std::string& token = "");
+              const std::string& password = "", const std::string& token = "",
+              const std::string& avatar_data = {});
 
     void SendProxyPacket(const ProxyPacket& packet);
 

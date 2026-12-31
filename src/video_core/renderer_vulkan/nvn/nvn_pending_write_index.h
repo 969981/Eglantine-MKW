@@ -162,7 +162,7 @@ public:
     [[nodiscard]] bool TestAndSet(u64 begin, u64 end) noexcept {
         const u64 block = (begin >> WordBlock::SHIFT) + 1;
         const u64 mask = WordBlock::Mask(begin, end);
-        Entry& entry = entries[WordBlock::Slot(block, SLOTS)];
+        Entry& entry = entries[(block + block / SLOTS) & (SLOTS - 1)];
         if (entry.block != block) {
             entry = {block, mask};
             return false;

@@ -13,7 +13,7 @@
 - `src/core/hle/nvn/sdk_device_info.cpp`, `sdk_dlss_layout.cpp`,
   `sdk_impl_table.cpp` and headers
 - Shared ABI files under `src/video_core/nvn/`: `nvn_types.h`,
-  `nvn_enums.inc`, `nvn_functions.inc`, `nvn_signatures.inc`,
+  `nvn_functions.inc`, `.patch/xspe`,
   `guest_layouts.h`, `state_layouts.h`
 
 ## Behavior and risk
@@ -41,6 +41,8 @@ mostly on fake sinks, fake guest memory and captured layout bytes.
   builder flags, queue memory and finish, window slots/crop/defaults, program
   shader refusal, SDK proc-name table. Some tests use
   `EDEN_NX2_MAX_FRAMES_IN_FLIGHT`.
+- `src/tests/nvn/guest_wait_deadline.cpp`: `[nvn]` fence wait limits that grow by
+  the replay's shader compile time, polls that keep their limit.
 - `src/tests/nvn/hle_device.cpp`: `[nvn][hle][hle-device]` `nv::InitializeGraphics`,
   `nv::FinalizeGraphics`, device finalize/debug/domain id/fast-clear and
   no-op/query handlers.
@@ -68,6 +70,8 @@ mostly on fake sinks, fake guest memory and captured layout bytes.
   color, channel mask, multisample, polygon, depth-stencil, vertex attribute and
   stream state, defaults, sampler defaults; `[nvn][hle][hle-state]`
   `GetSampleLocations` no-op.
+- `src/tests/nvn/hle_texture.cpp`: `[nvn][compressed-mip-write]`
+  checks whole-mip detection, padding, source aliasing, partial writes and reads.
 - `src/tests/nvn/hle_texture.cpp`: `[nvn]` builder offsets and defaults, sizes,
   texture initialize, storage and sparse tile layout, views, texel access on
   linear/block-linear/3D textures, sampler builder and initialize;
@@ -103,6 +107,7 @@ mostly on fake sinks, fake guest memory and captured layout bytes.
 
 ```sh
 ninja -C build -j"$(nproc)" tests
+./build/bin/tests "[nvn][compressed-mip-write]"
 ./build/bin/tests "[nvn][hle]"
 ./build/bin/tests "[nvn][bridge]"
 ./build/bin/tests "[nvn][dlss]"
@@ -162,7 +167,7 @@ Vulkan device required.
 Getter/setter pairs are round-trip tested with defaults and distinct values.
 Recording and lifetime handlers check the recorded command, sink call, tag or
 state change; debug-label, no-op and NVX query handlers check the return value
-and that observable state is unchanged. No `[!shouldfail]` tests are recorded
+and that observable state is unchanged. No shouldfail tests are recorded
 for these handlers.
 
 ## Known gaps

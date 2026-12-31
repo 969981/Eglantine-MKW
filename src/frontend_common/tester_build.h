@@ -183,7 +183,7 @@ std::filesystem::path UsableSystemQt(std::string_view version, std::string_view 
                                      int min_major = 6, int min_minor = 11);
 
 std::optional<bool> ConfiguredWithBundledQt(const Layout& layout);
-bool SourceBuildsWithClangCl(const Layout& layout);
+bool SourceBuildsWithClangCl(const Layout& layout, Platform platform);
 std::filesystem::path ConfiguredCxxCompiler(const Layout& layout);
 bool CompilerChanged(const std::filesystem::path& configured, const std::filesystem::path& wanted);
 

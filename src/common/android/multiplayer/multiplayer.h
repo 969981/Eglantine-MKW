@@ -96,6 +96,7 @@ public:
     std::vector<std::string> NetPlayGetPublicRooms();
 
 private:
+    std::string AvatarForCurrentUser() const;
     Core::System& system;
     static std::unique_ptr<Network::VerifyUser::Backend> CreateVerifyBackend(bool use_validation) ;
     std::weak_ptr<Core::AnnounceMultiplayerSession> announce_multiplayer_session;

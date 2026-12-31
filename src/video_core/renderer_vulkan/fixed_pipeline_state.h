@@ -287,7 +287,8 @@ struct FixedPipelineState {
     static void SetupDirtyRegisters(Tegra::Engines::Maxwell3D& maxwell3d,
                                     const DynamicFeatures& features);
 
-    void Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFeatures& features);
+    void Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFeatures& features,
+                 u32 loaded_generics = ~0U);
     void RefreshFragmentDepthClampRange(const Maxwell& regs, bool writes_depth);
 
     size_t Hash() const noexcept;

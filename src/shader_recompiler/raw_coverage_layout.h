@@ -20,6 +20,8 @@ inline constexpr u32 RING_ENTRIES{4096};
 inline constexpr u32 NULL_ADDRESS_LIMIT{4096};
 inline constexpr u32 NULL_RECORDS{256};
 
+inline constexpr u32 SAMPLED_MISSES{256};
+
 inline constexpr u32 RECORD_BYTES{32};
 inline constexpr u32 RECORD_KIND_WORD{4};
 inline constexpr u32 RECORD_PRESENT_WORD{5};

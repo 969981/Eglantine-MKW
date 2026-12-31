@@ -103,7 +103,8 @@ struct ProgramDesc {
 class IdSnapshot {
 public:
     IdSnapshot() = default;
-    explicit IdSnapshot(std::shared_ptr<const std::vector<u64>> table_) : table{std::move(table_)} {}
+    explicit IdSnapshot(std::shared_ptr<const std::vector<u64>> table_, u64 revision_ = 0)
+        : table{std::move(table_)}, revision{revision_} {}
     [[nodiscard]] size_t size() const noexcept {
         return table ? table->size() : 0;
     }
@@ -114,9 +115,16 @@ public:
         static const std::vector<u64> empty;
         return table ? *table : empty;
     }
+    [[nodiscard]] const void* Identity() const noexcept {
+        return table.get();
+    }
+    [[nodiscard]] u64 Revision() const noexcept {
+        return revision;
+    }
 
 private:
     std::shared_ptr<const std::vector<u64>> table;
+    u64 revision{};
 };
 
 struct UniformSnapshot {
@@ -267,12 +275,14 @@ public:
 
     virtual void NotifyEventCpu(u64 address, EventCpuChange change, u32 value) = 0;
 
-    virtual void NotifyTextureWritten(u64 texture_serial) {
+    virtual void NotifyTextureWritten(u64 texture_serial, u32 replacement_mask = 0) {
         static_cast<void>(texture_serial);
+        static_cast<void>(replacement_mask);
     }
 
-    virtual bool FlushTextureToGuest(u64 texture_serial) {
+    virtual bool FlushTextureToGuest(u64 texture_serial, u32 replacement_mask = 0) {
         static_cast<void>(texture_serial);
+        static_cast<void>(replacement_mask);
         return true;
     }
 

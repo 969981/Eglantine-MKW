@@ -221,10 +221,14 @@ void RearmUniformSnapshotPools(UniformSnapshotPools& pools, UniformSnapshotCpuPa
     if (can_unwatch) {
         WatchExpiredPages(pools, cpu, memory, stamp_presents);
     }
-    for (auto& [pool_begin, pool] : pools) {
-        if (pool.track_id == 0) {
+    size_t kept = 0;
+    for (const u64 pool_begin : cpu.tracked_pools) {
+        const auto it = pools.find(pool_begin);
+        if (it == pools.end() || it->second.track_id == 0) {
             continue;
         }
+        cpu.tracked_pools[kept++] = pool_begin;
+        UniformSnapshotPool& pool = it->second;
         u64 ep = 0;
         if (pool.write_epoch) {
             ep = pool.write_epoch->load(std::memory_order_acquire);
@@ -245,6 +249,7 @@ void RearmUniformSnapshotPools(UniformSnapshotPools& pools, UniformSnapshotCpuPa
             pool.epoch_clean = ep;
         }
     }
+    cpu.tracked_pools.resize(kept);
 }
 
 namespace {
@@ -266,6 +271,10 @@ u64 KeepCpuWritten(std::vector<Range>& ranges, UniformSnapshotPools& pools,
             pool.track_tried = true;
             pool.track_id = memory.Track(pool_begin, pool.end - pool_begin);
             if (pool.track_id != 0) {
+                const auto pos = std::ranges::lower_bound(cpu.tracked_pools, pool_begin);
+                if (pos == cpu.tracked_pools.end() || *pos != pool_begin) {
+                    cpu.tracked_pools.insert(pos, pool_begin);
+                }
                 pool.write_epoch = memory.WriteEpoch(pool.track_id);
                 pool.epoch_clean =
                     pool.write_epoch ? pool.write_epoch->load(std::memory_order_acquire) : 0;

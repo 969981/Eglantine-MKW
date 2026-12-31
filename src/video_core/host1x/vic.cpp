@@ -123,12 +123,18 @@ void Vic::Execute() noexcept {
                 if (nvdec_id == -1)
                     nvdec_id = host1x.frame_queue.VicFindNvdecFdFromOffset(luma_offset);
                 if (auto frame = host1x.frame_queue.GetFrame(nvdec_id, luma_offset); frame.get()) {
-                    switch (frame->GetPixelFormat()) {
+                    const auto pixel_format = frame->GetPixelFormat();
+                    switch (pixel_format) {
                     case AV_PIX_FMT_YUV420P:
-                        ReadY8__V8U8_N420(slot_config, regs.surfaces[i], std::move(frame), true);
-                        break;
                     case AV_PIX_FMT_NV12:
-                        ReadY8__V8U8_N420(slot_config, regs.surfaces[i], std::move(frame), false);
+                        if (!ReadY8__V8U8_N420(slot_config, regs.surfaces[i], std::move(frame),
+                                               pixel_format == AV_PIX_FMT_YUV420P)) {
+                            if (decoded_frame) {
+                                std::fill(output_surface.begin(), output_surface.end(), Pixel{});
+                            }
+                            has_decoded_frame = false;
+                            return;
+                        }
                         break;
                     default:
                         UNIMPLEMENTED_MSG("Unimplemented slot pixel format {}", u32(slot_config.surface_config.slot_pixel_format.Value()));
@@ -166,7 +172,7 @@ void Vic::Execute() noexcept {
     }
 }
 
-void Vic::ReadProgressiveY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets, std::shared_ptr<const FFmpeg::Frame> frame, bool planar, bool interlaced) noexcept {
+bool Vic::ReadProgressiveY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets, std::shared_ptr<const FFmpeg::Frame> frame, bool planar, bool interlaced) noexcept {
     auto const out_luma_width = slot.surface_config.slot_surface_width + 1;
     auto const out_luma_height = (slot.surface_config.slot_surface_height + 1) * (interlaced ? 2 : 1);
     auto const out_luma_stride = out_luma_width;
@@ -189,7 +195,10 @@ void Vic::ReadProgressiveY8__V8U8_N420(const SlotStruct& slot, std::span<const P
         in_chroma_stride, out_luma_width, out_luma_height, out_luma_stride, out_luma_width,
         out_luma_height, out_luma_stride);
 
-    slot_surface.resize_destructive(out_luma_width * out_luma_height);
+    if (!slot_surface.try_resize_destructive(static_cast<size_t>(out_luma_width) * out_luma_height)) {
+        LOG_ERROR(HW_GPU, "Vic {} skipped a frame: cannot allocate {}x{} slot surface", id, out_luma_width, out_luma_height);
+        return false;
+    }
     if (COMPILED_HAS_SSE41 && HasSSE41() && in_luma_width % 16 == 0) {
 #if COMPILED_HAS_SSE41
         auto const alpha_linear = u16(slot.config.planar_alpha.Value());
@@ -310,9 +319,10 @@ void Vic::ReadProgressiveY8__V8U8_N420(const SlotStruct& slot, std::span<const P
             }
         }
     }
+    return true;
 }
 
-void Vic::ReadInterlacedY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets, std::shared_ptr<const FFmpeg::Frame> frame, bool planar, bool top_field) noexcept {
+bool Vic::ReadInterlacedY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets, std::shared_ptr<const FFmpeg::Frame> frame, bool planar, bool top_field) noexcept {
     if(planar) {
         auto const out_luma_width{slot.surface_config.slot_surface_width + 1};
         auto const out_luma_height{(slot.surface_config.slot_surface_height + 1) * 2};
@@ -376,24 +386,22 @@ void Vic::ReadInterlacedY8__V8U8_N420(const SlotStruct& slot, std::span<const Pl
             break;
         }
     } else {
-        ReadProgressiveY8__V8U8_N420(slot, offsets, std::move(frame), planar, true);
+        return ReadProgressiveY8__V8U8_N420(slot, offsets, std::move(frame), planar, true);
     }
+    return true;
 }
 
-void Vic::ReadY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets, std::shared_ptr<const FFmpeg::Frame> frame, bool planar) noexcept {
+bool Vic::ReadY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets, std::shared_ptr<const FFmpeg::Frame> frame, bool planar) noexcept {
     switch (slot.config.frame_format) {
     case DxvhadFrameFormat::Progressive:
-        ReadProgressiveY8__V8U8_N420(slot, offsets, std::move(frame), planar, false);
-        break;
+        return ReadProgressiveY8__V8U8_N420(slot, offsets, std::move(frame), planar, false);
     case DxvhadFrameFormat::TopField:
-        ReadInterlacedY8__V8U8_N420(slot, offsets, std::move(frame), planar, true);
-        break;
+        return ReadInterlacedY8__V8U8_N420(slot, offsets, std::move(frame), planar, true);
     case DxvhadFrameFormat::BottomField:
-        ReadInterlacedY8__V8U8_N420(slot, offsets, std::move(frame), planar, false);
-        break;
+        return ReadInterlacedY8__V8U8_N420(slot, offsets, std::move(frame), planar, false);
     default:
         LOG_ERROR(HW_GPU, "Unknown deinterlace format {}", s32(slot.config.frame_format.Value()));
-        break;
+        return true;
     }
 }
 

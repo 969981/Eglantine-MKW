@@ -191,6 +191,29 @@ void MirrorPages::TakeInvalid(u64 offset, u64 length, std::vector<std::pair<u64,
     }
 }
 
+bool PoolMirror::DetectDynamicUniform(u64 present) {
+    if (storage || ubo_dynamic || !write_epoch || present == ubo_thrash_present) {
+        return false;
+    }
+    const u64 epoch = write_epoch->load(std::memory_order_acquire);
+    if (ubo_thrash_present != ~u64{0}) {
+        const bool consecutive = present == ubo_thrash_present + 1 && epoch != ubo_thrash_epoch;
+        ubo_write_streak = consecutive ? ubo_write_streak + 1 : 0;
+        ubo_thrash_streak = epoch - ubo_thrash_epoch > 64 ? ubo_thrash_streak + 1 : 0;
+    }
+    ubo_thrash_present = present;
+    ubo_thrash_epoch = epoch;
+    if (ubo_write_streak < 4 && ubo_thrash_streak < 4) {
+        return false;
+    }
+    ubo_dynamic = true;
+    if (wanted) {
+        wanted->InvalidateAll();
+    }
+    wanted_dirty = false;
+    return true;
+}
+
 void CollectMirrorWrites(PoolMirror& mirror, VideoCommon::Nvn::GuestMemory& memory, u64 address,
                          u64 pool_size, u64 offset, u64 size) {
     u64 epoch = 0;
@@ -204,11 +227,7 @@ void CollectMirrorWrites(PoolMirror& mirror, VideoCommon::Nvn::GuestMemory& memo
     }
     thread_local std::vector<std::pair<u64, u64>> written;
     written.clear();
-    if (mirror.storage) {
-        memory.TakeWritten(mirror.track_id, address + offset, size, written);
-    } else {
-        memory.DisarmWritten(mirror.track_id, address + offset, size, written);
-    }
+    memory.DisarmWritten(mirror.track_id, address + offset, size, written);
     for (const auto& [begin, end] : written) {
         const u64 first = (std::max)(begin, address);
         if (end <= first) {

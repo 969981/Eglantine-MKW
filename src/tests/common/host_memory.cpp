@@ -16,11 +16,13 @@
 #include "common/host_memory.h"
 #include "common/literals.h"
 #include "common/scope_exit.h"
+#include "tests/require_fastmem.h"
 
 #ifdef _WIN32
 #include <windows.h>
 #elif defined(__linux__)
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #endif
@@ -44,9 +46,96 @@ TEST_CASE("HostMemory: Initialize and deinitialize", "[common]") {
     }
 }
 
+#if defined(__linux__) && defined(ARCHITECTURE_x86_64)
+TEST_CASE("HostMemory: a guard reserves the whole mask and stays inaccessible",
+          "[common][host-memory]") {
+    constexpr u32 GuardBits = 42;
+    constexpr size_t Window = size_t{1} << GuardBits;
+    constexpr size_t Page = 0x1000;
+    const auto readable = [](u8* address) {
+        u8 value{};
+        iovec local{&value, 1};
+        iovec remote{address, 1};
+        return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == 1;
+    };
+    const auto owned = [](u8* address) {
+        void* const probe = mmap(address, Page, PROT_NONE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (probe == MAP_FAILED) {
+            return errno == EEXIST;
+        }
+        munmap(probe, Page);
+        return false;
+    };
+
+    CHECK(HostMemory(BACKING_SIZE, VIRTUAL_SIZE).GuardMask() == 0);
+    CHECK(HostMemory(BACKING_SIZE, VIRTUAL_SIZE, 38).GuardMask() == 0);
+    {
+        HostMemory fallback(BACKING_SIZE, VIRTUAL_SIZE, 50);
+        CHECK(fallback.GuardMask() == 0);
+        Tests::RequireFastmem(fallback);
+    }
+
+    u8* base{};
+    {
+        HostMemory source(BACKING_SIZE, VIRTUAL_SIZE, GuardBits);
+        Tests::RequireFastmem(source);
+        REQUIRE(source.GuardMask() == Window - 1);
+        HostMemory mem(std::move(source));
+        REQUIRE(mem.GuardMask() == Window - 1);
+        base = mem.VirtualBasePointer();
+        for (const size_t offset : {VIRTUAL_SIZE, VIRTUAL_SIZE + Page, VIRTUAL_SIZE + 2_MiB,
+                                    Window / 2, Window - Page, Window}) {
+            CAPTURE(offset);
+            CHECK(owned(base + offset));
+            CHECK_FALSE(readable(base + offset));
+        }
+        mem.Unmap(0, VIRTUAL_SIZE, HEAP);
+        CHECK_FALSE(readable(base));
+        mem.Map(VIRTUAL_SIZE - Page, 0, Page, PERMS, HEAP);
+        base[VIRTUAL_SIZE - 1] = 0x5a;
+        CHECK(mem.BackingBasePointer()[Page - 1] == 0x5a);
+        CHECK_FALSE(readable(base + VIRTUAL_SIZE));
+    }
+    CHECK_FALSE(owned(base + Window / 2));
+    CHECK_FALSE(owned(base + Window));
+}
+#endif
+
+#ifdef _WIN32
+TEST_CASE("HostMemory: moved fallback releases the Windows reservation", "[common][host-memory]") {
+    constexpr size_t OversizedAddressSpace = size_t{1} << 60;
+    const auto state_of = [](const void* address) {
+        MEMORY_BASIC_INFORMATION info{};
+        REQUIRE(VirtualQuery(address, &info, sizeof(info)) == sizeof(info));
+        return info.State;
+    };
+    const void* old_address{};
+    {
+        HostMemory owner(1_MiB, OversizedAddressSpace);
+        REQUIRE(owner.VirtualBasePointer() == nullptr);
+        old_address = owner.BackingBasePointer();
+        REQUIRE(old_address != nullptr);
+        {
+            HostMemory source(2_MiB, OversizedAddressSpace);
+            REQUIRE(source.VirtualBasePointer() == nullptr);
+            REQUIRE(source.BackingBasePointer() != nullptr);
+            const void* const source_address = source.BackingBasePointer();
+            HostMemory transferred(std::move(source));
+            owner = std::move(transferred);
+            REQUIRE(owner.BackingBasePointer() == source_address);
+            REQUIRE(state_of(old_address) == MEM_FREE);
+            old_address = source_address;
+        }
+        REQUIRE(state_of(old_address) == MEM_COMMIT);
+    }
+    REQUIRE(state_of(old_address) == MEM_FREE);
+}
+#endif
+
 TEST_CASE("HostMemory: Simple map", "[common]") {
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
-    REQUIRE(mem.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(mem);
     mem.Map(0x5000, 0x8000, 0x1000, PERMS, HEAP);
 
     volatile u8* const data = mem.VirtualBasePointer() + 0x5000;
@@ -56,7 +145,7 @@ TEST_CASE("HostMemory: Simple map", "[common]") {
 
 TEST_CASE("HostMemory: Simple mirror map", "[common]") {
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
-    REQUIRE(mem.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(mem);
     mem.Map(0x5000, 0x3000, 0x2000, PERMS, HEAP);
     mem.Map(0x8000, 0x4000, 0x1000, PERMS, HEAP);
 
@@ -68,7 +157,7 @@ TEST_CASE("HostMemory: Simple mirror map", "[common]") {
 
 TEST_CASE("HostMemory: Simple unmap", "[common]") {
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
-    REQUIRE(mem.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(mem);
     mem.Map(0x5000, 0x3000, 0x2000, PERMS, HEAP);
 
     volatile u8* const data = mem.VirtualBasePointer() + 0x5000;
@@ -80,7 +169,7 @@ TEST_CASE("HostMemory: Simple unmap", "[common]") {
 
 TEST_CASE("HostMemory: Simple unmap and remap", "[common]") {
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
-    REQUIRE(mem.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(mem);
     mem.Map(0x5000, 0x3000, 0x2000, PERMS, HEAP);
 
     volatile u8* const data = mem.VirtualBasePointer() + 0x5000;
@@ -98,7 +187,7 @@ TEST_CASE("HostMemory: Simple unmap and remap", "[common]") {
 
 TEST_CASE("HostMemory: Nieche allocation", "[common]") {
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
-    REQUIRE(mem.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(mem);
     mem.Map(0x0000, 0, 0x20000, PERMS, HEAP);
     mem.Unmap(0x0000, 0x4000, HEAP);
     mem.Map(0x1000, 0, 0x2000, PERMS, HEAP);
@@ -131,7 +220,7 @@ TEST_CASE("HostMemory: the used span stops at unused memory and at the block", "
 
 TEST_CASE("HostMemory: Full unmap", "[common]") {
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
-    REQUIRE(mem.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(mem);
     mem.Map(0x8000, 0, 0x4000, PERMS, HEAP);
     mem.Unmap(0x8000, 0x4000, HEAP);
     mem.Map(0x6000, 0, 0x16000, PERMS, HEAP);
@@ -139,7 +228,7 @@ TEST_CASE("HostMemory: Full unmap", "[common]") {
 
 TEST_CASE("HostMemory: Right out of bounds unmap", "[common]") {
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
-    REQUIRE(mem.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(mem);
     mem.Map(0x0000, 0, 0x4000, PERMS, HEAP);
     mem.Unmap(0x2000, 0x4000, HEAP);
     mem.Map(0x2000, 0x80000, 0x4000, PERMS, HEAP);
@@ -147,6 +236,7 @@ TEST_CASE("HostMemory: Right out of bounds unmap", "[common]") {
 
 TEST_CASE("HostMemory: Left out of bounds unmap", "[common]") {
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
+    Tests::RequireFastmem(mem);
 
     mem.Map(0x8000, 0, 0x4000, PERMS, HEAP);
     mem.Unmap(0x6000, 0x4000, HEAP);
@@ -155,7 +245,7 @@ TEST_CASE("HostMemory: Left out of bounds unmap", "[common]") {
 
 TEST_CASE("HostMemory: Multiple placeholder unmap", "[common]") {
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
-    REQUIRE(mem.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(mem);
     mem.Map(0x0000, 0, 0x4000, PERMS, HEAP);
     mem.Map(0x4000, 0, 0x1b000, PERMS, HEAP);
     mem.Unmap(0x3000, 0x1c000, HEAP);
@@ -164,7 +254,7 @@ TEST_CASE("HostMemory: Multiple placeholder unmap", "[common]") {
 
 TEST_CASE("HostMemory: Unmap between placeholders", "[common]") {
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
-    REQUIRE(mem.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(mem);
     mem.Map(0x0000, 0, 0x4000, PERMS, HEAP);
     mem.Map(0x4000, 0, 0x4000, PERMS, HEAP);
     mem.Unmap(0x2000, 0x4000, HEAP);
@@ -173,7 +263,7 @@ TEST_CASE("HostMemory: Unmap between placeholders", "[common]") {
 
 TEST_CASE("HostMemory: Unmap to origin", "[common]") {
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
-    REQUIRE(mem.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(mem);
     mem.Map(0x4000, 0, 0x4000, PERMS, HEAP);
     mem.Map(0x8000, 0, 0x4000, PERMS, HEAP);
     mem.Unmap(0x4000, 0x4000, HEAP);
@@ -183,7 +273,7 @@ TEST_CASE("HostMemory: Unmap to origin", "[common]") {
 
 TEST_CASE("HostMemory: Unmap to right", "[common]") {
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
-    REQUIRE(mem.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(mem);
     mem.Map(0x4000, 0, 0x4000, PERMS, HEAP);
     mem.Map(0x8000, 0, 0x4000, PERMS, HEAP);
     mem.Unmap(0x8000, 0x4000, HEAP);
@@ -192,7 +282,7 @@ TEST_CASE("HostMemory: Unmap to right", "[common]") {
 
 TEST_CASE("HostMemory: Partial right unmap check bindings", "[common]") {
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
-    REQUIRE(mem.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(mem);
     mem.Map(0x4000, 0x10000, 0x4000, PERMS, HEAP);
 
     volatile u8* const ptr = mem.VirtualBasePointer() + 0x4000;
@@ -205,7 +295,7 @@ TEST_CASE("HostMemory: Partial right unmap check bindings", "[common]") {
 
 TEST_CASE("HostMemory: Partial left unmap check bindings", "[common]") {
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
-    REQUIRE(mem.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(mem);
     mem.Map(0x4000, 0x10000, 0x4000, PERMS, HEAP);
 
     volatile u8* const ptr = mem.VirtualBasePointer() + 0x4000;
@@ -220,7 +310,7 @@ TEST_CASE("HostMemory: Partial left unmap check bindings", "[common]") {
 
 TEST_CASE("HostMemory: Partial middle unmap check bindings", "[common]") {
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
-    REQUIRE(mem.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(mem);
     mem.Map(0x4000, 0x10000, 0x4000, PERMS, HEAP);
 
     volatile u8* const ptr = mem.VirtualBasePointer() + 0x4000;
@@ -235,7 +325,7 @@ TEST_CASE("HostMemory: Partial middle unmap check bindings", "[common]") {
 
 TEST_CASE("HostMemory: Partial sparse middle unmap and check bindings", "[common]") {
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
-    REQUIRE(mem.BackingBasePointer() != nullptr);
+    Tests::RequireFastmem(mem);
     mem.Map(0x4000, 0x10000, 0x2000, PERMS, HEAP);
     mem.Map(0x6000, 0x20000, 0x2000, PERMS, HEAP);
 
@@ -300,6 +390,41 @@ TEST_CASE("HostMemory: backing is views of BackingViewSize back to back; ranges 
 #endif
 
 #ifdef __linux__
+TEST_CASE("HostMemory: clearing a granule respects overlapping and repeated pins",
+          "[common][host-memory][backing-pins]") {
+    HostMemory memory(1_MiB, 64_MiB);
+    u8* const base = memory.BackingBasePointer();
+    REQUIRE(base != nullptr);
+    const auto clear = [&] {
+        for (size_t i = 0; i < 3; ++i) {
+            base[i * 64_KiB] = 7;
+        }
+        memory.MarkDirty(0, 192_KiB);
+        memory.ClearBackingRegion(0, 192_KiB, 0);
+    };
+    clear();
+    if (!memory.IsBackingHole(0, 192_KiB)) {
+        SKIP("host backing does not support punching holes");
+    }
+    REQUIRE(memory.PinHostRange(base + 60_KiB, 8_KiB));
+    REQUIRE(memory.PinHostRange(base + 64_KiB, 64_KiB));
+    REQUIRE(memory.PinHostRange(base + 64_KiB, 64_KiB));
+    clear();
+    CHECK_FALSE(memory.IsBackingHole(0, 64_KiB));
+    CHECK_FALSE(memory.IsBackingHole(64_KiB, 64_KiB));
+    CHECK(memory.IsBackingHole(128_KiB, 64_KiB));
+    CHECK(base[0] == 0);
+    CHECK(base[64_KiB] == 0);
+    memory.UnpinHostRange(base + 60_KiB, 8_KiB);
+    memory.UnpinHostRange(base + 64_KiB, 64_KiB);
+    clear();
+    CHECK(memory.IsBackingHole(0, 64_KiB));
+    CHECK_FALSE(memory.IsBackingHole(64_KiB, 64_KiB));
+    memory.UnpinHostRange(base + 64_KiB, 64_KiB);
+    clear();
+    CHECK(memory.IsBackingHole(0, 192_KiB));
+}
+
 TEST_CASE("HostMemory: pinned host ranges are not punched", "[common]") {
     constexpr size_t BackingSize = 1_MiB;
     constexpr size_t VirtualSize = 64_MiB;

@@ -26,7 +26,7 @@ just whole files:
 ## Enforce first
 
 1. Look for the existing enforcement surface: `tools/comment-lint.py`,
-   `tools/test_comment_lint.py`, `tools/cpp-lint.sh`, `hooks/pre-commit`,
+   `tools/tests/test_comment_lint.py`, `tools/cpp-lint.sh`, `hooks/pre-commit`,
    `.github/workflows/`, CMake options, `src/tests`, and Catch2 tests.
 2. When replacing a claim with a check, follow the `correct` skill: make the
    error message name the replacement or the fix, and verify the check fails on

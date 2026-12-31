@@ -88,7 +88,7 @@ function(fetch_package_object)
     if (DEFINED CACHE_PATH_OVERRIDE)
         set(cache_path ${CACHE_PATH_OVERRIDE})
     else()
-        get_cache_path(${package} ${version} cache_path)
+        get_cache_path(${package} ${version} cache_path "${patches}")
     endif()
 
     set(fetch_args

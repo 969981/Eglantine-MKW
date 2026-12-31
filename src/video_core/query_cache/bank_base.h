@@ -3,11 +3,15 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <deque>
 #include <utility>
 
+#include "common/assert.h"
 #include "common/common_types.h"
+#include "video_core/query_cache/stable_slots.h"
 
 namespace VideoCommon {
 
@@ -15,8 +19,10 @@ class BankBase {
 protected:
     const size_t base_bank_size{};
     size_t bank_size{};
-    std::atomic<size_t> references{};
     size_t current_slot{};
+    alignas(64) std::atomic<size_t> added{};
+    alignas(64) std::atomic<size_t> dropped{};
+    std::array<char, 64 - sizeof(std::atomic<size_t>)> dropped_padding{};
 
 public:
     explicit BankBase(size_t bank_size_) : base_bank_size{bank_size_}, bank_size(bank_size_) {}
@@ -33,7 +39,8 @@ public:
 
     virtual void Reset() {
         current_slot = 0;
-        references = 0;
+        added = 0;
+        dropped = 0;
         bank_size = base_bank_size;
     }
 
@@ -42,18 +49,24 @@ public:
     }
 
     void AddReference(size_t how_many = 1) {
-        references.fetch_add(how_many, std::memory_order_relaxed);
+        added.fetch_add(how_many, std::memory_order_relaxed);
     }
 
     void CloseReference(size_t how_many = 1) {
-        if (how_many > references.load(std::memory_order_relaxed)) {
-            UNREACHABLE();
-        }
-        references.fetch_sub(how_many, std::memory_order_relaxed);
+        dropped.fetch_add(how_many, std::memory_order_release);
+    }
+
+    size_t References() const {
+        const size_t dropped_now = dropped.load(std::memory_order_acquire);
+        const size_t added_now = added.load(std::memory_order_acquire);
+        ASSERT(dropped_now <= added_now);
+        return added_now - dropped_now;
     }
 
     void Close() {
-        bank_size = current_slot;
+        if (bank_size != current_slot) {
+            bank_size = current_slot;
+        }
     }
 
     bool IsClosed() const {
@@ -61,14 +74,14 @@ public:
     }
 
     bool IsDead() const {
-        return IsClosed() && references == 0;
+        return IsClosed() && References() == 0;
     }
 };
 
 template <typename BankType>
 class BankPool {
 private:
-    std::deque<BankType> bank_pool;
+    StableSlots<BankType> bank_pool;
     std::deque<size_t> bank_indices;
 
 public:
@@ -96,6 +109,26 @@ public:
 
     size_t BankCount() const {
         return bank_pool.size();
+    }
+
+    template <typename Query, typename Func>
+    void ForEachBankOf(const Query& query, Func&& func) {
+        size_t size_slots = query.size_slots;
+        if (size_slots == 0) {
+            return;
+        }
+        size_t bank_id = query.start_bank_id;
+        const size_t banks_set = query.size_banks;
+        size_t start_slot = query.start_slot;
+        for (size_t i = 0; i < banks_set; i++) {
+            auto& the_bank = GetBank(bank_id);
+            const size_t amount = (std::min)(the_bank.Size() - start_slot, size_slots);
+            const size_t next_id = i + 1 < banks_set ? the_bank.next_bank - 1 : 0;
+            func(&the_bank, start_slot, amount);
+            bank_id = next_id;
+            start_slot = 0;
+            size_slots -= amount;
+        }
     }
 };
 

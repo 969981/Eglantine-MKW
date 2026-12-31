@@ -15,9 +15,11 @@
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/settings.h"
+#include "common/switches.h"
+#include "common/thread.h"
 #include "core/arm/arm_interface.h"
 #include "core/core.h"
-#include "core/det_mode.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
@@ -442,7 +444,7 @@ SdkProcNames FindSdkProcNames(std::span<const u8> image) {
 }
 
 std::filesystem::path OutputDirectory() {
-    if (const char* directory = std::getenv("EDEN_NX2_NVN_OUTPUT_DIR");
+    if (const char* directory = Common::Switch::Get("EDEN_NX2_NVN_OUTPUT_DIR");
         directory != nullptr && *directory != '\0') {
         return std::filesystem::path{directory};
     }
@@ -809,6 +811,14 @@ size_t Bridge::PrepareSdk(const SdkImage& sdk) {
             std::memcpy(region.data() + Thunk::SlotOffset(index), guest_code.data(),
                         guest_code.size_bytes());
         }
+        if (direct_calls && !Core::SaveState::Enabled() &&
+            Settings::values.cpu_backend.GetValue() == Settings::CpuBackend::ScarletNx) {
+            for (u32 index = AllocatedSlots(); index < Thunk::ReturnSlot; ++index) {
+                const auto code = Thunk::DirectSlotWords(index);
+                slots[index].code = code;
+                std::memcpy(region.data() + Thunk::SlotOffset(index), code.data(), sizeof(code));
+            }
+        }
     }
     const size_t rewritten = RewriteSymbolValues(sdk.image, rewrites);
     const bool has_entry = rewrites.contains(BootstrapName) || rewrites.contains(ProcAddressName);
@@ -987,9 +997,6 @@ bool Bridge::Handle(Core::System& system, Kernel::KThread* thread, Core::ArmInte
 
 bool Bridge::CanRunScalar(Core::System& system, Core::ArmInterface& cpu, Kernel::KThread* thread,
                           Kernel::KProcess* process, u32 core) {
-    if (Core::Det::ModeActive()) {
-        return false;
-    }
     auto& kernel = system.Kernel();
     return thread && process && !system.DebuggerEnabled() && core < Hardware::NUM_CPU_CORES &&
            kernel.GetCurrentHostThreadID() == core && !kernel.PhysicalCore(core).IsInterrupted() &&
@@ -1012,22 +1019,23 @@ Bridge* Bridge::ScalarCandidate(u32 svc) {
 }
 
 Bridge* Bridge::FastCandidate(u32 svc) {
-    if (Bridge* const bridge = ScalarCandidate(svc)) {
-        return bridge;
-    }
     if (svc < Thunk::SvcBase || svc >= Thunk::SvcBase + Thunk::SlotCount) {
         return nullptr;
     }
     Bridge* const bridge = InstancePointer().load(std::memory_order_acquire);
-    if (!bridge || !bridge->IsActive() || bridge->count_calls ||
-        !bridge->slots[svc - Thunk::SvcBase].direct_candidate.load(std::memory_order_acquire)) {
+    if (!bridge || !bridge->IsActive() || bridge->count_calls) {
+        return nullptr;
+    }
+    const Slot& slot = bridge->slots[svc - Thunk::SvcBase];
+    if (!slot.scalar_candidate.load(std::memory_order_acquire) &&
+        !slot.direct_candidate.load(std::memory_order_acquire)) {
         return nullptr;
     }
     return bridge;
 }
 
 bool Bridge::TryHandleScalar(Core::System& system, const void* process, u32 svc, u64 pc,
-                             u64& x0, const std::array<u64, 4>& values) {
+                             u64& x0, const std::array<u64, 6>& values) {
     auto* const recorder = Hle::Runtime::Instance().ReadyScalarRecorder(system);
     return recorder && TryDispatchScalar(process, svc, pc, *recorder, x0, values,
                                           system.Kernel().GetCurrentHostThreadID());
@@ -1035,7 +1043,7 @@ bool Bridge::TryHandleScalar(Core::System& system, const void* process, u32 svc,
 
 bool Bridge::TryDispatchScalar(const void* process, u32 svc, u64 pc,
                                VideoCommon::Nvn::Recorder& recorder, u64& x0,
-                               const std::array<u64, 4>& values, u32 core) {
+                               const std::array<u64, 6>& values, u32 core) {
     if (core >= scalar_cores.size() || svc < Thunk::SvcBase ||
         svc >= Thunk::SvcBase + Thunk::SlotCount || hle_state.load(std::memory_order_acquire) != 1) {
         return false;
@@ -1443,6 +1451,7 @@ bool Bridge::WriteReports(u64 frames, bool final_report) {
 }
 
 void Bridge::ReporterLoop(std::stop_token token) {
+    Common::SetCurrentThreadName("NvnReporter");
     const auto interval = std::chrono::seconds{std::max(1u, config.report_interval_seconds)};
     while (!token.stop_requested()) {
         {

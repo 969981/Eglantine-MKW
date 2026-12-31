@@ -31,9 +31,11 @@ profile.json.gz
 CMakeLists.txt.user*
 
 # Local notes and debugging tools
-/todo.txt
+todo.txt
 /.claude/settings.json
+/.opencode/
 /*.sh
+aqtinstall.log
 
 # kdevelop
 .kdev4/

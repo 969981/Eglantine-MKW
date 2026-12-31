@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <span>
 #include <catch2/catch_test_macros.hpp>
 #include "common/common_types.h"
@@ -42,6 +44,36 @@ TEST_CASE("ScratchBuffer: resize_destructive Grow", "[common]") {
     REQUIRE(buf.size() == payload.size() * 2);
     REQUIRE(buf.capacity() == payload.size() * 2);
 
+}
+
+TEST_CASE("ScratchBuffer: failed checked growth preserves storage", "[common]") {
+    struct Cell {
+        int value;
+        static void* operator new[](size_t bytes, const std::nothrow_t&) noexcept {
+            if (bytes > 8 * sizeof(Cell)) {
+                return nullptr;
+            }
+            return ::operator new[](bytes, std::nothrow);
+        }
+        static void operator delete[](void* ptr) noexcept {
+            ::operator delete[](ptr);
+        }
+    };
+    ScratchBuffer<Cell> buf;
+    REQUIRE(buf.try_resize_destructive(2));
+    auto* original = buf.data();
+    buf[1].value = 7;
+    REQUIRE_FALSE(buf.try_resize_destructive(16));
+    REQUIRE_FALSE(buf.try_resize_destructive((std::numeric_limits<size_t>::max)()));
+    REQUIRE(buf.data() == original);
+    REQUIRE(buf.size() == 2);
+    REQUIRE(buf.capacity() == 2);
+    REQUIRE(buf[1].value == 7);
+    REQUIRE(buf.try_resize_destructive(8));
+    buf[7].value = 11;
+    REQUIRE(buf[7].value == 11);
+    REQUIRE(buf.try_resize_destructive(2));
+    REQUIRE(buf.capacity() == 8);
 }
 
 TEST_CASE("ScratchBuffer: resize_destructive Shrink", "[common]") {

@@ -45,7 +45,7 @@ namespace Core::NvnHle {
 
 using HleFn = void (*)(Core::System&, Kernel::Svc::ThreadContext&);
 
-using ScalarFn = bool (*)(VideoCommon::Nvn::Recorder&, u64& x0, const std::array<u64, 4>& args);
+using ScalarFn = bool (*)(VideoCommon::Nvn::Recorder&, u64& x0, const std::array<u64, 6>& args);
 
 class GuestPort {
 public:
@@ -109,16 +109,24 @@ public:
                                            Kernel::KThread* thread, Kernel::KProcess* process,
                                            u32 core);
     [[nodiscard]] bool TryHandleScalar(Core::System& system, const void* process, u32 svc, u64 pc,
-                                       u64& x0, const std::array<u64, 4>& values);
+                                       u64& x0, const std::array<u64, 6>& values);
     [[nodiscard]] bool TryDispatchScalar(const void* process, u32 svc, u64 pc,
                                          VideoCommon::Nvn::Recorder& recorder, u64& x0,
-                                         const std::array<u64, 4>& values, u32 core = 0);
+                                         const std::array<u64, 6>& values, u32 core = 0);
     [[nodiscard]] bool TryHandleDirect(Core::System& system, const void* process, u32 svc,
                                        Kernel::Svc::ThreadContext& ctx);
     [[nodiscard]] bool TryDispatchDirect(Core::System& system, const void* process, u32 svc,
                                          Kernel::Svc::ThreadContext& ctx, u32 core = 0);
     [[nodiscard]] bool DirectCallsOn() const {
         return direct_calls;
+    }
+    [[nodiscard]] bool HasScalarSlot(u32 svc) const {
+        return svc >= Thunk::SvcBase && svc < Thunk::SvcBase + Thunk::SlotCount &&
+               slots[svc - Thunk::SvcBase].scalar_candidate.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool HasDirectSlot(u32 svc) const {
+        return svc >= Thunk::SvcBase && svc < Thunk::SvcBase + Thunk::SlotCount &&
+               slots[svc - Thunk::SvcBase].direct_candidate.load(std::memory_order_acquire);
     }
     [[nodiscard]] bool ReturnPredictionOn() const {
         return config.return_prediction;

@@ -20,6 +20,10 @@
 
 namespace Network {
 
+[[nodiscard]] bool IsRoomBroadcast(const IPv4Address& address);
+
+[[nodiscard]] bool UsesRoomTransport(const SockAddrIn& address);
+
 class ProxySocket : public SocketBase {
 public:
     explicit ProxySocket() noexcept;

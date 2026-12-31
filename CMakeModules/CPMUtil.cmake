@@ -149,7 +149,16 @@ endfunction()
 function(get_cache_path package key out)
     string(TOLOWER ${package} lower_name)
 
-    set(${out} ${CPM_SOURCE_CACHE}/${lower_name}/${key})
+    set(cache_dir "${CPM_SOURCE_CACHE}/${lower_name}/${key}")
+    if (ARGC GREATER 3 AND EXISTS "${cache_dir}/.cpm_patch_key")
+        compute_patch_key("${ARGN}" patch_key)
+        needs_refetch("${cache_dir}" "${patch_key}" patch_changed)
+        if (patch_changed)
+            string(SUBSTRING "${patch_key}" 0 16 suffix)
+            string(APPEND cache_dir "-${suffix}")
+        endif()
+    endif()
+    set(${out} "${cache_dir}")
 
     return(PROPAGATE ${out})
 endfunction()
@@ -826,7 +835,7 @@ function(AddPackage)
             set(key ${PKG_ARGS_VERSION})
         endif()
 
-        get_cache_path(${PKG_ARGS_NAME} ${key} cache_path)
+        get_cache_path(${PKG_ARGS_NAME} ${key} cache_path "${PKG_ARGS_PATCHES}")
 
         fetch_package(
             URL "${PKG_ARGS_URL}"
@@ -1091,7 +1100,7 @@ function(AddQt repo version)
         endif()
     endforeach()
 
-    find_package(Qt6 REQUIRED PATHS ${Qt6_SOURCE_DIR} NO_DEFAULT_PATH)
+    find_package(Qt6 6.8 REQUIRED PATHS ${Qt6_SOURCE_DIR} NO_DEFAULT_PATH)
 
     Propagate(CMAKE_PREFIX_PATH)
     Propagate(Qt6_SOURCE_DIR)

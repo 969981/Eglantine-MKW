@@ -109,6 +109,8 @@ bool Inst::MayHaveSideEffects() const noexcept {
     case Opcode::WriteStorage64:
     case Opcode::WriteStorage128:
     case Opcode::WriteLocal:
+    case Opcode::SetRayTraversalWord:
+    case Opcode::RunRayTraversal:
     case Opcode::WriteSharedU8:
     case Opcode::WriteSharedU16:
     case Opcode::WriteSharedU32:

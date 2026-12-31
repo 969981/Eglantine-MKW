@@ -4,7 +4,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstring>
 #include <memory>
@@ -59,19 +61,32 @@ struct FeedbackSnapshot {
     std::weak_ptr<Source> from;
     const void* by{nullptr};
     u64 epoch{0};
+    u64 contents{0};
     SubresourceSpan span;
 
     void Record(const std::shared_ptr<Source>& source, const void* context, u64 now,
-                const SubresourceSpan& copied) {
+                const SubresourceSpan& copied, u64 source_contents = 0) {
         from = source;
         by = context;
         epoch = now;
+        contents = source_contents;
         span = copied;
     }
     [[nodiscard]] bool Serves(const std::shared_ptr<Source>& source, const void* context, u64 now,
                               const SubresourceSpan& wanted) const {
-        return by == context && epoch == now && !from.owner_before(source) &&
-               !source.owner_before(from) && span.Covers(wanted);
+        return epoch == now && IsCopyOf(source, context, wanted);
+    }
+    [[nodiscard]] bool HoldsContents(const std::shared_ptr<Source>& source, const void* context,
+                                     u64 source_contents, const SubresourceSpan& wanted) const {
+        return source_contents != 0 && contents == source_contents &&
+               IsCopyOf(source, context, wanted);
+    }
+
+private:
+    [[nodiscard]] bool IsCopyOf(const std::shared_ptr<Source>& source, const void* context,
+                                const SubresourceSpan& wanted) const {
+        return by == context && !from.owner_before(source) && !source.owner_before(from) &&
+               span.Covers(wanted);
     }
 };
 
@@ -80,6 +95,26 @@ struct PassPushWords {
     float down_factor{1.0f};
     bool operator==(const PassPushWords&) const = default;
 };
+
+[[nodiscard]] inline bool SameDescriptors(std::span<const VkDescriptorBufferInfo> a,
+                                          std::span<const VkDescriptorBufferInfo> b) {
+    return a.size() == b.size() &&
+           (a.empty() || std::memcmp(a.data(), b.data(), a.size_bytes()) == 0);
+}
+
+[[nodiscard]] inline bool SameDescriptors(std::span<const VkDescriptorImageInfo> a,
+                                          std::span<const VkDescriptorImageInfo> b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].sampler != b[i].sampler || a[i].imageView != b[i].imageView ||
+            a[i].imageLayout != b[i].imageLayout) {
+            return false;
+        }
+    }
+    return true;
+}
 
 class PassBoundState {
 public:
@@ -90,12 +125,6 @@ public:
         u32 type;
         u32 count;
         bool operator==(const WriteSig&) const = default;
-    };
-    struct ImageSig {
-        VkSampler sampler;
-        VkImageView view;
-        VkImageLayout layout;
-        bool operator==(const ImageSig&) const = default;
     };
 
     void Reset() noexcept {
@@ -137,14 +166,14 @@ public:
 
     [[nodiscard]] bool TakeDescriptors(VkPipelineLayout layout, const std::vector<WriteSig>& writes,
                                        const std::vector<VkDescriptorBufferInfo>& buffers,
-                                       const std::vector<ImageSig>& images) {
-        if (descriptors_ && layout == layout_ && writes == writes_ && SameBuffers(buffers) &&
-            images == images_) {
+                                       std::span<const VkDescriptorImageInfo> images) {
+        if (descriptors_ && layout == layout_ && writes == writes_ &&
+            SameDescriptors(buffers, buffers_) && SameDescriptors(images, images_)) {
             return true;
         }
         writes_ = writes;
         buffers_ = buffers;
-        images_ = images;
+        images_.assign(images.begin(), images.end());
         descriptors_ = layout == layout_;
         template_descriptors_ = false;
         return false;
@@ -152,12 +181,12 @@ public:
     [[nodiscard]] bool TakeTemplateDescriptors(VkPipelineLayout layout,
                                                std::span<const VkDescriptorBufferInfo> buffers,
                                                std::span<const VkDescriptorImageInfo> images) {
-        if (template_descriptors_ && layout == layout_ && SameBuffers(buffers) &&
-            SameImages(images)) {
+        if (template_descriptors_ && layout == layout_ && SameDescriptors(buffers, buffers_) &&
+            SameDescriptors(images, images_)) {
             return true;
         }
         buffers_.assign(buffers.begin(), buffers.end());
-        raw_images_.assign(images.begin(), images.end());
+        images_.assign(images.begin(), images.end());
         template_descriptors_ = layout == layout_;
         descriptors_ = false;
         return false;
@@ -214,25 +243,6 @@ public:
     }
 
 private:
-    [[nodiscard]] bool SameBuffers(std::span<const VkDescriptorBufferInfo> other) const {
-        return other.size() == buffers_.size() &&
-               (other.empty() || std::memcmp(other.data(), buffers_.data(),
-                                             other.size() * sizeof(VkDescriptorBufferInfo)) == 0);
-    }
-    [[nodiscard]] bool SameImages(std::span<const VkDescriptorImageInfo> other) const {
-        if (other.size() != raw_images_.size()) {
-            return false;
-        }
-        for (size_t i = 0; i < other.size(); ++i) {
-            if (other[i].sampler != raw_images_[i].sampler ||
-                other[i].imageView != raw_images_[i].imageView ||
-                other[i].imageLayout != raw_images_[i].imageLayout) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     VkPipelineLayout layout_{VK_NULL_HANDLE};
     bool constants_{false};
     bool area_{false};
@@ -242,8 +252,7 @@ private:
     VkDescriptorSet bindless_set_{VK_NULL_HANDLE};
     std::vector<WriteSig> writes_;
     std::vector<VkDescriptorBufferInfo> buffers_;
-    std::vector<ImageSig> images_;
-    std::vector<VkDescriptorImageInfo> raw_images_;
+    std::vector<VkDescriptorImageInfo> images_;
     u32 streams_valid_{0};
     std::array<VkBuffer, MAX_STREAMS> stream_buffers_{};
     std::array<VkDeviceSize, MAX_STREAMS> stream_offsets_{};
@@ -251,6 +260,83 @@ private:
     VkBuffer index_buffer_{VK_NULL_HANDLE};
     VkDeviceSize index_offset_{0};
     VkIndexType index_type_{VK_INDEX_TYPE_UINT16};
+};
+
+struct DescriptorSetKey {
+    VkDescriptorSetLayout layout{VK_NULL_HANDLE};
+    u64 flight{};
+    std::span<const PassBoundState::WriteSig> writes;
+    std::span<const VkDescriptorBufferInfo> buffers;
+    std::span<const VkDescriptorImageInfo> images;
+
+    template <typename Bindings>
+    [[nodiscard]] u64 Hash(const Bindings& bound_images) const noexcept {
+        u64 hash = 0;
+        const auto mix = [&hash](u64 value) {
+            hash ^= value + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
+        };
+        mix(std::bit_cast<u64>(layout));
+        for (const PassBoundState::WriteSig& write : writes) {
+            mix((static_cast<u64>(write.binding) << 32) | (static_cast<u64>(write.type) << 16) |
+                write.count);
+        }
+        for (const VkDescriptorBufferInfo& buffer : buffers) {
+            mix(std::bit_cast<u64>(buffer.buffer));
+            mix(buffer.offset);
+            mix(buffer.range);
+        }
+        for (const auto& binding : bound_images) {
+            const VkDescriptorImageInfo& image = images[binding.index];
+            mix((static_cast<u64>(binding.index) << 32) | static_cast<u32>(image.imageLayout));
+            mix(std::bit_cast<u64>(image.sampler));
+            mix(std::bit_cast<u64>(image.imageView));
+        }
+        return hash ^ (hash >> 32);
+    }
+};
+
+class DescriptorSetCache {
+public:
+    static constexpr size_t SLOTS = 512;
+
+    [[nodiscard]] VkDescriptorSet Find(const DescriptorSetKey& key, u64 hash) const {
+        if (slots.empty()) {
+            return VK_NULL_HANDLE;
+        }
+        const Slot& slot = slots[hash % SLOTS];
+        const bool same = slot.set != VK_NULL_HANDLE && slot.flight == key.flight &&
+                          slot.hash == hash && slot.layout == key.layout &&
+                          std::ranges::equal(slot.writes, key.writes) &&
+                          SameDescriptors(slot.buffers, key.buffers) &&
+                          SameDescriptors(slot.images, key.images);
+        return same ? slot.set : VK_NULL_HANDLE;
+    }
+
+    void Keep(const DescriptorSetKey& key, u64 hash, VkDescriptorSet set) {
+        if (slots.empty()) {
+            slots.resize(SLOTS);
+        }
+        Slot& slot = slots[hash % SLOTS];
+        slot.hash = hash;
+        slot.flight = key.flight;
+        slot.layout = key.layout;
+        slot.set = set;
+        slot.writes.assign(key.writes.begin(), key.writes.end());
+        slot.buffers.assign(key.buffers.begin(), key.buffers.end());
+        slot.images.assign(key.images.begin(), key.images.end());
+    }
+
+private:
+    struct Slot {
+        u64 hash{};
+        u64 flight{};
+        VkDescriptorSetLayout layout{VK_NULL_HANDLE};
+        VkDescriptorSet set{VK_NULL_HANDLE};
+        std::vector<PassBoundState::WriteSig> writes;
+        std::vector<VkDescriptorBufferInfo> buffers;
+        std::vector<VkDescriptorImageInfo> images;
+    };
+    std::vector<Slot> slots;
 };
 
 [[nodiscard]] constexpr bool IsFlipTargetLayout(VkImageLayout layout) {

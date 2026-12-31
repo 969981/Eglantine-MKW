@@ -14,7 +14,7 @@ namespace {
 int Usage() {
     std::fputs("usage: frame-check [--region left,top,right,bottom] [--reference image] image...\n"
                "Prints one tab-separated row per image, in the order given:\n"
-               "dark stripes seam flicker jump difference path\n",
+               "dark stripes seam flicker jump difference tint path\n",
                stderr);
     return 2;
 }
@@ -68,15 +68,16 @@ int main(int argc, char** argv) {
 
     const std::vector<float> flicker = Visual::Flicker(frames);
     const std::vector<float> jump = Visual::Jump(frames);
-    std::puts("dark\tstripes\tseam\tflicker\tjump\tdifference\tpath");
+    std::puts("dark\tstripes\tseam\tflicker\tjump\tdifference\ttint\tpath");
     for (std::size_t index = 0; index < frames.size(); ++index) {
         std::printf("%.4f\t%.4f\t%.4f\t%.4f\t%.4f\t", Visual::Dark(frames[index]),
                     Visual::Stripes(frames[index]), Visual::Seam(frames[index]), flicker[index],
                     jump[index]);
         if (reference) {
-            std::printf("%.4f", Visual::Difference(frames[index], *reference));
+            std::printf("%.4f\t%.4f", Visual::Difference(frames[index], *reference),
+                        Visual::Tint(frames[index], *reference));
         } else {
-            std::printf("-");
+            std::printf("-\t-");
         }
         std::printf("\t%s\n", paths[index].c_str());
     }

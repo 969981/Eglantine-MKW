@@ -1,0 +1,216 @@
+# Cloud Saves
+
+Eglantine can keep your saves in a cloud location you control. There are two ways to use it:
+
+| Feature | What it does | Best for |
+| --- | --- | --- |
+| **Shared cloud profile** | One Switch profile whose saves follow you between devices. Everyone who joins plays the same account, one person at a time. | Playing the same profile on a desktop and a handheld, or sharing a profile with friends. |
+| **Personal cloud backups** | Private copies of this device's saves, with earlier versions you can restore. | Backing up your own profiles without sharing them. |
+
+Both use the same kinds of storage: a folder already synced by another program (Dropbox,
+OneDrive, Syncthing and so on), an rclone remote, SFTP, or WebDAV such as Nextcloud.
+
+:::warning[Back up your saves first]
+
+Cloud saves are still being developed. Before you rely on them, keep a copy of the save folders
+you care about and test a restore. See [Data, Savefiles and Storage](./Storage.mdx) for where saves
+live and how to open them.
+
+:::
+
+## Before you start
+
+Decide where the cloud copy will live. Create the folder or configure the server first; Eglantine
+connects to it during setup.
+
+| Provider | What you need |
+| --- | --- |
+| **Folder** | An existing folder. To sync between devices, a separate program must sync this folder on each device, such as Dropbox, OneDrive, iCloud Drive or Syncthing. |
+| **rclone** | `rclone` installed on this device and the remote already configured (for example with `rclone config`). Enter the remote and folder path, such as `nextcloud:eglantine/saves`. |
+| **SFTP** | The server address, port (usually `22`), username, and a password or private key. The folder may be empty to use the login's home folder. |
+| **WebDAV** | **Nextcloud**: server address, folder, username and password or app password. **Custom WebDAV**: the full URL including the folder. |
+
+FTP and SMB/CIFS appear in the manual provider list, but syncing with them is not implemented yet.
+Use **Folder**, **rclone**, **SFTP** or **WebDAV**.
+
+Passwords and keys are currently stored in Eglantine's local configuration file, not in the cloud
+folder. Keep your device account secure. Moving secrets to the system keychain is planned.
+
+## Guided setup
+
+The wizard sets up a shared profile, a backup location, or both in one pass.
+
+1. Open **Emulation → Configure → General → Cloud**.
+2. Press **Set up cloud saves…**.
+3. Choose **Shared cloud profile**, **Personal cloud backups**, or both, then press **Next**.
+   Each choice gets its own connection and folder in the following steps.
+4. For each choice, select a provider and fill in its connection details, then press
+   **Test connection**. You cannot continue until the connection succeeds. If you change a field,
+   test it again.
+5. For a **shared profile**, choose a profile name (1–20 characters) if the location is empty. If
+   the location already holds a shared profile, Eglantine shows its name and joins it instead.
+6. For **personal backups**, give the location a name and leave **Back up automatically when a game
+   closes** checked unless you only want to upload manually.
+7. Press **Finish**. A message confirms what was created.
+
+You can run the wizard again to add another shared or backup location.
+
+## Shared cloud profiles
+
+A shared profile looks like a normal Switch user. Its entry in the user list has a **⇄** marker.
+Its account name, picture, and saves come from the cloud location, so every device that joins sees
+the same profile.
+
+### Create or join from the Profiles page
+
+1. Open **Emulation → Configure → System → Profiles** and press **Add**.
+2. Pick **Cloud shared profile** at the top of the dialog.
+3. Press **Choose location…**, choose the provider, and fill in its settings. Press **OK**.
+4. Fill in the username and picture if you are creating a new profile. If the location already
+   holds a profile, Eglantine asks whether to join it; the name and picture then come from the
+   profile and cannot be changed here.
+5. Press **OK**. The account appears in the user list with **⇄**.
+
+To join the same profile on another device, set up the same cloud location there. The account is
+created with the same ID, so both devices use the same save directories.
+
+### Play on a shared profile
+
+- Before a game starts, Eglantine checks the cloud location and downloads any newer saves this
+  profile has synced before.
+- Do not leave the same shared profile open on two devices at once. Before a game starts, Eglantine
+  checks whether another device is already playing; if so, it says who is playing and does not
+  start the game.
+- A normal game exit uploads the saves that game opened and releases the profile.
+- If a device crashes or loses its connection, its claim expires after about 90 seconds without a
+  heartbeat, and another device can then start the game. The last uploaded save is used.
+- If Eglantine cannot check with the cloud before launch, it warns you and starts anyway; any
+  conflict is handled when the game closes.
+
+### Remove a shared profile
+
+In **Emulation → Configure → System → Profiles**, right-click the profile and choose **Delete**.
+The account and its link are removed from this device, but the cloud folder and the saves inside it
+are left untouched. You can add the profile again later or let someone else join it. Deleting a
+profile also deletes its local save data, so make sure the cloud copy is up to date first.
+
+## Personal cloud backups
+
+Backup locations are private copies of the saves for the Switch account selected when the game
+starts. They do not create a profile, do not lock anything, and nobody plays from them. Each backup
+location is an independent copy; adding two locations keeps two copies.
+
+### Manage backup locations
+
+Open **Emulation → Configure → General → Cloud**. Backup locations are listed on this page.
+
+- Press **Add location…** to add one manually, or use **Set up cloud saves…** for the wizard.
+- Right-click a location and choose **Edit…** to change its connection settings.
+- Right-click a location and choose **Manage…** to turn **Back up automatically when a game closes**
+  on or off.
+- Right-click a location and choose **Remove** (or select it and press **Remove**) to remove it
+  from Eglantine. Files already on the location are not deleted.
+
+### Automatic backups
+
+With **Back up automatically when a game closes** on:
+
+- When a game closes, the saves it actually opened are uploaded to every automatic backup location.
+- Before a game starts, any save this device has already backed up is compared with the cloud copy
+  and downloaded if the cloud copy is newer.
+- Conflicting changes open a **Cloud save conflict** dialog. Choose **Keep this device's save**,
+  **Keep the cloud save**, or **Keep both**. **Keep both** saves this device's copy in the conflicts
+  folder and then uses the cloud save as the current one.
+- Before an automatic sync replaces a changed local save with a cloud copy, Eglantine first saves a
+  copy under `<config>/cloud/conflicts/`.
+
+Only the Switch account selected when the game starts is backed up. The emulator records which save
+folders a game opens while it runs, including games whose save folder has a different title ID from
+the game itself.
+
+### Upload, download and restore manually
+
+Right-click an installed game in the game list and open **Cloud saves…**:
+
+| Action | What it does |
+| --- | --- |
+| **Upload current save** | Uploads this device's save for that game to every reachable cloud location for the selected profile, replacing the cloud copy. |
+| **Download latest save** | Downloads the latest cloud save for that game to this device, replacing this device's copy. |
+| **Manage saves and snapshots** | Lists earlier uploaded versions for that game. Select one and press **Restore this version**. Eglantine saves this device's current copy under `<config>/cloud/conflicts/` first, then restores the chosen version and makes it the newest version. |
+
+Eglantine keeps up to five earlier versions of each save. These actions work whether or not automatic
+backups are on, and they also work for shared profiles.
+
+For a new device using backups, use **Download latest save** the first time. Automatic pre-launch
+downloads only apply to saves this device has already synced before.
+
+## Conflicts and conflicts folder
+
+When a save changed both on this device and in the cloud since the last sync, Eglantine asks what
+to keep instead of picking a side silently.
+
+- **Keep this device's save** uploads the local save and makes it the newest version. The previous
+  cloud version remains available as a snapshot.
+- **Keep the cloud save** keeps a copy of the local save under `<config>/cloud/conflicts/` and then
+  uses the cloud save.
+- **Keep both** does the same local backup and then uses the cloud save, so you can recover the
+  local copy from the conflicts folder if needed.
+
+Conflict copies are kept separately for each cloud source and title ID under Eglantine's
+configuration directory (`<config>/cloud/conflicts/`). You can copy files from there back into the
+game's save folder after closing the game if you want to recover that version. Snapshots in
+**Manage saves and snapshots** are usually easier to restore.
+
+## What syncs and when
+
+- **Before a game starts**: saves this profile or automatic backup has synced before are compared
+  with the cloud; a newer cloud copy is downloaded, and conflicts are resolved first.
+- **When the game closes**: save folders the game opened during play are uploaded to the shared
+  profile and to every automatic backup location.
+- **Using the game menu**: **Upload current save**, **Download latest save**, and **Manage saves and
+  snapshots** work at any time without launching the game.
+- Only the Switch account chosen at launch is synced. Saves for other accounts are left alone.
+- Eglantine's own save-size bookkeeping file is not uploaded or downloaded, so it cannot look like a
+  save change.
+- Downloaded files are checked against their stored hash before they are installed.
+
+## Troubleshooting
+
+**Test connection fails**
+
+- **Folder**: make sure the folder already exists and Eglantine can read and write it.
+- **rclone**: run `rclone lsd <remote>:<path>` in a terminal with the same user account. Check the
+  remote name and path, and that `rclone` is on `PATH`.
+- **SFTP**: check the host, port, username, and password or key. On the first connection Eglantine
+  remembers the server's host key in `<config>/cloud/known_hosts`; if the server's key later
+  changes, the connection is refused. Remove the old entry only if you know the server was
+  reinstalled or its key was legitimately changed.
+- **WebDAV**: the **Nextcloud** preset needs your server address, the folder inside your account,
+  your username and an app password (recommended over your login password). **Custom WebDAV**
+  needs the full URL including the folder. Leave **Allow insecure server connection** off unless
+  your server has an untrusted certificate; turning it on skips certificate checks.
+
+**A shared profile says it is in use**
+
+Another device is playing that profile, or a previous run did not exit cleanly. Wait for the other
+player to finish, or about 90 seconds after the last heartbeat if the other device crashed.
+
+**A save did not arrive on the other device**
+
+- Make sure the same shared profile or backup location is set up and reachable on both devices.
+- Make sure the game used the account you expect; only the account selected at launch syncs.
+- Wait for the game to close completely so the save is uploaded, then check the cloud location.
+- For backups on a new device, use **Cloud saves… → Download latest save** for that game once.
+- For a local folder, check that your folder sync program has finished syncing the files.
+
+**Something went wrong after a sync**
+
+Look under `<config>/cloud/conflicts/` for the copy Eglantine saved before replacing a local save,
+or use **Cloud saves… → Manage saves and snapshots** to restore an earlier version.
+
+## Not in this build yet
+
+System keychain storage for passwords and keys, native FTP and SMB/CIFS sync, and Android.
+
+For how the sync, lock, and storage format work internally, see the
+[developer reference](../developer/CloudSaves.mdx).

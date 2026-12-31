@@ -14,6 +14,9 @@ macros, freezes. It depends on timing, so tests and single runs miss it.
 
 The model is `src/tests/formal/frame_handoff.cpp`. It tries every order of game, GPU and display
 steps for four frames with one or two sets of command memory.
+It separates queuing a semaphore release from writing its value to memory. A known monotonic
+release can satisfy a greater-or-equal acquire at either the trigger or the resume poll. With an
+unknown value the model waits for memory. The broken early-resume case reads a late draw too soon.
 
 ## Run
 

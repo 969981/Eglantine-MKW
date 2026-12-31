@@ -36,6 +36,11 @@ static MemoryInfo Detect() {
     mem_info.TotalPhysicalMemory = memorystatus.ullTotalPhys;
     mem_info.AvailablePhysicalMemory = memorystatus.ullAvailPhys;
     mem_info.TotalSwapMemory = memorystatus.ullTotalPageFile - mem_info.TotalPhysicalMemory;
+    mem_info.CommitLimitMemory = memorystatus.ullTotalPageFile;
+    mem_info.CommitUsedMemory =
+        memorystatus.ullTotalPageFile > memorystatus.ullAvailPageFile
+            ? memorystatus.ullTotalPageFile - memorystatus.ullAvailPageFile
+            : 0;
 #elif defined(__APPLE__)
     u64 ramsize;
     struct xsw_usage vmusage;
@@ -73,8 +78,10 @@ static MemoryInfo Detect() {
     mem_info.AvailablePhysicalMemory =
         static_cast<u64>(free_count + inactive_count) * static_cast<u64>(page_size);
 #elif defined(__linux__)
-    struct sysinfo meminfo;
-    sysinfo(&meminfo);
+    struct sysinfo meminfo{};
+    if (sysinfo(&meminfo) != 0) {
+        return {};
+    }
     const u64 unit = meminfo.mem_unit != 0 ? meminfo.mem_unit : 1;
     mem_info.TotalPhysicalMemory = static_cast<u64>(meminfo.totalram) * unit;
     mem_info.TotalSwapMemory = static_cast<u64>(meminfo.totalswap) * unit;
@@ -103,6 +110,10 @@ static MemoryInfo Detect() {
 #endif
 
     return mem_info;
+}
+
+u64 GetAvailablePhysicalMemory() {
+    return Detect().AvailablePhysicalMemory;
 }
 
 const MemoryInfo& GetMemInfo() {

@@ -56,6 +56,7 @@ Run the public NVN tests or a focused tag:
 ./build/bin/tests "[nvn][bridge]"
 ./build/bin/tests "[nvn][state]"
 ./build/bin/tests "[nvn][dlss]"
+./build/bin/tests "[nvn][game-dlss]"
 ./build/bin/tests "[nvn][compute]"
 ./build/bin/tests "[nvn][shaders]"
 ./build/bin/tests "[nvn][tessellation]"
@@ -66,10 +67,41 @@ Run the public NVN tests or a focused tag:
 ./build/bin/tests "[nvn][gpu-conversion]"
 ```
 
+The `[nvn][game-dlss]` motion test checks how Streamline converts signed motion
+to pixels using the active colour rectangle. It covers render-size and
+output-size vectors, padded images and different ratios on each axis.
+To verify the image on an RTX GPU, compare a steady camera pan and a stop
+with the same scene, render size and output size. Check moving edges for
+trails and confirm the log identifies the DLSS stage.
+
+Run `tests "[nvn][nvn-absent-shapes]"` when changing asynchronous draw skips.
+An opaque draw that shades earlier depth must wait for its colour pipeline
+unless replay omitted the matching depth draw on the same view in this frame.
+
+Run `[nvn][memory][raw-texture]` to check uploads after raw GPU stores. It exercises unchanged
+virtual texture data, a change outside the sampled lines, direct physical uploads and
+GPU ownership. Compare the
+`uploads`, `pass_splits`, `coherency` and `gpu_busy_us` columns of matched frame logs.
+
 For texture binding changes, run `[nvn][compute]`, `[nvn][shaders]` and
 `[nvn][shader-refresh]`. These cover separate texture and sampler tables,
 samplerless fetches and compute cache keys. The draw tests also cover
 cubemap views that specify one cube.
+
+Run `tests "[nvn][compressed-mip-write]"` for CPU texture writes. The HLE
+case checks mip selection, padding and source aliasing. The level hash case
+changes padding and then the final block in each GOB order. On Vulkan
+devices that decode ASTC, replay checks that direct guest writes, host writes
+and texture writes to a base level preserve a copied mip in BC3 and RGBA
+storage. A partial copy keeps the whole image under GPU ownership.
+The tracked stream case copies six small mips into an eleven-level ASTC
+texture after a partial initial upload. A tracked write completes the base
+level without an explicit flush. The next read must refresh the base and
+preserve every other level.
+
+Run `tests "[nvn][present-cache]"` on a headless Vulkan device. The test
+holds the cache publication mutex as a memory report would and checks that
+the present callback completes while the mutex is still held.
 
 The tessellation tests check how the evaluation program selects its domain,
 spacing and winding. They also check texture selection when an effect
@@ -91,6 +123,19 @@ CTest registers the whole `tests` executable, not individual tags:
 ```sh
 ctest --test-dir build --output-on-failure
 ```
+
+Run `./build/bin/tests "[nvn][clear-view]"` on a Vulkan device that can share
+RGBA8 and R11G11B10F storage. The test checks the packed bytes after a full
+clear and a rectangular clear with each format as the first allocation.
+
+For volume clears, run `./build/bin/tests "[nvn][clear-3d]"` on a headless
+Vulkan device. The cases check 64 individually cleared R8 slices, rectangle
+and slice limits on two RGBA8 mips, and rejection of invalid slice ranges.
+The invalid-range case deliberately submits two invalid clears.
+
+Run `./build/bin/tests "NVN bindless:*"` on a device with bindless texture
+table support. The two tests check that a dead alias stays idle and that a
+resident texture returns the new texel after a write to the same slot.
 
 Hidden tests use tags that begin with `.` and only run when named explicitly,
 for example `[.compute-census]`, `[.coverage]`, `[.coverage-worker]` and
@@ -124,6 +169,15 @@ environment, log, exit code and skip summary outside the checkout, in the
 system temporary directory unless `--run-dir` or `EGLANTINE_NVN_RUN_DIR` says
 otherwise.
 
+## Inline updates to writable storage
+
+Run `tests "[nvn][storage-inline]"` on a Vulkan device. A vertex shader adds
+seven to a storage word. An earlier inline update of that word supplies 35,
+so the result must be 42 in both guest memory and a subsequent GPU copy.
+Updating only the previous word leaves the result at seven and must not force
+an inline update pass break. The test varies whether a pass is already open
+and whether host memory import is allowed.
+
 ## Local hardware and skips
 
 Verification runs on the developer's own machine, on its OS, against every
@@ -148,7 +202,17 @@ Every NVN GPU test file uses the shared fixture; only
 `nvn_pipeline_library` for a device, saving and restoring the settings and
 `EDEN_NX2_NVN_HLE` when the device is destroyed. Tests that need raw-global,
 buffer device address or host import pass `.nvn_hle = true`, so they run in a
-plain `[nvn]` invocation without an environment variable.
+plain `[nvn]` invocation without a switch. Pass emulator switches to `tests`
+as `--set NAME=value`.
+
+For host-import changes, run `[nvn][host-windows],[nvn][raw-table-events]`.
+Contiguous pools expand toward 4 MiB boundaries and split runs toward 2 MiB
+boundaries, subject to the device's import alignment. These sizes control
+read-ahead around a request. Larger pools still cover their full range.
+Check sharing, raw address lookups and retirement alongside the imported
+byte count. On Linux, compare `Pss_Shmem` and total `Pss` from
+`/proc/<pid>/smaps_rollup` at the same scene. RSS can count the same guest
+pages through multiple mappings.
 
 To run one tag expression on every local device:
 
@@ -177,6 +241,24 @@ commit. When you add a capability gate or environment variable, update the
 feature file and `features/platform-capabilities.md`. Run the doctor, the focused
 test tag, `python3 -I tools/comment-lint.py --check` and `git diff --check`
 before handing off.
+
+## Compute ray traversal
+
+Run `tests "[nvn][acceleration]"` on a Vulkan device with buffer device addresses,
+shader int64, descriptor aliasing, acceleration structures and ray queries. The CPU
+cases check driver bank offsets, full 64-bit bindings and allocation bounds. The
+headless cases inspect transformed vertices, packed signed positions, inactive
+triangles and pool release. They submit a native compute shader against one
+triangle and check a hit through a copied top level structure, a masked ray and
+a bottom level address bound in its place. The second pass uses slot 12 and
+resumes a non-opaque candidate with and without accepting its distance.
+
+The runtime builds triangle and instance structures from command buffer inputs.
+Updates rebuild them. Copies share host storage until a new build replaces one copy.
+Only bound top level structures provide device addresses for a compute traversal.
+The driver bank holds up to 32 bindings. Its guest entries must end by 0xD00.
+Offline structures, procedural geometry and graphics-stage queries remain unsupported.
+Without the required host features, shaders containing traversal queries are rejected.
 
 ## Amberlith runs
 

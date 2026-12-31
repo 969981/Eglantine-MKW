@@ -65,12 +65,6 @@ endif()
 
 AddJsonPackage(fmt)
 
-AddJsonPackage(lz4)
-
-if (lz4_ADDED)
-    add_library(lz4::lz4 ALIAS lz4_static)
-endif()
-
 set(zstd_FORCE_BUNDLED ON)
 AddJsonPackage(zstd)
 
@@ -156,7 +150,6 @@ endif()
 if (NOT YUZU_STATIC_ROOM)
     find_package(libusb)
     find_package(VulkanMemoryAllocator)
-    find_package(VulkanUtilityLibraries)
     find_package(SimpleIni)
     find_package(sirit)
     find_package(gamemode)
@@ -166,12 +159,8 @@ if (NOT YUZU_STATIC_ROOM)
         find_package(biscuit)
     endif()
 
-    if (ENABLE_WEB_SERVICE OR ENABLE_UPDATE_CHECKER)
+    if (ENABLE_WEB_SERVICE OR ANDROID)
         find_package(cpp-jwt)
-    endif()
-
-    if (ARCHITECTURE_arm64 OR DYNARMIC_TESTS)
-        find_package(oaknut)
     endif()
 
     if (NOT ANDROID)
@@ -198,7 +187,7 @@ if (ENABLE_QT)
         list(APPEND CMAKE_PREFIX_PATH "${Qt6_DIR}")
     endif()
 
-    find_package(Qt6 REQUIRED COMPONENTS Core)
+    find_package(Qt6 6.8 REQUIRED COMPONENTS Core)
 
     if (NOT DEFINED QT_TARGET_PATH)
         get_target_property(qtcore_path Qt6::Core LOCATION_Release)
@@ -219,7 +208,7 @@ if (ENABLE_QT)
     message(STATUS "Using host Qt at ${QT_HOST_PATH}")
 
 
-    set(YUZU_QT_COMPONENTS Core Widgets Charts Concurrent Gui Qml Quick QuickWidgets QuickControls2)
+    set(YUZU_QT_COMPONENTS Core Widgets Concurrent Gui Qml Quick QuickWidgets QuickControls2)
     if (YUZU_QT_UI_TESTS)
         list(APPEND YUZU_QT_COMPONENTS Test)
         list(APPEND YUZU_QT_OPTIONAL GuiPrivate)
@@ -235,14 +224,14 @@ if (ENABLE_QT)
     endif()
 
     if (YUZU_USE_QT_WEB_ENGINE)
-        list(APPEND YUZU_QT_COMPONENTS WebEngineCore WebEngineWidgets)
+        list(APPEND YUZU_QT_COMPONENTS WebEngineCore WebEngineQuick)
     endif()
 
     if (ENABLE_QT_TRANSLATION)
         list(APPEND YUZU_QT_OPTIONAL LinguistTools)
     endif()
 
-    find_package(Qt6 REQUIRED COMPONENTS ${YUZU_QT_COMPONENTS} OPTIONAL_COMPONENTS ${YUZU_QT_OPTIONAL})
+    find_package(Qt6 6.8 REQUIRED COMPONENTS ${YUZU_QT_COMPONENTS} OPTIONAL_COMPONENTS ${YUZU_QT_OPTIONAL})
 
     if (ENABLE_QT_TRANSLATION AND NOT Qt6LinguistTools_FOUND)
         message(STATUS "Qt6 LinguistTools not found; disabling Qt translations")

@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from debug_mcp import BUTTONS, Emulator, EmulatorError
 from benchmark_input import CAMERA, read_input
 from benchmark_capture import OVERLAY_CORNERS, OVERLAY_DEFAULT, OVERLAY_SECTIONS
+import switches
 import benchmark_mkw as mkw
 
 
@@ -37,6 +38,7 @@ DEFAULT_VARIANTS = {"emulated": {"gpu": "emulated"}, "hle": {"gpu": "hle"}}
 RESOLUTIONS = {scale: index for index, scale in enumerate(
     ("0.25x", "0.5x", "0.75x", "1x", "1.25x", "1.5x", "2x", "3x", "4x", "5x", "6x", "7x", "8x")
 )}
+LEGACY_RENDER_TARGET = 0
 ID = re.compile(r"[a-z0-9][a-z0-9_-]*")
 LISTENING = re.compile(rb"Debug server listening on (127\.0\.0\.1:\d+),")
 STICKS = {"left_stick", "right_stick"}
@@ -226,7 +228,9 @@ def validate_variant(variant):
     ini = variant.get("ini", {})
     require(isinstance(env, dict) and isinstance(ini, dict), "env and ini must be objects")
     for key, value in env.items():
-        require(re.fullmatch(r"EDEN_NX2_[A-Z0-9_]+", key) and key not in MANAGED_ENV
+        allowed = (re.fullmatch(r"EDEN_NX2_[A-Z0-9_]+", key) or
+                   key.startswith("EDEN_SCARLETNX_") and key in switches.declared())
+        require(allowed and key not in MANAGED_ENV
                 and not key.startswith("EDEN_NX2_BENCH") and isinstance(value, str)
                 and "\0" not in value, f"invalid or managed environment variable: {key}")
     for section, settings in ini.items():
@@ -244,6 +248,18 @@ def validate_variant(variant):
                     and (not isinstance(value, float) or math.isfinite(value))
                     and not any(char in str(value) for char in "\r\n\0"),
                     f"invalid or managed INI setting: {section}.{key}")
+
+
+def apply_switch_overrides(variants, assignments):
+    overrides = {}
+    declared = switches.declared()
+    for assignment in assignments:
+        name, separator, value = assignment.partition("=")
+        require(separator and name in declared, f"--set needs a declared switch name=value: {assignment}")
+        overrides[name] = value
+    validate_variant({"gpu": "emulated", "env": overrides})
+    return {name: {**variant, "env": {**variant.get("env", {}), **overrides}}
+            for name, variant in variants.items()}
 
 
 def expand_slots(case):
@@ -382,6 +398,7 @@ def isolated_config(source, destination, profile, variant, resolution, frame_lim
         set_ini(config, "Core", "current_speed_mode", 0)
     if resolution is not None:
         set_ini(config, "Renderer", "resolution_setup", RESOLUTIONS[resolution])
+        set_ini(config, "Renderer", "nx2_render_target", LEGACY_RENDER_TARGET)
     set_ini(config, "Renderer", "private_driver_shader_cache", True)
     set_ini(config, "Audio", "audio_muted", True)
     set_ini(config, "Debugging", "enable_mcp_server", False)
@@ -463,13 +480,19 @@ def remaining(deadline, limit=900):
 
 def wait_for_server(process, log_path, deadline):
     with log_path.open("rb") as log:
+        pending = b""
         while process.poll() is None:
             remaining(deadline)
-            for line in log:
+            chunk = log.read()
+            if not chunk:
+                time.sleep(0.25)
+                continue
+            lines = (pending + chunk).split(b"\n")
+            pending = lines.pop()
+            for line in lines:
                 match = LISTENING.search(line)
                 if match:
                     return Emulator(match[1].decode())
-            time.sleep(0.25)
     raise RuntimeError(f"emulator exited before starting the debug server ({process.returncode})")
 
 
@@ -727,7 +750,7 @@ def wait_for_scene(client, stage, deadline, out):
             result = subprocess.run(
                 ["ffmpeg", "-v", "error", "-f", "image2pipe", "-i", "-", "-vf",
                  "scale=1:1:flags=area", "-pix_fmt", "rgb24", "-f", "rawvideo", "-frames:v", "1", "-"],
-                input=png, capture_output=True, check=True, timeout=5,
+                input=png, capture_output=True, check=True, timeout=20,
             )
             r, g, b = result.stdout
             luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
@@ -900,13 +923,14 @@ def run_trial(args, capture_module, seed, case, name, variant, out, metadata, sh
         pid_path = scratch / "emulator.pid"
         command = ["timeout", "--kill-after=5s", f"{max_seconds}s", "/bin/sh", "-c",
                    'ulimit -c 0; printf "%s\\n" "$$" > "$1"; shift; exec "$@"',
-                   "benchmark", pid_path, args.binary, "-c", config, "-g", case["game"]]
+                   "benchmark", pid_path, args.binary]
         capture_env = (capture_module.background_environment(out) if args.background
                        else capture_module.capture_environment(
                            out, args.overlay_layout, args.overlay_corner))
         cache = shared_cache if shared_cache is not None else scratch / "cache"
         cache.mkdir(parents=True, exist_ok=True)
-        env = benchmark_environment(scratch, cache, variant, capture_env)
+        env, settings = switches.split(benchmark_environment(scratch, cache, variant, capture_env))
+        command += settings + ["-c", config, "-g", case["game"]]
         check_idle(args.binary, getattr(args, "ignored_pids", ()))
         deadline = time.monotonic() + max_seconds
         log_path = out / "emulator.log"
@@ -1025,7 +1049,9 @@ def run_suite(args, cases, variants, repeats, baseline):
         "config": str(args.config) if args.config else None, "data_dir": str(args.data_dir),
         "background": args.background,
         "mods": str(args.load_dir) if args.load_dir else None,
-        "cache": "cold per trial" if args.clear_shader_cache else "shared per game and variant within suite",
+        "cache": ("persistent cache directory" if args.cache_dir else
+                  "cold per trial" if args.clear_shader_cache else
+                  "shared per game and variant within suite"),
         "resolution": args.resolution,
     }
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -1066,7 +1092,9 @@ def run_suite(args, cases, variants, repeats, baseline):
         caches = {}
         for position, (case, name, repetition) in enumerate(planned):
             cache = None
-            if not args.clear_shader_cache:
+            if args.cache_dir:
+                cache = args.cache_dir
+            elif not args.clear_shader_cache:
                 key = (case["program_id"].upper(), case["game"], name)
                 cache = caches.setdefault(key, suite_dir / "caches" / str(len(caches)))
             out = args.output / case["id"] / name / f"{repetition:02d}"
@@ -1122,11 +1150,15 @@ def main():
     parser.add_argument("--binary", type=Path, default=ROOT / "build/bin/eden-cli")
     parser.add_argument("--case", action="append", help="select a case (repeatable)")
     parser.add_argument("--variant", action="append", help="select a variant (repeatable)")
+    parser.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
+                        help="override a declared NX2 or ScarletNX switch for every variant")
     parser.add_argument("--repeats", type=int)
     parser.add_argument("--video-fps", type=int, default=30)
     parser.add_argument("--resolution", choices=RESOLUTIONS, help="override the internal render scale")
     parser.add_argument("--clear-shader-cache", action="store_true",
                         help="start every trial with an empty benchmark cache")
+    parser.add_argument("--cache-dir", type=Path,
+                        help="persistent shader cache directory shared across trials and runs")
     parser.add_argument("--overlay-layout", default=OVERLAY_DEFAULT,
                         help="ordered comma-separated EGL PERF sections; prefix hidden sections with '-'")
     parser.add_argument("--overlay-corner", choices=OVERLAY_CORNERS, default="top-left")
@@ -1150,6 +1182,7 @@ def main():
         manifest = args.manifest.resolve()
         args.manifest = manifest
         suite, cases, variants = load_suite(manifest, args.case, args.variant)
+        variants = apply_switch_overrides(variants, args.set)
         course_map = course_map_path(manifest, suite, cases)
         if course_map is not None:
             args.course_map = course_map
@@ -1189,6 +1222,10 @@ def main():
             print(f"{case['id']}: {case['game']} — {', '.join(variants)} × {repeats}", flush=True)
         if args.dry_run:
             return 0
+        require(not args.clear_shader_cache or not args.cache_dir,
+                "--clear-shader-cache and --cache-dir cannot be combined")
+        if args.cache_dir:
+            args.cache_dir = args.cache_dir.resolve()
         require(args.output, "--output is required")
         args.output = args.output.resolve()
         args.binary = args.binary.resolve()

@@ -191,6 +191,7 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkCmdBindVertexBuffers vkCmdBindVertexBuffers{};
     PFN_vkCmdBindVertexBuffers2EXT vkCmdBindVertexBuffers2EXT{};
     PFN_vkCmdBlitImage vkCmdBlitImage{};
+    PFN_vkCmdBuildAccelerationStructuresKHR vkCmdBuildAccelerationStructuresKHR{};
     PFN_vkCmdClearAttachments vkCmdClearAttachments{};
     PFN_vkCmdClearDepthStencilImage vkCmdClearDepthStencilImage{};
     PFN_vkCmdClearColorImage vkCmdClearColorImage{};
@@ -288,6 +289,7 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkCreateQueryPool vkCreateQueryPool{};
     PFN_vkCreateRenderPass vkCreateRenderPass{};
     PFN_vkCreateRenderPass2 vkCreateRenderPass2{};
+    PFN_vkCreateAccelerationStructureKHR vkCreateAccelerationStructureKHR{};
     PFN_vkCreateSampler vkCreateSampler{};
     PFN_vkCreateSemaphore vkCreateSemaphore{};
     PFN_vkCreateShaderModule vkCreateShaderModule{};
@@ -343,6 +345,9 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkSetDebugUtilsObjectTagEXT vkSetDebugUtilsObjectTagEXT{};
     PFN_vkUnmapMemory vkUnmapMemory{};
     PFN_vkUpdateDescriptorSetWithTemplate vkUpdateDescriptorSetWithTemplate{};
+    PFN_vkDestroyAccelerationStructureKHR vkDestroyAccelerationStructureKHR{};
+    PFN_vkGetAccelerationStructureBuildSizesKHR vkGetAccelerationStructureBuildSizesKHR{};
+    PFN_vkGetAccelerationStructureDeviceAddressKHR vkGetAccelerationStructureDeviceAddressKHR{};
     PFN_vkGetBufferDeviceAddress vkGetBufferDeviceAddress{};
     PFN_vkGetMemoryHostPointerPropertiesEXT vkGetMemoryHostPointerPropertiesEXT{};
     PFN_vkGetDescriptorSetLayoutSizeEXT vkGetDescriptorSetLayoutSizeEXT{};
@@ -380,6 +385,7 @@ void Destroy(VkDevice, VkPipelineCache, const DeviceDispatch&) noexcept;
 void Destroy(VkDevice, VkPipelineLayout, const DeviceDispatch&) noexcept;
 void Destroy(VkDevice, VkQueryPool, const DeviceDispatch&) noexcept;
 void Destroy(VkDevice, VkRenderPass, const DeviceDispatch&) noexcept;
+void Destroy(VkDevice, VkAccelerationStructureKHR, const DeviceDispatch&) noexcept;
 void Destroy(VkDevice, VkSampler, const DeviceDispatch&) noexcept;
 void Destroy(VkDevice, VkSwapchainKHR, const DeviceDispatch&) noexcept;
 void Destroy(VkDevice, VkSemaphore, const DeviceDispatch&) noexcept;
@@ -576,6 +582,7 @@ using Pipeline = Handle<VkPipeline, VkDevice, DeviceDispatch>;
 using PipelineLayout = Handle<VkPipelineLayout, VkDevice, DeviceDispatch>;
 using QueryPool = Handle<VkQueryPool, VkDevice, DeviceDispatch>;
 using RenderPass = Handle<VkRenderPass, VkDevice, DeviceDispatch>;
+using AccelerationStructure = Handle<VkAccelerationStructureKHR, VkDevice, DeviceDispatch>;
 using Sampler = Handle<VkSampler, VkDevice, DeviceDispatch>;
 using SurfaceKHR = Handle<VkSurfaceKHR, VkInstance, InstanceDispatch>;
 
@@ -1014,6 +1021,16 @@ public:
     [[nodiscard]] Pipeline CreateComputePipeline(const VkComputePipelineCreateInfo& ci,
                                                  VkPipelineCache cache = {}) const;
 
+    [[nodiscard]] AccelerationStructure CreateAccelerationStructureKHR(
+        const VkAccelerationStructureCreateInfoKHR& ci) const;
+
+    [[nodiscard]] VkAccelerationStructureBuildSizesInfoKHR GetAccelerationStructureBuildSizesKHR(
+        const VkAccelerationStructureBuildGeometryInfoKHR& info,
+        const u32* primitive_counts) const noexcept;
+
+    [[nodiscard]] VkDeviceAddress GetAccelerationStructureDeviceAddressKHR(
+        VkAccelerationStructureKHR structure) const noexcept;
+
     [[nodiscard]] Sampler CreateSampler(const VkSamplerCreateInfo& ci) const;
 
     [[nodiscard]] Framebuffer CreateFramebuffer(const VkFramebufferCreateInfo& ci) const;
@@ -1367,6 +1384,12 @@ public:
                       VkImageLayout dst_layout, Span<VkImageResolve> regions) {
         dld->vkCmdResolveImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
                                regions.data());
+    }
+
+    void BuildAccelerationStructureKHR(
+        const VkAccelerationStructureBuildGeometryInfoKHR& info,
+        const VkAccelerationStructureBuildRangeInfoKHR* ranges) const noexcept {
+        dld->vkCmdBuildAccelerationStructuresKHR(handle, 1, &info, &ranges);
     }
 
     void Dispatch(u32 x, u32 y, u32 z) const noexcept {
@@ -1795,11 +1818,11 @@ private:
 
 u32 AvailableVersion(const InstanceDispatch& dld) noexcept;
 
-std::optional<std::vector<VkExtensionProperties>> EnumerateInstanceExtensionProperties(
-    const InstanceDispatch& dld);
+[[nodiscard]] VkResult EnumerateInstanceExtensionProperties(
+    const InstanceDispatch& dld, std::vector<VkExtensionProperties>& properties);
 
-std::optional<std::vector<VkLayerProperties>> EnumerateInstanceLayerProperties(
-    const InstanceDispatch& dld);
+[[nodiscard]] VkResult EnumerateInstanceLayerProperties(
+    const InstanceDispatch& dld, std::vector<VkLayerProperties>& properties);
 
 std::string GetDriverName(VkPhysicalDeviceDriverProperties driver);
 

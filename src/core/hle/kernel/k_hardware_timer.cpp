@@ -45,17 +45,9 @@ void KHardwareTimer::DoTask() {
 }
 
 void KHardwareTimer::EnableInterrupt(s64 wakeup_time) {
-    this->DisableInterrupt();
-
     m_wakeup_time = wakeup_time;
-    m_kernel.System().CoreTiming().ScheduleEvent(std::chrono::nanoseconds{m_wakeup_time},
-                                                 m_event_type, true);
-}
-
-void KHardwareTimer::DisableInterrupt() {
-    m_kernel.System().CoreTiming().UnscheduleEvent(m_event_type,
-                                                   Core::Timing::UnscheduleEventType::NoWait);
-    m_wakeup_time = (std::numeric_limits<s64>::max)();
+    m_kernel.System().CoreTiming().RescheduleOneShotAt(std::chrono::nanoseconds{wakeup_time},
+                                                       m_event_type);
 }
 
 s64 KHardwareTimer::GetTick() const {

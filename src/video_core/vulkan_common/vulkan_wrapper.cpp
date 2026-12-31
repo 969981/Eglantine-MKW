@@ -9,12 +9,14 @@
 
 #include <algorithm>
 #include <future>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
 
 #include "common/common_types.h"
+#include "common/crash_diagnostics.h"
 #include "common/logging.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vma.h"
@@ -135,6 +137,7 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkCreateQueryPool);
     X(vkCreateRenderPass);
     X(vkCreateRenderPass2);
+    X(vkCreateAccelerationStructureKHR);
     X(vkCreateSampler);
     X(vkCreateSemaphore);
     X(vkCreateShaderModule);
@@ -191,6 +194,9 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkUnmapMemory);
     X(vkUpdateDescriptorSetWithTemplate);
     X(vkUpdateDescriptorSets);
+    X(vkDestroyAccelerationStructureKHR);
+    X(vkGetAccelerationStructureBuildSizesKHR);
+    X(vkGetAccelerationStructureDeviceAddressKHR);
     X(vkGetBufferDeviceAddress);
     X(vkGetMemoryHostPointerPropertiesEXT);
     X(vkGetDescriptorSetLayoutSizeEXT);
@@ -363,6 +369,11 @@ void Destroy(VkDevice device, VkRenderPass handle, const DeviceDispatch& dld) no
     dld.vkDestroyRenderPass(device, handle, nullptr);
 }
 
+void Destroy(VkDevice device, VkAccelerationStructureKHR handle,
+             const DeviceDispatch& dld) noexcept {
+    dld.vkDestroyAccelerationStructureKHR(device, handle, nullptr);
+}
+
 void Destroy(VkDevice device, VkSampler handle, const DeviceDispatch& dld) noexcept {
     dld.vkDestroySampler(device, handle, nullptr);
 }
@@ -455,8 +466,15 @@ std::vector<VkPhysicalDevice> Instance::EnumeratePhysicalDevices() const {
 }
 
 VkResult Instance::EnumeratePhysicalDevices(std::vector<VkPhysicalDevice>& devices) const {
+    u32 retry_slack{};
     const VkResult result = Enumerate(devices, [&](u32* count, VkPhysicalDevice* values) {
-        return dld->vkEnumeratePhysicalDevices(handle, count, values);
+        const VkResult status = dld->vkEnumeratePhysicalDevices(handle, count, values);
+        if (values && status == VK_INCOMPLETE) {
+            ++retry_slack;
+        } else if (!values && status == VK_SUCCESS && *count != 0) {
+            *count += (std::min)(retry_slack, (std::numeric_limits<u32>::max)() - *count);
+        }
+        return status;
     });
     if (result == VK_SUCCESS) {
         SortPhysicalDevices(devices, *dld);
@@ -780,6 +798,10 @@ Pipeline Device::CreateGraphicsPipeline(const VkGraphicsPipelineCreateInfo& ci, 
     auto const result = dld->vkCreateGraphicsPipelines(handle, cache, 1, &ci, nullptr, &object);
     if (result == VK_INCOMPLETE)
         return Pipeline(object, handle, *dld);
+    if (result != VK_SUCCESS) {
+        Common::CrashDiagnostics::RecordApiFailure("vkCreateGraphicsPipelines",
+                                                   string_VkResult(result), 0);
+    }
     Check(result);
     return Pipeline(object, handle, *dld);
 }
@@ -787,8 +809,45 @@ Pipeline Device::CreateGraphicsPipeline(const VkGraphicsPipelineCreateInfo& ci, 
 Pipeline Device::CreateComputePipeline(const VkComputePipelineCreateInfo& ci,
                                        VkPipelineCache cache) const {
     VkPipeline object;
-    Check(dld->vkCreateComputePipelines(handle, cache, 1, &ci, nullptr, &object));
+    const VkResult result = dld->vkCreateComputePipelines(handle, cache, 1, &ci, nullptr, &object);
+    if (result != VK_SUCCESS) {
+        Common::CrashDiagnostics::RecordApiFailure("vkCreateComputePipelines",
+                                                   string_VkResult(result), 0);
+    }
+    Check(result);
     return Pipeline(object, handle, *dld);
+}
+
+AccelerationStructure Device::CreateAccelerationStructureKHR(
+    const VkAccelerationStructureCreateInfoKHR& ci) const {
+    VkAccelerationStructureKHR object;
+    Check(dld->vkCreateAccelerationStructureKHR(handle, &ci, nullptr, &object));
+    return AccelerationStructure(object, handle, *dld);
+}
+
+VkAccelerationStructureBuildSizesInfoKHR Device::GetAccelerationStructureBuildSizesKHR(
+    const VkAccelerationStructureBuildGeometryInfoKHR& info,
+    const u32* primitive_counts) const noexcept {
+    VkAccelerationStructureBuildSizesInfoKHR sizes{
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+        .pNext = nullptr,
+        .accelerationStructureSize = 0,
+        .updateScratchSize = 0,
+        .buildScratchSize = 0,
+    };
+    dld->vkGetAccelerationStructureBuildSizesKHR(
+        handle, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, primitive_counts, &sizes);
+    return sizes;
+}
+
+VkDeviceAddress Device::GetAccelerationStructureDeviceAddressKHR(
+    VkAccelerationStructureKHR structure) const noexcept {
+    const VkAccelerationStructureDeviceAddressInfoKHR info{
+        .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
+        .pNext = nullptr,
+        .accelerationStructure = structure,
+    };
+    return dld->vkGetAccelerationStructureDeviceAddressKHR(handle, &info);
 }
 
 Sampler Device::CreateSampler(const VkSamplerCreateInfo& ci) const {
@@ -862,7 +921,12 @@ VkResult Device::CreateSwapchainKHR(const VkSwapchainCreateInfoKHR& ci,
 
 DeviceMemory Device::TryAllocateMemory(const VkMemoryAllocateInfo& ai) const noexcept {
     VkDeviceMemory memory;
-    if (dld->vkAllocateMemory(handle, &ai, nullptr, &memory) != VK_SUCCESS) {
+    const VkResult result = dld->vkAllocateMemory(handle, &ai, nullptr, &memory);
+    Common::CrashDiagnostics::RecordGpuAllocation(
+        "vkAllocateMemory", string_VkResult(result), ai.allocationSize);
+    if (result != VK_SUCCESS) {
+        Common::CrashDiagnostics::RecordApiFailure("vkAllocateMemory",
+                                                   string_VkResult(result), ai.allocationSize);
         return {};
     }
     return DeviceMemory(memory, handle, *dld);
@@ -870,7 +934,14 @@ DeviceMemory Device::TryAllocateMemory(const VkMemoryAllocateInfo& ai) const noe
 
 DeviceMemory Device::AllocateMemory(const VkMemoryAllocateInfo& ai) const {
     VkDeviceMemory memory;
-    Check(dld->vkAllocateMemory(handle, &ai, nullptr, &memory));
+    const VkResult result = dld->vkAllocateMemory(handle, &ai, nullptr, &memory);
+    Common::CrashDiagnostics::RecordGpuAllocation(
+        "vkAllocateMemory", string_VkResult(result), ai.allocationSize);
+    if (result != VK_SUCCESS) {
+        Common::CrashDiagnostics::RecordApiFailure("vkAllocateMemory",
+                                                   string_VkResult(result), ai.allocationSize);
+    }
+    Check(result);
     return DeviceMemory(memory, handle, *dld);
 }
 
@@ -1110,31 +1181,18 @@ u32 AvailableVersion(const InstanceDispatch& dld) noexcept {
     return version;
 }
 
-std::optional<std::vector<VkExtensionProperties>> EnumerateInstanceExtensionProperties(
-    const InstanceDispatch& dld) {
-    u32 num;
-    if (dld.vkEnumerateInstanceExtensionProperties(nullptr, &num, nullptr) != VK_SUCCESS) {
-        return std::nullopt;
-    }
-    std::vector<VkExtensionProperties> properties(num);
-    if (dld.vkEnumerateInstanceExtensionProperties(nullptr, &num, properties.data()) !=
-        VK_SUCCESS) {
-        return std::nullopt;
-    }
-    return properties;
+VkResult EnumerateInstanceExtensionProperties(const InstanceDispatch& dld,
+                                              std::vector<VkExtensionProperties>& properties) {
+    return Enumerate(properties, [&](u32* count, VkExtensionProperties* values) {
+        return dld.vkEnumerateInstanceExtensionProperties(nullptr, count, values);
+    });
 }
 
-std::optional<std::vector<VkLayerProperties>> EnumerateInstanceLayerProperties(
-    const InstanceDispatch& dld) {
-    u32 num;
-    if (dld.vkEnumerateInstanceLayerProperties(&num, nullptr) != VK_SUCCESS) {
-        return std::nullopt;
-    }
-    std::vector<VkLayerProperties> properties(num);
-    if (dld.vkEnumerateInstanceLayerProperties(&num, properties.data()) != VK_SUCCESS) {
-        return std::nullopt;
-    }
-    return properties;
+VkResult EnumerateInstanceLayerProperties(const InstanceDispatch& dld,
+                                          std::vector<VkLayerProperties>& properties) {
+    return Enumerate(properties, [&](u32* count, VkLayerProperties* values) {
+        return dld.vkEnumerateInstanceLayerProperties(count, values);
+    });
 }
 
 std::string GetDriverName(VkPhysicalDeviceDriverProperties driver) {

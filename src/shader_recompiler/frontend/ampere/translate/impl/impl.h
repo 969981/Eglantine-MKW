@@ -27,6 +27,7 @@ public:
     void UMOV(const Instruction& insn);
     void LDC(const Instruction& insn);
     void ULDC(const Instruction& insn);
+    void PIXLD(const Instruction& insn);
     void S2R(const Instruction& insn);
     void S2UR(const Instruction& insn);
     void CS2R(const Instruction& insn);
@@ -97,6 +98,7 @@ public:
     void LDG(const Instruction& insn);
     void STG(const Instruction& insn);
     void ATOMG(const Instruction& insn);
+    void ATOMG_CAS(const Instruction& insn);
     void RED(const Instruction& insn);
     void LDS_STS(const Instruction& insn);
     void ATOMS(const Instruction& insn);
@@ -130,6 +132,10 @@ public:
 
     void MOVM(const Instruction& insn);
     void HMMA(const Instruction& insn);
+    void OpenRayTraversal();
+    void StoreRayTraversal(const Instruction& insn);
+    void LoadRayTraversal(const Instruction& insn);
+    void RunRayTraversal(std::span<const Instruction> instructions, u32 index);
     void LDSM(const Instruction& insn);
 
     void SetActiveGuard(std::optional<IR::U1> guard) noexcept {
@@ -151,6 +157,19 @@ public:
     [[nodiscard]] IR::U1 UP(u32 pred4);
     void SetP(u32 idx, const IR::U1& value);
     void SetUP(u32 idx, const IR::U1& value);
+
+    [[nodiscard]] IR::U32 Reg(bool is_uniform, u32 reg) {
+        return is_uniform ? UR(reg) : R(reg);
+    }
+    void SetReg(bool is_uniform, u32 reg, const IR::U32& value) {
+        is_uniform ? UR(reg, value) : R(reg, value);
+    }
+    [[nodiscard]] IR::U1 Pred(bool is_uniform, u32 pred4) {
+        return is_uniform ? UP(pred4) : P(pred4);
+    }
+    void SetPred(bool is_uniform, u32 idx, const IR::U1& value) {
+        is_uniform ? SetUP(idx, value) : SetP(idx, value);
+    }
 
 private:
     [[nodiscard]] constexpr IR::Reg Gpr(u32 reg) const noexcept {
@@ -176,6 +195,7 @@ private:
     [[nodiscard]] IR::F64 D(u32 reg);
     void D(u32 reg, const IR::F64& value);
     [[nodiscard]] IR::F64 AluSourceF64(const Instruction& insn, u32 which);
+    [[nodiscard]] IR::FpControl MakeFpControl(u32 rnd_bits, bool ftz) const;
 
     struct HalfOperand {
         IR::U32 value;

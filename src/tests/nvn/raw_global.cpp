@@ -19,6 +19,7 @@
 
 #include "shader_recompiler/backend/bindings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/bindless_table.h"
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
 #include "shader_recompiler/frontend/ir/program.h"
@@ -225,6 +226,7 @@ bool ValidSpirv(std::span<const u32> words) {
 
 struct ModuleFacts {
     bool physical_storage_capability{};
+    bool directory_word{};
     u32 addressing_model{~0u};
     u32 convert_u_to_ptr{};
     u32 physical_pointer_types{};
@@ -235,6 +237,7 @@ ModuleFacts Scan(std::span<const u32> words) {
     constexpr u32 OpMemoryModel = 14;
     constexpr u32 OpCapability = 17;
     constexpr u32 OpTypePointer = 32;
+    constexpr u32 OpConstant = 43;
     constexpr u32 OpConvertUToPtr = 120;
     constexpr u32 CapabilityPhysicalStorageBufferAddresses = 5347;
     constexpr u32 StorageClassPhysicalStorageBuffer = 5349;
@@ -251,6 +254,9 @@ ModuleFacts Scan(std::span<const u32> words) {
             facts.physical_storage_capability = true;
         } else if (opcode == OpMemoryModel && count >= 2) {
             facts.addressing_model = words[i + 1];
+        } else if (opcode == OpConstant && count == 4 &&
+                   words[i + 3] == Shader::Profile::RAW_GLOBAL_DIRECTORY_OFFSET / 4) {
+            facts.directory_word = true;
         } else if (opcode == OpConvertUToPtr) {
             ++facts.convert_u_to_ptr;
         } else if (opcode == OpTypePointer && count >= 3 &&
@@ -416,6 +422,7 @@ TEST_CASE("NVN raw global memory: emission through PhysicalStorageBuffer64", "[n
         const ModuleFacts facts = Scan(words);
         CHECK_FALSE(facts.malformed);
         CHECK(facts.physical_storage_capability);
+        CHECK(facts.directory_word);
         CHECK(facts.addressing_model == 5348);
         CHECK(facts.convert_u_to_ptr >= 1);
         CHECK(facts.physical_pointer_types >= 1);
@@ -425,6 +432,7 @@ TEST_CASE("NVN raw global memory: emission through PhysicalStorageBuffer64", "[n
         const ModuleFacts facts = Scan(Emit(*translated, false));
         CHECK_FALSE(facts.malformed);
         CHECK_FALSE(facts.physical_storage_capability);
+        CHECK_FALSE(facts.directory_word);
         CHECK(facts.addressing_model == 0);
         CHECK(facts.convert_u_to_ptr == 0);
     }
@@ -435,6 +443,237 @@ TEST_CASE("NVN raw global memory: emission through PhysicalStorageBuffer64", "[n
         const std::vector<u32> without_flags = Emit(*off, false);
         CHECK(with_flags == without_flags);
         CHECK_FALSE(Scan(with_flags).physical_storage_capability);
+    }
+}
+
+TEST_CASE("NVN raw fragment reads search only after a private range miss",
+          "[nvn][shaders][raw_global]") {
+    namespace IR = Shader::IR;
+    Translated translated{};
+    IR::Block block{translated.pools.inst};
+    IR::IREmitter ir{block};
+    auto& program = translated.program;
+    program.stage = Shader::Stage::Fragment;
+    program.blocks = {&block};
+    program.post_order_blocks = {&block};
+    program.syntax_list = {{{.block = &block}, IR::AbstractSyntaxNode::Type::Block},
+                           {{}, IR::AbstractSyntaxNode::Type::Return}};
+    program.info.nvn_raw_global_memory = true;
+    program.info.raw_coverage = true;
+    const auto first = ir.LoadGlobal32(ir.Imm64(u64{0x1000}));
+    u32 expected = 0;
+    SECTION("one read needs no cache") {}
+    SECTION("all three load widths share the last hit") {
+        (void)ir.LoadGlobal64(ir.Imm64(u64{0x1008}));
+        (void)ir.LoadGlobal128(ir.Imm64(u64{0x1010}));
+        expected = 3;
+    }
+    SECTION("writes retain the shared translation helper") {
+        ir.WriteGlobal32(ir.Imm64(u64{0x1004}), first);
+    }
+    VertexEnvironment env{std::span<const u64>{}};
+    Shader::Optimization::CollectShaderInfoPass(env, program);
+    const auto words = Emit(translated, true);
+    REQUIRE_FALSE(Scan(words).malformed);
+    CHECK(ValidSpirv(words));
+    constexpr u32 OpFunction = 54;
+    constexpr u32 OpFunctionCall = 57;
+    constexpr u32 OpLabel = 248;
+    constexpr u32 OpBranchConditional = 250;
+    constexpr u32 InlineControl = 1;
+    u32 guarded_calls = 0;
+    bool inline_function = false;
+    u32 current_label = 0;
+    u32 miss_label = 0;
+    for (size_t i = 5; i < words.size(); i += words[i] >> 16) {
+        const u32 opcode = words[i] & 0xffff;
+        if (opcode == OpFunction) {
+            inline_function = words[i + 3] == InlineControl;
+            miss_label = 0;
+        } else if (opcode == OpLabel) {
+            current_label = words[i + 1];
+        } else if (inline_function && opcode == OpBranchConditional) {
+            miss_label = words[i + 3];
+        } else if (inline_function && opcode == OpFunctionCall) {
+            CHECK(current_label == miss_label);
+            ++guarded_calls;
+            inline_function = false;
+        }
+    }
+    CHECK(guarded_calls == expected);
+}
+
+TEST_CASE("NVN fragment tests run early when miss reports are the only writes",
+          "[nvn][shaders][raw_global]") {
+    namespace IR = Shader::IR;
+    Translated translated{};
+    IR::Block block{translated.pools.inst};
+    IR::IREmitter ir{block};
+    auto& program = translated.program;
+    program.stage = Shader::Stage::Fragment;
+    program.blocks = {&block};
+    program.post_order_blocks = {&block};
+    program.syntax_list = {{{.block = &block}, IR::AbstractSyntaxNode::Type::Block},
+                           {{}, IR::AbstractSyntaxNode::Type::Return}};
+    program.info.nvn_raw_global_memory = true;
+    program.info.raw_coverage = true;
+    const auto value = ir.LoadGlobal32(ir.Imm64(u64{0x1000}));
+    Shader::RuntimeInfo runtime_info;
+    runtime_info.previous_stage_stores.mask.set();
+    bool early = false;
+    SECTION("reads that can only report a miss") {
+        early = true;
+    }
+    SECTION("an alpha test that always passes") {
+        runtime_info.alpha_test_func = Shader::CompareFunction::Always;
+        early = true;
+    }
+    SECTION("no reporter leaves the choice to the driver") {
+        program.info.raw_coverage = false;
+    }
+    SECTION("a guest write") {
+        ir.WriteGlobal32(ir.Imm64(u64{0x1004}), value);
+    }
+    SECTION("a discard") {
+        ir.DemoteToHelperInvocation();
+    }
+    SECTION("a depth output") {
+        ir.SetFragDepth(ir.Imm32(0.5f));
+    }
+    SECTION("a sample mask output") {
+        ir.SetSampleMask(value);
+    }
+    SECTION("an alpha test") {
+        runtime_info.alpha_test_func = Shader::CompareFunction::Greater;
+    }
+    SECTION("alpha to coverage") {
+        runtime_info.alpha_to_coverage = true;
+    }
+    VertexEnvironment env{std::span<const u64>{}};
+    Shader::Optimization::CollectShaderInfoPass(env, program);
+    Shader::Profile profile = MakeReferenceProfile();
+    profile.support_descriptor_aliasing = true;
+    profile.support_raw_global_memory = true;
+    Shader::Backend::Bindings bindings;
+    const std::vector<u32> words =
+        Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, program, bindings);
+    REQUIRE_FALSE(Scan(words).malformed);
+    CHECK(ValidSpirv(words));
+    constexpr u32 OpExecutionMode = 16;
+    constexpr u32 EarlyFragmentTests = 9;
+    bool found = false;
+    for (size_t i = 5; i < words.size(); i += words[i] >> 16) {
+        found |= (words[i] & 0xffff) == OpExecutionMode && words[i + 2] == EarlyFragmentTests;
+    }
+    CHECK(found == early);
+}
+
+TEST_CASE("NVN raw global directory narrows sorted ranges and retains holes",
+          "[nvn][raw_global][raw_directory]") {
+    using Vulkan::Nvn::MakeRawGlobalDirectory;
+    using Vulkan::Nvn::RawGlobalRange;
+    std::vector<RawGlobalRange> entries;
+    for (u64 i = 0; i < 1024; ++i) {
+        const u64 gap = i >= 512 ? 0x400000 : 0;
+        entries.push_back({0x11'ffbe'3000 + i * 0x10000 + gap, 0x400000 + i * 0x20000, 0x3000});
+    }
+    entries.back().size = 0x100000;
+    SECTION("an offset table, masked addresses, empty buckets and a long final range") {}
+    SECTION("two widely separated groups with different bucket sizes") {
+        for (size_t i = 512; i < entries.size(); ++i) {
+            entries[i].guest = 0x7000'0000'0000'0000 + (i - 512) * 0x100000;
+        }
+    }
+    SECTION("the final range crosses into a half with no starting addresses") {
+        const u64 delta = 0x20'0000'0000 - (entries.back().guest + 0x80000);
+        for (auto& entry : entries) {
+            entry.guest += delta;
+        }
+    }
+    SECTION("small, unrepresentable and skewed tables keep the full search") {
+        CHECK(MakeRawGlobalDirectory(std::span{entries}.first(511)).Header() == 0);
+        entries.back().guest = 0x7fff'ffff'ffff'0000;
+        entries[entries.size() - 2].guest = 0x3fff'ffff'ffff'0000;
+        CHECK(MakeRawGlobalDirectory(entries).Header() == 0);
+        entries.resize(65536);
+        CHECK(MakeRawGlobalDirectory(entries).Header() == 0);
+        return;
+    }
+    SECTION("the final mapped byte may be the last address but may not wrap") {
+        const u64 delta = ~u64{0} - entries.back().guest - (entries.back().size - 1);
+        for (auto& entry : entries) {
+            entry.guest += delta;
+        }
+        REQUIRE(MakeRawGlobalDirectory(entries).Header() != 0);
+        ++entries.back().size;
+        CHECK(MakeRawGlobalDirectory(entries).Header() == 0);
+        return;
+    }
+    {
+        const auto directory = MakeRawGlobalDirectory(entries);
+        REQUIRE(directory.mask == 511);
+        REQUIRE(directory.SizeBytes() == 4096);
+        std::vector<u8> bytes(directory.SizeBytes() + 8, 0x5a);
+        directory.Write(entries, std::span{bytes}.first(directory.SizeBytes()));
+        CHECK(std::all_of(bytes.end() - 8, bytes.end(), [](u8 value) { return value == 0x5a; }));
+        Vulkan::Nvn::RawTableBuffer table;
+        table.count = static_cast<u32>(entries.size());
+        table.directory = directory.Header();
+        std::array<u8, 4096> bank{};
+        const auto word = [&] {
+            u32 header;
+            std::memcpy(&header, bank.data() + 0xf04, sizeof(header));
+            return header;
+        };
+        Vulkan::Nvn::WriteRawGlobalTable(&table, 0, bank);
+        const u32 header = word();
+        REQUIRE((header & 63) == directory.shifts[0]);
+        REQUIRE(((header >> 6) & 63) == directory.shifts[1]);
+        REQUIRE(((header >> 12) & 63) == directory.split_bit);
+        REQUIRE((header >> 18) == directory.mask);
+        Vulkan::Nvn::WriteRawGlobalTable(nullptr, 0, bank);
+        CHECK(word() == 0);
+        const auto translate = [&](u64 guest, size_t low, size_t high) -> u64 {
+            const auto it = std::upper_bound(
+                entries.begin() + low, entries.begin() + high, guest,
+                [](u64 address, const RawGlobalRange& range) { return address < range.guest; });
+            if (it == entries.begin()) {
+                return 0;
+            }
+            const auto& range = *(it - 1);
+            const u64 offset = guest - range.guest;
+            return offset < range.size ? range.device + offset : 0;
+        };
+        const auto check = [&](u64 guest) {
+            const u32 half = static_cast<u32>(guest >> ((header >> 12) & 63)) & 1;
+            const u32 shift = (header >> (6 * half)) & 63;
+            const u32 mask = header >> 18;
+            const u32 slot = half * (mask + 1) + (static_cast<u32>(guest >> shift) & mask);
+            u32 bounds;
+            std::memcpy(&bounds, bytes.data() + slot * sizeof(bounds), sizeof(bounds));
+            const u32 low = bounds & 0xffff;
+            const u32 high = bounds >> 16;
+            REQUIRE(low <= high);
+            REQUIRE(high <= entries.size());
+            REQUIRE(high - low <= entries.size() / 8);
+            CHECK(translate(guest, low, high) == translate(guest, 0, entries.size()));
+        };
+        for (const auto& entry : entries) {
+            check(entry.guest - 1);
+            check(entry.guest);
+            check(entry.guest + entry.size - 1);
+            check(entry.guest + entry.size);
+        }
+        check(0);
+        check(~u64{0});
+        check(entries.front().guest + (u64{directory.mask + 1} << directory.shifts[0]));
+        check(entries[511].guest + 0x200000);
+        check(entries.back().guest + 0x80000);
+        const u64 boundary =
+            ((entries.back().guest + entries.back().size - 1) >> directory.split_bit)
+            << directory.split_bit;
+        check(boundary - 1);
+        check(boundary);
     }
 }
 
@@ -574,6 +813,33 @@ TEST_CASE("NVN raw global memory: address range table", "[nvn]") {
         CHECK(address == 0);
         CHECK(ring == 0);
         CHECK(zero_except_header());
+    }
+    SECTION("raw global and mirror tables preserve both bindless pool bases") {
+        std::array<u8, 0x1000> bank{};
+        constexpr u32 texture_base = 0x380;
+        constexpr u32 sampler_base = 0x60;
+        std::memcpy(bank.data() + Shader::BINDLESS_DRIVER_TEXTURE_BASE, &texture_base, sizeof(u32));
+        std::memcpy(bank.data() + Shader::BINDLESS_DRIVER_SAMPLER_BASE, &sampler_base, sizeof(u32));
+        Vulkan::Nvn::RawTableBuffer table;
+        table.count = 7;
+        table.address = 0x1234'5678'9ABC'DEF0;
+        Vulkan::Nvn::RawTableBuffer mirrors;
+        mirrors.count = 3;
+        mirrors.address = 0x0BAD'F00D'0000'1000;
+        Vulkan::Nvn::WriteRawGlobalTable(&table, 0xFEDC'BA98'7654'3210, bank,
+                                         {&mirrors, 0x5000'0000, 0x5003'0000});
+        const auto word = [&](u32 offset) {
+            u32 value;
+            std::memcpy(&value, bank.data() + offset, sizeof(value));
+            return value;
+        };
+        CHECK(word(Shader::Profile::RAW_GLOBAL_TABLE_OFFSET) == table.count);
+        CHECK(word(Shader::BINDLESS_DRIVER_TEXTURE_BASE) == texture_base);
+        CHECK(word(Shader::BINDLESS_DRIVER_SAMPLER_BASE) == sampler_base);
+        Vulkan::Nvn::WriteRawGlobalTable(nullptr, 0, bank);
+        CHECK(word(Shader::Profile::RAW_GLOBAL_TABLE_OFFSET) == 0);
+        CHECK(word(Shader::BINDLESS_DRIVER_TEXTURE_BASE) == texture_base);
+        CHECK(word(Shader::BINDLESS_DRIVER_SAMPLER_BASE) == sampler_base);
     }
     SECTION("the read-only mirror table follows the ring: count 0xf18, address 0xf20, bounds "
             "0xf28/0xf30") {

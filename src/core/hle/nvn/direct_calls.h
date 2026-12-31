@@ -40,6 +40,7 @@ inline constexpr auto DirectCalls = std::to_array<std::string_view>({
     "nvnCommandBufferBindImagesDeferred",
     "nvnCommandBufferBindMultisampleState",
     "nvnCommandBufferBindPolygonState",
+    "nvnCommandBufferBindProgram",
     "nvnCommandBufferBindSeparateSampler",
     "nvnCommandBufferBindSeparateSamplers",
     "nvnCommandBufferBindSeparateSamplersDeferred",

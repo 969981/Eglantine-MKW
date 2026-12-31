@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "common/settings.h"
+#include "common/switches.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
@@ -289,6 +290,21 @@ spv::ExecutionMode ExecutionMode(TessSpacing spacing) {
     throw InvalidArgument("Tessellation spacing {}", spacing);
 }
 
+bool OnlyMissReportsWriteMemory(const Info& info) {
+    const auto is_written = [](const auto& desc) { return desc.is_written; };
+    return info.raw_coverage && info.uses_raw_global_memory && !info.stores_global_memory &&
+           std::ranges::none_of(info.storage_buffers_descriptors, is_written) &&
+           std::ranges::none_of(info.image_buffer_descriptors, is_written) &&
+           std::ranges::none_of(info.image_descriptors, is_written);
+}
+
+bool KeepsCoverageAndDepth(const Info& info, const RuntimeInfo& runtime_info) {
+    return !info.uses_demote_to_helper_invocation && !info.stores_frag_depth &&
+           !info.stores_sample_mask && !runtime_info.alpha_to_coverage &&
+           runtime_info.alpha_test_func.value_or(CompareFunction::Always) ==
+               CompareFunction::Always;
+}
+
 void DefineEntryPoint(const IR::Program& program, EmitContext& ctx, Id main) {
     const std::span interfaces(ctx.interfaces.data(), ctx.interfaces.size());
     spv::ExecutionModel execution_model{};
@@ -398,7 +414,9 @@ void DefineEntryPoint(const IR::Program& program, EmitContext& ctx, Id main) {
         if (program.info.stores_frag_depth) {
             ctx.AddExecutionMode(main, spv::ExecutionMode::DepthReplacing);
         }
-        if (ctx.runtime_info.force_early_z) {
+        if (ctx.runtime_info.force_early_z ||
+            (OnlyMissReportsWriteMemory(program.info) &&
+             KeepsCoverageAndDepth(program.info, ctx.runtime_info))) {
             ctx.AddExecutionMode(main, spv::ExecutionMode::EarlyFragmentTests);
         }
         if (ctx.profile.support_shader_quad_control && program.info.uses_quad_shuffles) {
@@ -517,7 +535,7 @@ void SetupCapabilities(const Profile& profile, const Info& info, EmitContext& ct
         }
     }
     if (info.loads[IR::Attribute::BaseInstance] || info.loads[IR::Attribute::BaseVertex] ||
-        info.loads[IR::Attribute::DrawID] ||
+        (info.loads[IR::Attribute::DrawID] && !ctx.runtime_info.mesh_as_compute) ||
         (!profile.support_vertex_instance_id &&
          (info.loads[IR::Attribute::InstanceId] || info.loads[IR::Attribute::VertexId]))) {
         ctx.AddExtension("SPV_KHR_shader_draw_parameters");
@@ -676,9 +694,11 @@ std::optional<EmitError> EmitSPIRVImpl(const Profile& profile, const RuntimeInfo
     Bindings next_bindings = bindings;
     EmitContext ctx{profile, runtime_info, program, next_bindings};
     DefineSoftwareMatrixFunctions(ctx, program);
+    DefineRayTraversal(ctx, program);
     if (ctx.error) {
         return std::move(ctx.error);
     }
+    DefineIsbeStoreU16(ctx, program);
     const Id main{DefineMain(ctx, program)};
     if (ctx.error) {
         return std::move(ctx.error);
@@ -697,6 +717,9 @@ std::optional<EmitError> EmitSPIRVImpl(const Profile& profile, const RuntimeInfo
     if (!PatchMeshInstructions(next_code, ctx)) {
         return EmitError{EmitError::Kind::Logic, "Mesh instruction markers not found"};
     }
+    if (ctx.ray_traversal) {
+        PatchRayTraversal(next_code, *ctx.ray_traversal);
+    }
     if (ctx.cooperative_hmma) {
         PatchCooperativeHmma(next_code, *ctx.cooperative_hmma);
     }
@@ -708,7 +731,7 @@ std::optional<EmitError> EmitSPIRVImpl(const Profile& profile, const RuntimeInfo
 }
 
 bool MeshGlobalLoadOutputParametersEnabled() {
-    static const char* const value = std::getenv("EDEN_NX2_GLOBAL_LOAD_OUT_PARAM");
+    static const char* const value = Common::Switch::Get("EDEN_NX2_GLOBAL_LOAD_OUT_PARAM");
     return value && std::string_view{value} == "1";
 }
 

@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 
 #include "common/assert.h"
 #include "video_core/compatible_formats.h"
@@ -17,6 +18,15 @@
 
 namespace VideoCommon {
 
+namespace {
+
+u64 NextImageViewSerial() noexcept {
+    static std::atomic<u64> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+}
+
 ImageViewBase::ImageViewBase(const ImageViewInfo& info, const ImageInfo& image_info,
                              ImageId image_id_, GPUVAddr addr)
     : image_id{image_id_}, gpu_addr{addr}, format{info.format}, type{info.type}, range{info.range},
@@ -24,7 +34,8 @@ ImageViewBase::ImageViewBase(const ImageViewInfo& info, const ImageInfo& image_i
           .width = (std::max)(image_info.size.width >> range.base.level, 1u),
           .height = (std::max)(image_info.size.height >> range.base.level, 1u),
           .depth = (std::max)(image_info.size.depth >> range.base.level, 1u),
-      } {
+      },
+      serial{NextImageViewSerial()} {
     if (info.render_size.width != 0 || info.render_size.height != 0) {
         ASSERT(info.IsRenderTarget() && info.render_size.width != 0 && info.render_size.height != 0);
         ASSERT(info.render_size.width <= size.width && info.render_size.height <= size.height);
@@ -51,11 +62,12 @@ ImageViewBase::ImageViewBase(const ImageInfo& info, const ImageViewInfo& view_in
           .width = info.size.width,
           .height = 1,
           .depth = 1,
-      } {
+      },
+      serial{NextImageViewSerial()} {
     ASSERT_MSG(view_info.type == ImageViewType::Buffer, "Expected texture buffer");
 }
 
-ImageViewBase::ImageViewBase(const NullImageViewParams&) : image_id{NULL_IMAGE_ID} {}
+ImageViewBase::ImageViewBase(const NullImageViewParams&) : image_id{NULL_IMAGE_ID}, serial{NextImageViewSerial()} {}
 
 bool ImageViewBase::SupportsAnisotropy() const noexcept {
     const bool has_mips = range.extent.levels > 1;

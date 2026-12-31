@@ -32,6 +32,7 @@ add_library(video_core STATIC
     buffer_cache/buffer_cache_base.h
     buffer_cache/buffer_cache.cpp
     buffer_cache/buffer_cache.h
+    buffer_cache/command_arena.h
     buffer_cache/download_coalesce.h
     buffer_cache/memory_tracker_base.h
     buffer_cache/usage_tracker.h
@@ -43,12 +44,8 @@ add_library(video_core STATIC
     cdma_pusher.h
     compatible_formats.cpp
     compatible_formats.h
-    control/channel_state.cpp
-    control/channel_state.h
-    control/channel_state_cache.cpp
-    control/channel_state_cache.h
-    control/scheduler.cpp
-    control/scheduler.h
+    control.cpp
+    control.h
     delayed_destruction_ring.h
     dirty_flags.cpp
     dirty_flags.h
@@ -73,6 +70,7 @@ add_library(video_core STATIC
     engines/maxwell_3d.h
     engines/maxwell_dma.cpp
     engines/maxwell_dma.h
+    engines/maxwell_dma_copy.h
     engines/puller.cpp
     engines/puller.h
     framebuffer_config.cpp
@@ -81,14 +79,9 @@ add_library(video_core STATIC
     fsr.h
     game_dlss_status.cpp
     game_dlss_status.h
-    host1x/codecs/decoder.cpp
-    host1x/codecs/decoder.h
-    host1x/codecs/h264.cpp
-    host1x/codecs/h264.h
-    host1x/codecs/vp8.cpp
-    host1x/codecs/vp8.h
-    host1x/codecs/vp9.cpp
-    host1x/codecs/vp9.h
+    host1x/codecs.cpp
+    host1x/codecs.h
+    host1x/nvdec.lisp
     host1x/codec_types.h
     host1x/ffmpeg.cpp
     host1x/ffmpeg.h
@@ -122,12 +115,16 @@ add_library(video_core STATIC
     pathdiff.h
     shader_log.cpp
     shader_log.h
+    spirv_inline_control.cpp
+    spirv_inline_control.h
     shader_log_title.h
     sampler_overrides.h
     pipeline_cache_files.h
     buffer_cache/raw_coverage.h
     buffer_cache/raw_global_table.h
     gpu_timestamp.h
+    front_qmd.h
+    front_sleep.h
     gpu_split.cpp
     gpu_split.h
     gpu_thread.cpp
@@ -136,16 +133,16 @@ add_library(video_core STATIC
     invalidation_accumulator.h
     memory_manager.cpp
     memory_manager.h
+    mme_dma.h
     nvn/gpu_contents.cpp
     nvn/gpu_contents.h
     nvn/guest_layouts.h
     nvn/guest_memory.h
-    nvn/nvn_enums.inc
     nvn/nvn_functions.inc
-    nvn/nvn_signatures.inc
     nvn/nvn_types.h
     nvn/queue_sync.cpp
     nvn/queue_sync.h
+    nvn/acceleration_structure.h
     nvn/record.h
     nvn/recorder.cpp
     nvn/recorder.h
@@ -171,16 +168,22 @@ add_library(video_core STATIC
     nvn/shader/nvn_program_map.h
     page_filter.h
     pending_cpu_writes.h
+    clean_inval_table.h
     native_qmd.h
+    nx2_drain_check.h
     native_tensor_programs.h
     native_query_trace.h
     nvn_draw_probe.cpp
     nvn_draw_probe.h
+    nx2.cpp
     nx2.h
     nx2_debug_control.cpp
     nx2_debug_control.h
     nx2_fast_draw.cpp
     nx2_fast_draw.h
+    nx2_render_follower.h
+    nx2_render_view.cpp
+    nx2_render_view.h
     nx2_resource_trace.cpp
     nx2_resource_trace.h
     nx2_diag.h
@@ -200,18 +203,15 @@ add_library(video_core STATIC
     query_cache/query_cache_base.h
     query_cache/query_cache.h
     query_cache/query_stream.h
+    query_cache/stable_slots.h
     query_cache/types.h
     query_cache.h
+    rasterizer_interface.cpp
     rasterizer_interface.h
     renderer_base.cpp
     savestate_channel.cpp
     savestate_channel.h
     renderer_base.h
-
-    renderer_null/null_rasterizer.cpp
-    renderer_null/null_rasterizer.h
-    renderer_null/renderer_null.cpp
-    renderer_null/renderer_null.h
 
     renderer_vulkan/present/anti_alias_pass.h
     renderer_vulkan/present/filters.cpp
@@ -265,12 +265,9 @@ add_library(video_core STATIC
     renderer_vulkan/nvn/nvn_binding_repeats.h
     renderer_vulkan/nvn/nvn_command_stream.cpp
     renderer_vulkan/nvn/nvn_command_stream.h
-    renderer_vulkan/nvn/nvn_compute.cpp
     renderer_vulkan/nvn/nvn_condition_lookahead.h
     renderer_vulkan/nvn/nvn_condition_prefetch.h
-    renderer_vulkan/nvn/nvn_context.cpp
     renderer_vulkan/nvn/nvn_context.h
-    renderer_vulkan/nvn/nvn_costsplit.cpp
     renderer_vulkan/nvn/nvn_costsplit.h
     renderer_vulkan/nvn/nvn_counters.cpp
     renderer_vulkan/nvn/nvn_counters.h
@@ -278,27 +275,13 @@ add_library(video_core STATIC
     renderer_vulkan/nvn/nvn_debug_capture.cpp
     renderer_vulkan/nvn/nvn_debug_capture.h
     renderer_vulkan/nvn/nvn_debug_read.h
-    renderer_vulkan/nvn/nvn_debug_requests.cpp
     renderer_vulkan/nvn/nvn_debug.h
     renderer_vulkan/nvn/nvn_diag_textures.cpp
     renderer_vulkan/nvn/nvn_diag_textures.h
-    renderer_vulkan/nvn/nvn_draw.cpp
     renderer_vulkan/nvn/nvn_draw.h
-    renderer_vulkan/nvn/nvn_draw_clear.cpp
-    renderer_vulkan/nvn/nvn_draw_capture.cpp
-    renderer_vulkan/nvn/nvn_draw_debug.cpp
-    renderer_vulkan/nvn/nvn_draw_probe.cpp
-    renderer_vulkan/nvn/nvn_bindless.cpp
-    renderer_vulkan/nvn/nvn_draw_descriptors.cpp
-    renderer_vulkan/nvn/nvn_draw_indirect.cpp
-    renderer_vulkan/nvn/nvn_draw_log.cpp
-    renderer_vulkan/nvn/nvn_draw_mesh.cpp
     renderer_vulkan/nvn/nvn_draw_plan.h
     renderer_vulkan/nvn/nvn_pipeline_backlog.h
-    renderer_vulkan/nvn/nvn_draw_resources.cpp
     renderer_vulkan/nvn/nvn_draw_resources.h
-    renderer_vulkan/nvn/nvn_draw_shadow.cpp
-    renderer_vulkan/nvn/nvn_exec.cpp
     renderer_vulkan/nvn/nvn_features.h
     renderer_vulkan/nvn/nvn_format.cpp
     renderer_vulkan/nvn/nvn_format.h
@@ -320,11 +303,12 @@ add_library(video_core STATIC
     renderer_vulkan/nvn/nvn_line_guard.h
     renderer_vulkan/nvn/nvn_mesh_indirect.cpp
     renderer_vulkan/nvn/nvn_mesh_indirect.h
+    renderer_vulkan/nvn/nvn_acceleration.cpp
+    renderer_vulkan/nvn/nvn_acceleration.h
     renderer_vulkan/nvn/nvn_quad_indirect.cpp
     renderer_vulkan/nvn/nvn_quad_indirect.h
     renderer_vulkan/nvn/nvn_pass_segments.h
     renderer_vulkan/nvn/nvn_pass_state.h
-    renderer_vulkan/nvn/nvn_pathdiff.cpp
     renderer_vulkan/nvn/nvn_pending_write_index.h
     renderer_vulkan/nvn/nvn_pipeline_cache.cpp
     renderer_vulkan/nvn/nvn_pipeline_cache.h
@@ -351,36 +335,26 @@ add_library(video_core STATIC
     renderer_vulkan/nvn/nvn_pipeline_state.h
     renderer_vulkan/nvn/nvn_pipeline_vk.cpp
     ${NVN_TRANSLATION_EPOCH_SOURCE}
-    renderer_vulkan/nvn/nvn_pool_mirror.cpp
     renderer_vulkan/nvn/nvn_pool_mirror.h
     renderer_vulkan/nvn/nvn_present_chain.cpp
     renderer_vulkan/nvn/nvn_present_chain.h
-    renderer_vulkan/nvn/nvn_rescale.cpp
     renderer_vulkan/nvn/nvn_rescale.h
-    renderer_vulkan/nvn/nvn_resources.cpp
     renderer_vulkan/nvn/nvn_sampler_aniso.h
-    renderer_vulkan/nvn/nvn_save_state.cpp
     renderer_vulkan/nvn/nvn_screenshot.cpp
     renderer_vulkan/nvn/nvn_screenshot.h
     renderer_vulkan/nvn/nvn_settings_notice.h
-    renderer_vulkan/nvn/nvn_sparse.cpp
     renderer_vulkan/nvn/nvn_sparse.h
-    renderer_vulkan/nvn/nvn_sparse_layout.cpp
     renderer_vulkan/nvn/nvn_sparse_layout.h
-    renderer_vulkan/nvn/nvn_storage.cpp
     renderer_vulkan/nvn/nvn_texture_layout.cpp
     renderer_vulkan/nvn/nvn_target_history.h
     renderer_vulkan/nvn/nvn_texture_layout.h
     renderer_vulkan/nvn/nvn_fault_ranges.h
-    renderer_vulkan/nvn/nvn_uniform_snapshot.cpp
     renderer_vulkan/nvn/nvn_uniform_snapshot.h
     renderer_vulkan/nvn/nvn_untile_gpu.cpp
     renderer_vulkan/nvn/nvn_untile_gpu.h
-    renderer_vulkan/nvn/nvn_upload.cpp
     renderer_vulkan/nvn/nvn_upload.h
     renderer_vulkan/nvn/nvn_camera_motion.cpp
     renderer_vulkan/nvn/nvn_camera_motion.h
-    renderer_vulkan/nvn/nvn_upscale.cpp
     renderer_vulkan/nvn/nvn_vertex_stage.h
     renderer_vulkan/nvn/nvn_vertex_stage_gpu.cpp
     renderer_vulkan/nvn/nvn_vertex_stage_gpu.h
@@ -401,6 +375,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_bindless_table.h
     renderer_vulkan/vk_blit_screen.cpp
     renderer_vulkan/vk_blit_screen.h
+    renderer_vulkan/vk_buffer_arena.cpp
+    renderer_vulkan/vk_buffer_arena.h
     renderer_vulkan/vk_buffer_cache_base.cpp
     renderer_vulkan/vk_buffer_cache.cpp
     renderer_vulkan/vk_buffer_cache.h
@@ -450,6 +426,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_rasterizer.h
     renderer_vulkan/vk_render_pass_cache.cpp
     renderer_vulkan/vk_render_pass_cache.h
+    renderer_vulkan/vk_render_view.cpp
+    renderer_vulkan/vk_render_view.h
     renderer_vulkan/vk_resource_pool.cpp
     renderer_vulkan/vk_resource_pool.h
     renderer_vulkan/vk_gpu_pass_timer.cpp
@@ -460,10 +438,12 @@ add_library(video_core STATIC
     renderer_vulkan/fragment_barrier_state.h
     renderer_vulkan/vk_shader_util.cpp
     renderer_vulkan/vk_shader_util.h
+    renderer_vulkan/vk_staging_buffer_entries.h
     renderer_vulkan/vk_staging_buffer_pool.cpp
     renderer_vulkan/vk_staging_buffer_pool.h
     renderer_vulkan/vk_state_tracker.cpp
     renderer_vulkan/vk_state_tracker.h
+    renderer_vulkan/vk_stream_ring.h
     renderer_vulkan/vk_swapchain.cpp
     renderer_vulkan/vk_swapchain_legacy.cpp
     renderer_vulkan/vk_swapchain_present.cpp
@@ -472,6 +452,7 @@ add_library(video_core STATIC
     renderer_vulkan/vk_texture_cache.h
     renderer_vulkan/vk_texture_cache_base.cpp
     renderer_vulkan/vk_turbo_mode.cpp
+    renderer_vulkan/vertex_bind_tracker.h
     renderer_vulkan/vk_turbo_mode.h
     renderer_vulkan/vk_update_descriptor.cpp
     renderer_vulkan/vk_update_descriptor.h
@@ -552,6 +533,8 @@ add_library(video_core STATIC
     textures/astc.cpp
     textures/bcn.cpp
     textures/bcn.h
+    textures/texfmt.lisp
+    textures/xspe_texfmt.h
     textures/decoders.cpp
     textures/decoders.h
     textures/texture.cpp
@@ -567,10 +550,14 @@ add_library(video_core STATIC
 
 if (ENABLE_LSFG)
     target_sources(video_core PRIVATE
+        frame_gen/apex_nr.cpp
+        frame_gen/apex_nr.h
         frame_gen/lossless_dll.cpp
         frame_gen/lossless_dll.h
         frame_gen/lsfg_translate.cpp
         frame_gen/lsfg_translate.h
+        renderer_vulkan/present/apex_nr_frame_gen.cpp
+        renderer_vulkan/present/apex_nr_frame_gen.h
         renderer_vulkan/present/frame_gen.cpp
         renderer_vulkan/present/frame_gen.h
         renderer_vulkan/present/fsr3_frame_gen.cpp
@@ -611,6 +598,7 @@ if (ENABLE_RESHADE)
             ${BUNDLED_FX_DIR} ${BUNDLED_FX_HEADER}
         DEPENDS ${BUNDLED_FX_FILES}
             ${CMAKE_CURRENT_SOURCE_DIR}/post_processing/GenerateBundledEffects.cmake
+        DEPENDS_EXPLICIT_ONLY
     )
 
     set(BUNDLED_PRESET_DIR ${CMAKE_SOURCE_DIR}/dist/post_presets)
@@ -624,6 +612,7 @@ if (ENABLE_RESHADE)
             ${BUNDLED_PRESET_DIR} ${BUNDLED_PRESET_HEADER}
         DEPENDS ${BUNDLED_PRESET_FILES}
             ${CMAKE_CURRENT_SOURCE_DIR}/post_processing/GenerateBundledPresets.cmake
+        DEPENDS_EXPLICIT_ONLY
     )
 
     target_sources(video_core PRIVATE
@@ -645,71 +634,21 @@ if (ENABLE_RESHADE)
     target_compile_definitions(video_core PUBLIC HAS_RESHADE)
 endif()
 
-if (ENABLE_OPENGL)
-    target_sources(video_core PRIVATE
-        renderer_opengl/present/filters.cpp
-        renderer_opengl/present/filters.h
-        renderer_opengl/present/fsr.cpp
-        renderer_opengl/present/fsr.h
-        renderer_opengl/present/fxaa.cpp
-        renderer_opengl/present/fxaa.h
-        renderer_opengl/present/layer.cpp
-        renderer_opengl/present/layer.h
-        renderer_opengl/present/present_uniforms.h
-        renderer_opengl/present/smaa.cpp
-        renderer_opengl/present/smaa.h
-        renderer_opengl/present/util.h
-        renderer_opengl/present/window_adapt_pass.cpp
-        renderer_opengl/present/window_adapt_pass.h
-        renderer_opengl/blit_image.cpp
-        renderer_opengl/blit_image.h
-        renderer_opengl/gl_blit_screen.cpp
-        renderer_opengl/gl_blit_screen.h
-        renderer_opengl/gl_buffer_cache_base.cpp
-        renderer_opengl/gl_buffer_cache.cpp
-        renderer_opengl/gl_buffer_cache.h
-        renderer_opengl/gl_compute_pipeline.cpp
-        renderer_opengl/gl_compute_pipeline.h
-        renderer_opengl/gl_device.cpp
-        renderer_opengl/gl_device.h
-        renderer_opengl/gl_fence_manager.cpp
-        renderer_opengl/gl_fence_manager.h
-        renderer_opengl/gl_graphics_pipeline.cpp
-        renderer_opengl/gl_graphics_pipeline.h
-        renderer_opengl/gl_rasterizer.cpp
-        renderer_opengl/gl_rasterizer.h
-        renderer_opengl/gl_resource_manager.cpp
-        renderer_opengl/gl_resource_manager.h
-        renderer_opengl/gl_shader_cache.cpp
-        renderer_opengl/gl_shader_cache.h
-        renderer_opengl/gl_shader_manager.cpp
-        renderer_opengl/gl_shader_manager.h
-        renderer_opengl/gl_shader_context.h
-        renderer_opengl/gl_shader_util.cpp
-        renderer_opengl/gl_shader_util.h
-        renderer_opengl/gl_state_tracker.cpp
-        renderer_opengl/gl_state_tracker.h
-        renderer_opengl/gl_staging_buffer_pool.cpp
-        renderer_opengl/gl_staging_buffer_pool.h
-        renderer_opengl/gl_texture_cache.cpp
-        renderer_opengl/gl_texture_cache.h
-        renderer_opengl/gl_texture_cache_base.cpp
-        renderer_opengl/gl_query_cache.cpp
-        renderer_opengl/gl_query_cache.h
-        renderer_opengl/maxwell_to_gl.h
-        renderer_opengl/renderer_opengl.cpp
-        renderer_opengl/renderer_opengl.h
-        renderer_opengl/util_shaders.cpp
-        renderer_opengl/util_shaders.h
-    )
-endif()
-
 target_link_libraries(video_core PUBLIC common core)
 target_link_libraries(video_core PRIVATE zstd::zstd ZLIB::ZLIB)
-target_link_libraries(video_core PUBLIC shader_recompiler stb bc_decoder gpu_logging)
-if (ENABLE_OPENGL)
-    target_link_libraries(video_core PUBLIC glad)
-endif()
+target_link_libraries(video_core PUBLIC shader_recompiler stb gpu_logging)
+
+add_library(xspe_engines STATIC
+    "${DECLARATIVE_GENERATED_DIR}/audio_core/renderer/dsp/xspe_dsp.c"
+    "${DECLARATIVE_GENERATED_DIR}/video_core/textures/xspe_texfmt.c"
+    "${DECLARATIVE_GENERATED_DIR}/video_core/host1x/xspe_nvdec.c")
+set_target_properties(xspe_engines PROPERTIES C_STANDARD 11)
+target_include_directories(xspe_engines PRIVATE
+    "${xspe_SOURCE_DIR}/tools/ctil/resolute/common"
+    "${xspe_SOURCE_DIR}/tools/btil/src")
+target_compile_options(xspe_engines PRIVATE $<$<COMPILE_LANGUAGE:C>:$<IF:$<C_COMPILER_ID:MSVC>,/w,-w>>)
+target_link_libraries(xspe_engines PRIVATE common)
+target_link_libraries(video_core PRIVATE xspe_engines)
 
 if (YUZU_USE_EXTERNAL_FFMPEG)
     add_dependencies(video_core ffmpeg-build)
@@ -725,7 +664,7 @@ target_include_directories(video_core PRIVATE ${HOST_SHADERS_INCLUDE})
 
 target_link_libraries(video_core PRIVATE sirit::sirit)
 
-target_link_libraries(video_core PUBLIC Vulkan::Headers Vulkan::UtilityHeaders GPUOpen::VulkanMemoryAllocator)
+target_link_libraries(video_core PUBLIC GPUOpen::VulkanMemoryAllocator)
 
 if (ENABLE_NSIGHT_AFTERMATH)
     if (NOT DEFINED ENV{NSIGHT_AFTERMATH_SDK})
@@ -755,10 +694,7 @@ else()
     target_compile_options(video_core PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-sign-conversion>)
 
     set_property(SOURCE
-        host1x/codecs/decoder.cpp
-        host1x/codecs/h264.cpp
-        host1x/codecs/vp8.cpp
-        host1x/codecs/vp9.cpp
+        host1x/codecs.cpp
         host1x/ffmpeg.cpp
         host1x/control.cpp
         host1x/gpu_device_memory_manager.cpp
@@ -779,10 +715,6 @@ else()
 
     set_source_files_properties(macro/macro_jit_x64.cpp PROPERTIES COMPILE_OPTIONS "-Wno-conversion;-Wno-shadow")
 
-endif()
-
-if (ENABLE_OPENGL)
-    target_compile_definitions(video_core PUBLIC HAS_OPENGL)
 endif()
 
 if (ARCHITECTURE_x86_64)
@@ -816,11 +748,58 @@ if (ENABLE_NVIDIA_DLSS)
         vulkan_common/streamline.cpp
         vulkan_common/streamline.h
         vulkan_common/streamline_api.h
+        vulkan_common/streamline_log.h
     )
     target_include_directories(video_core PRIVATE "${STREAMLINE_INCLUDE_DIR}")
     target_link_libraries(video_core PRIVATE version wintrust crypt32)
     target_compile_definitions(video_core PUBLIC EGLANTINE_STREAMLINE)
     message(STATUS "NVIDIA DLSS through Streamline: ${STREAMLINE_INCLUDE_DIR}")
+endif()
+
+set(nvn_context_sources
+    renderer_vulkan/nvn/nvn_bindless.cpp
+    renderer_vulkan/nvn/nvn_compute.cpp
+    renderer_vulkan/nvn/nvn_context.cpp
+    renderer_vulkan/nvn/nvn_costsplit.cpp
+    renderer_vulkan/nvn/nvn_debug_requests.cpp
+    renderer_vulkan/nvn/nvn_draw.cpp
+    renderer_vulkan/nvn/nvn_draw_capture.cpp
+    renderer_vulkan/nvn/nvn_draw_clear.cpp
+    renderer_vulkan/nvn/nvn_draw_debug.cpp
+    renderer_vulkan/nvn/nvn_draw_descriptors.cpp
+    renderer_vulkan/nvn/nvn_draw_indirect.cpp
+    renderer_vulkan/nvn/nvn_draw_log.cpp
+    renderer_vulkan/nvn/nvn_draw_mesh.cpp
+    renderer_vulkan/nvn/nvn_draw_probe.cpp
+    renderer_vulkan/nvn/nvn_draw_resources.cpp
+    renderer_vulkan/nvn/nvn_draw_shadow.cpp
+    renderer_vulkan/nvn/nvn_exec.cpp
+    renderer_vulkan/nvn/nvn_pathdiff.cpp
+    renderer_vulkan/nvn/nvn_pool_mirror.cpp
+    renderer_vulkan/nvn/nvn_rescale.cpp
+    renderer_vulkan/nvn/nvn_resources.cpp
+    renderer_vulkan/nvn/nvn_save_state.cpp
+    renderer_vulkan/nvn/nvn_sparse.cpp
+    renderer_vulkan/nvn/nvn_sparse_layout.cpp
+    renderer_vulkan/nvn/nvn_storage.cpp
+    renderer_vulkan/nvn/nvn_uniform_snapshot.cpp
+    renderer_vulkan/nvn/nvn_upload.cpp
+    renderer_vulkan/nvn/nvn_upscale.cpp
+)
+
+if (EMULATOR_PRECOMPILE_HEADERS)
+    add_library(video_core_nvn OBJECT ${nvn_context_sources})
+    get_target_property(video_dependencies video_core MANUALLY_ADDED_DEPENDENCIES)
+    add_dependencies(video_core_nvn ${video_dependencies})
+    foreach(property IN ITEMS COMPILE_DEFINITIONS COMPILE_OPTIONS INCLUDE_DIRECTORIES)
+        set_property(TARGET video_core_nvn PROPERTY ${property}
+            "$<TARGET_PROPERTY:video_core,${property}>")
+    endforeach()
+    target_include_directories(video_core_nvn SYSTEM PRIVATE
+        "$<TARGET_PROPERTY:video_core,SYSTEM_INCLUDE_DIRECTORIES>")
+    target_sources(video_core PRIVATE $<TARGET_OBJECTS:video_core_nvn>)
+else()
+    target_sources(video_core PRIVATE ${nvn_context_sources})
 endif()
 
 create_target_directory_groups(video_core)

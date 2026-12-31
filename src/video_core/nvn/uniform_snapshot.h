@@ -80,6 +80,7 @@ inline constexpr u64 UNIFORM_SNAPSHOT_UNWATCHED_PRESENTS = 48;
 inline constexpr u64 UNIFORM_SNAPSHOT_PROBE_SLOTS = 64;
 
 struct UniformSnapshotCpuPages {
+    std::vector<u64> tracked_pools;
     Common::unordered_map<u64, UniformSnapshotPageState> written;
     std::array<std::vector<u64>, UNIFORM_SNAPSHOT_PROBE_SLOTS> probes;
     std::vector<u64> rearm;

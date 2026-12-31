@@ -75,6 +75,7 @@
 #include "common/host_memory.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/switches.h"
 
 #if defined(__ANDROID__) && __ANDROID_API__ < 30
 #include <sys/syscall.h>
@@ -149,7 +150,9 @@ static void ForEachBackingView(size_t offset, size_t length, F&& fn) {
 
 class HostMemory::Impl {
 public:
-    explicit Impl(size_t backing_size_, size_t virtual_size_)
+    static constexpr u32 guard_bits = 0;
+
+    explicit Impl(size_t backing_size_, size_t virtual_size_, u32)
         : backing_size{backing_size_}
         , virtual_size{virtual_size_}
         , process{GetCurrentProcess()}
@@ -321,7 +324,8 @@ private:
                 LOG_CRITICAL(HW_Memory, "Failed to free backing memory");
             }
         }
-        if (!CloseHandle(backing_handle)) {
+        if (const HANDLE handle = std::exchange(backing_handle, nullptr);
+            handle && !CloseHandle(handle)) {
             LOG_CRITICAL(HW_Memory, "Failed to free backing memory file handle");
         }
     }
@@ -540,12 +544,17 @@ static int shm_open_anon(int flags, mode_t mode) {
 
 class HostMemory::Impl {
 public:
-    explicit Impl(size_t backing_size_, size_t virtual_size_)
+    explicit Impl(size_t backing_size_, size_t virtual_size_, u32 guard_bits_)
         : backing_size{backing_size_}
         , virtual_size{virtual_size_}
+        , guard_bits{guard_bits_}
     {}
 
 #ifdef __linux__
+    [[nodiscard]] int BackingFd() const noexcept {
+        return fd;
+    }
+
     bool PunchHole(size_t offset, size_t length) {
         return fd >= 0 &&
                fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(offset),
@@ -582,6 +591,8 @@ public:
         if (fd >= 0) {
             unlink(template_path);
         }
+#elif defined(__linux__) && defined(MFD_ALLOW_SEALING)
+        fd = memfd_create("HostMemory", MFD_ALLOW_SEALING);
 #else
         fd = memfd_create("HostMemory", 0);
 #endif
@@ -596,6 +607,11 @@ public:
                 LOG_WARNING(Common_Memory, "ftruncate: {} (likely out-of-emory)", strerror(errno));
                 use_anon = true;
             }
+#if defined(__linux__) && defined(F_ADD_SEALS) && defined(F_SEAL_SHRINK)
+            if (!use_anon && fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
+                LOG_DEBUG(Common_Memory, "F_SEAL_SHRINK: {}", strerror(errno));
+            }
+#endif
         }
         if (use_anon) {
             LOG_WARNING(Common_Memory, "Using private mappings instead of shared ones");
@@ -612,7 +628,12 @@ public:
             return false;
         }
 
-        virtual_base = virtual_map_base = static_cast<u8*>(ChooseVirtualBase(virtual_size));
+        virtual_base = virtual_map_base = static_cast<u8*>(ReserveGuarded());
+        if (virtual_base == MAP_FAILED) {
+            guard_bits = 0;
+            virtual_base = virtual_map_base =
+                static_cast<u8*>(ChooseVirtualBase(virtual_size));
+        }
         if (virtual_base == MAP_FAILED) {
             LOG_CRITICAL(HW_Memory, "mmap failed: {}", strerror(errno));
             return false;
@@ -632,6 +653,7 @@ public:
         auto* ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
         if (ptr == MAP_FAILED) {
             LOG_CRITICAL(HW_Memory, "Failed to allocate fallback buffer with size {:#x}, {}", size, strerror(errno));
+            return nullptr;
         }
         return ptr;
     }
@@ -691,6 +713,7 @@ public:
 
     const size_t backing_size;
     const size_t virtual_size;
+    u32 guard_bits;
 
     u8* backing_base{reinterpret_cast<u8*>(MAP_FAILED)};
     u8* virtual_base{reinterpret_cast<u8*>(MAP_FAILED)};
@@ -699,7 +722,7 @@ public:
 private:
     void Release() {
         if (virtual_map_base != MAP_FAILED) {
-            int ret = munmap(virtual_map_base, virtual_size);
+            int ret = munmap(virtual_map_base, guard_bits != 0 ? GuardedSize() : virtual_size);
             ASSERT_MSG(ret == 0, "munmap failed: {}", strerror(errno));
         }
 
@@ -712,6 +735,40 @@ private:
             int ret = close(fd);
             ASSERT_MSG(ret == 0, "close failed: {}", strerror(errno));
         }
+    }
+
+    [[nodiscard]] size_t GuardedSize() const noexcept {
+        return (size_t{1} << guard_bits) + HugePageSize;
+    }
+
+    void* ReserveGuarded() const {
+        const size_t arena_size = virtual_size - HugePageSize;
+        if (guard_bits == 0 || arena_size > size_t{1} << guard_bits) {
+            return MAP_FAILED;
+        }
+        constexpr int Flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+        const size_t guarded_size = GuardedSize();
+        void* const pointer =
+            mmap(nullptr, guarded_size + HugePageSize, PROT_NONE, Flags, -1, 0);
+        if (pointer == MAP_FAILED) {
+            LOG_WARNING(HW_Memory, "Cannot reserve a {}-bit guest address guard: {}", guard_bits,
+                        strerror(errno));
+            return MAP_FAILED;
+        }
+        u8* const begin = static_cast<u8*>(pointer);
+        u8* const base = reinterpret_cast<u8*>(AlignUp(uintptr_t(begin), HugePageSize));
+        if (base != begin) {
+            munmap(begin, base - begin);
+        }
+        if (const size_t tail = HugePageSize - (base - begin); tail != 0) {
+            munmap(base + guarded_size, tail);
+        }
+        if (mmap(base, arena_size, PROT_READ | PROT_WRITE, Flags | MAP_FIXED, -1, 0) ==
+            MAP_FAILED) {
+            munmap(base, guarded_size);
+            return MAP_FAILED;
+        }
+        return base;
     }
 
     void AdjustMap(size_t* virtual_offset, size_t* length) {
@@ -745,10 +802,9 @@ public:
     std::map<std::pair<size_t, size_t>, u32> counts;
     std::map<size_t, size_t> merged;
     bool dirty{false};
-    std::atomic<bool> has_pins{false};
 };
 
-HostMemory::HostMemory(size_t backing_size_, size_t virtual_size_)
+HostMemory::HostMemory(size_t backing_size_, size_t virtual_size_, [[maybe_unused]] u32 guard_bits_)
     : backing_size(backing_size_)
     , virtual_size(virtual_size_)
     , num_granules(Common::DivCeil(backing_size_, size_t{1} << GranuleShift))
@@ -760,8 +816,9 @@ HostMemory::HostMemory(size_t backing_size_, size_t virtual_size_)
     backing_base = static_cast<u8*>(mmap(nullptr, backing_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     virtual_base = nullptr;
 #else
-    impl = std::make_unique<HostMemory::Impl>(AlignUp(backing_size, PageAlignment), AlignUp(virtual_size, PageAlignment) + HugePageSize);
+    impl = std::make_unique<HostMemory::Impl>(AlignUp(backing_size, PageAlignment), AlignUp(virtual_size, PageAlignment) + HugePageSize, guard_bits_);
     if (impl->Init()) {
+        guard_bits = impl->guard_bits;
         backing_base = impl->backing_base;
         virtual_base = impl->virtual_base;
         if (virtual_base) {
@@ -770,25 +827,24 @@ HostMemory::HostMemory(size_t backing_size_, size_t virtual_size_)
         }
     } else {
         LOG_WARNING(HW_Memory, "Platform can support fastmem, but can't create it");
-        fallback_buffer = true;
-        backing_base = static_cast<u8*>(impl->Allocate(backing_size));
+        fallback_buffer.get_deleter().size = backing_size;
+        fallback_buffer.reset(static_cast<u8*>(impl->Allocate(backing_size)));
+        backing_base = fallback_buffer.get();
         virtual_base = nullptr;
         impl.reset();
     }
 #endif
 }
 
-HostMemory::~HostMemory() {
+void HostMemory::FallbackDeleter::operator()(u8* ptr) const noexcept {
 #ifdef _WIN32
-    if (fallback_buffer) {
-        VirtualFree(backing_base, backing_size, MEM_RELEASE);
-    }
+    VirtualFree(ptr, 0, MEM_RELEASE);
 #else
-    if (fallback_buffer) {
-        munmap(backing_base, backing_size);
-    }
+    munmap(ptr, size);
 #endif
 }
+
+HostMemory::~HostMemory() = default;
 
 HostMemory::HostMemory(HostMemory&&) noexcept = default;
 
@@ -836,20 +892,23 @@ void HostMemory::Protect(size_t virtual_offset, size_t length, MemoryPermission 
 }
 
 namespace {
-std::atomic<int> g_cold_hint_override{[] {
-    const char* const value = std::getenv("EDEN_NX2_COLD_HINT");
-    if (value == nullptr || value[0] == '\0') {
-        return -1;
-    }
-    const std::string_view mode{value};
-    if (mode == "0" || mode == "off") {
-        return static_cast<int>(Settings::ColdHintMode::Off);
-    }
-    if (mode == "low" || mode == "2") {
-        return static_cast<int>(Settings::ColdHintMode::WhenRamIsLow);
-    }
-    return static_cast<int>(Settings::ColdHintMode::Always);
-}()};
+std::atomic<int> g_cold_hint_override{-1};
+const Common::Switch::Latch g_cold_hint_override_latch{[] {
+    g_cold_hint_override.store([] {
+        const char* const value = Common::Switch::Get("EDEN_NX2_COLD_HINT");
+        if (value == nullptr || value[0] == '\0') {
+            return -1;
+        }
+        const std::string_view mode{value};
+        if (mode == "0" || mode == "off") {
+            return static_cast<int>(Settings::ColdHintMode::Off);
+        }
+        if (mode == "low" || mode == "2") {
+            return static_cast<int>(Settings::ColdHintMode::WhenRamIsLow);
+        }
+        return static_cast<int>(Settings::ColdHintMode::Always);
+    }());
+}};
 
 const char* ColdHintModeName(Settings::ColdHintMode mode) {
     switch (mode) {
@@ -996,6 +1055,27 @@ ColdHintAction HostMemory::HintCold(size_t physical_offset, size_t length,
     return page_out ? ColdHintAction::PagedOut : ColdHintAction::MarkedCold;
 }
 
+std::optional<HostMemory::BackingFileRange> HostMemory::FindBackingFileRange(
+    const void* host, size_t length) const {
+#ifdef __linux__
+    if (host == nullptr || length == 0 || backing_base == nullptr || !impl ||
+        impl->BackingFd() < 0) {
+        return std::nullopt;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(backing_base);
+    const uintptr_t address = reinterpret_cast<uintptr_t>(host);
+    if (address < base || address - base >= backing_size ||
+        length > backing_size - (address - base)) {
+        return std::nullopt;
+    }
+    return BackingFileRange{.fd = impl->BackingFd(), .offset = address - base};
+#else
+    static_cast<void>(host);
+    static_cast<void>(length);
+    return std::nullopt;
+#endif
+}
+
 bool HostMemory::PinHostRange(const void* host, size_t length) {
     if (host == nullptr || length == 0 || backing_base == nullptr) {
         return false;
@@ -1037,7 +1117,6 @@ void HostMemory::PinBackingRange(size_t physical_offset, size_t length) {
     std::scoped_lock lock{pin_state->mutex};
     ++pin_state->counts[{physical_offset, physical_offset + length}];
     pin_state->dirty = true;
-    pin_state->has_pins.store(true, std::memory_order_release);
 }
 
 void HostMemory::UnpinBackingRange(size_t physical_offset, size_t length) {
@@ -1057,16 +1136,13 @@ void HostMemory::UnpinBackingRange(size_t physical_offset, size_t length) {
     if (pin_state->counts.empty()) {
         pin_state->merged.clear();
         pin_state->dirty = false;
-        pin_state->has_pins.store(false, std::memory_order_release);
     }
 }
 
-bool HostMemory::IsBackingPinned(size_t begin, size_t end) {
-    if (pin_state == nullptr || !pin_state->has_pins.load(std::memory_order_acquire) ||
-        begin >= end) {
+bool HostMemory::IsBackingPinnedLocked(size_t begin, size_t end) {
+    if (pin_state->counts.empty()) {
         return false;
     }
-    std::scoped_lock lock{pin_state->mutex};
     if (pin_state->dirty) {
         pin_state->merged.clear();
         for (const auto& [range, count] : pin_state->counts) {
@@ -1106,7 +1182,7 @@ void HostMemory::ClearBackingRegion(size_t physical_offset, size_t length, u32 f
     }
 #ifdef __linux__
     static const bool punch = [] {
-        const char* value = std::getenv("EDEN_PUNCH_HOLE");
+        const char* value = Common::Switch::Get("EDEN_PUNCH_HOLE");
         return value == nullptr || value[0] != '0';
     }();
 #endif
@@ -1120,9 +1196,11 @@ void HostMemory::ClearBackingRegion(size_t physical_offset, size_t length, u32 f
             const bool whole = offset == granule_begin && clear_end == granule_end;
             bool cleared = false;
 #ifdef __linux__
-            cleared = whole && punch && impl &&
-                      !IsBackingPinned(granule_begin, granule_end) &&
-                      impl->PunchHole(granule_begin, granule_end - granule_begin);
+            if (whole && punch && impl) {
+                std::scoped_lock lock{pin_state->mutex};
+                cleared = !IsBackingPinnedLocked(granule_begin, granule_end) &&
+                          impl->PunchHole(granule_begin, granule_end - granule_begin);
+            }
 #endif
             if (!cleared) {
                 std::memset(backing_base + offset, 0, clear_end - offset);
@@ -1206,6 +1284,7 @@ void HostMemory::EnableDirectMappedAddress() {
 #if !(defined(__OPENORBIS__) || defined(__managarm__))
     if (impl) {
         impl->EnableDirectMappedAddress();
+        guard_bits = 0;
         virtual_size += reinterpret_cast<uintptr_t>(virtual_base);
     }
 #endif

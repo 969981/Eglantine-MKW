@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "common/assert.h"
+#include "common/core_pinning.h"
 #include "common/frame_stats.h"
 #include "common/logging.h"
 #include "common/progress_counter.h"
@@ -145,6 +146,7 @@ private:
 
     void Run() {
         Common::SetCurrentThreadName("NvnEncode");
+        const Common::NvnPinnedThread pinned_thread{Common::NvnPinnedThread::Encode};
         RaiseReplayPriority();
         constexpr std::chrono::microseconds spin{100};
         for (u64 n = 0; published.WaitFor(n + 1, spin) == Counter::WaitResult::Reached; ++n) {
@@ -280,6 +282,36 @@ struct CommandStream::Impl {
         const auto fn = current->direct.vkCmdSetBlendConstants;
         const std::array constants{values[0], values[1], values[2], values[3]};
         current->queue.Record([=](const std::byte*) { fn(cmd, constants.data()); });
+    }
+
+    static void VKAPI_CALL BuildAccelerationStructures(
+        VkCommandBuffer cmd, u32 count, const VkAccelerationStructureBuildGeometryInfoKHR* infos,
+        const VkAccelerationStructureBuildRangeInfoKHR* const* ranges) {
+        using Info = VkAccelerationStructureBuildGeometryInfoKHR;
+        using Geometry = VkAccelerationStructureGeometryKHR;
+        using Range = VkAccelerationStructureBuildRangeInfoKHR;
+        const auto fn = current->direct.vkCmdBuildAccelerationStructuresKHR;
+        const size_t bytes =
+            count == 1 ? sizeof(Info) + infos->geometryCount * (sizeof(Geometry) + sizeof(Range))
+                       : 0;
+        if (count != 1 || infos->pNext || !infos->pGeometries || bytes > MAX_DATA) {
+            current->queue.Drain();
+            fn(cmd, count, infos, ranges);
+            return;
+        }
+        const u32 geometries = infos->geometryCount;
+        auto* data = current->queue.Record(
+            [=](const std::byte* p) {
+                Info info;
+                std::memcpy(&info, p, sizeof(info));
+                info.pGeometries = reinterpret_cast<const Geometry*>(p + sizeof(Info));
+                const auto* range = reinterpret_cast<const Range*>(info.pGeometries + geometries);
+                fn(cmd, 1, &info, &range);
+            },
+            bytes);
+        Copy(data, infos, 1);
+        Copy(data, infos->pGeometries, geometries);
+        Copy(data, *ranges, geometries);
     }
 
     static void VKAPI_CALL PushConstants(VkCommandBuffer cmd, VkPipelineLayout layout,
@@ -535,6 +567,7 @@ struct CommandStream::Impl {
         set(&DispatchTable::vkCmdBindDescriptorSets, BindSets);
         set(&DispatchTable::vkCmdBindVertexBuffers, BindVertex);
         set(&DispatchTable::vkCmdBlitImage, BlitImage);
+        set(&DispatchTable::vkCmdBuildAccelerationStructuresKHR, BuildAccelerationStructures);
         set(&DispatchTable::vkCmdResolveImage, ResolveImage);
         set(&DispatchTable::vkCmdClearColorImage,
             &ClearImage<&DispatchTable::vkCmdClearColorImage, VkClearColorValue>);

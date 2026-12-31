@@ -14,6 +14,7 @@
 #define PORTABLE_DIR "user"
 
 #define AMIIBO_DIR "amiibo"
+#define APEX_NR_DIR "apex-nr"
 #define CACHE_DIR "cache"
 #define CONFIG_DIR "config"
 #define CRASH_DUMPS_DIR "crash_dumps"
@@ -39,7 +40,6 @@
 #define YUZU_DIR "yuzu"
 #define SUYU_DIR "suyu"
 #define LICHII_DIR "lichii"
-#define RYUJINX_DIR "Ryujinx"
 
 #define LOG_FILE "eglantine_log.txt"
 #define LOSSLESS_DLL_FILE "Lossless.dll"

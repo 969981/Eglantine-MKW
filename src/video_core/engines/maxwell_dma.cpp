@@ -7,16 +7,23 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <cstdlib>
+#include <algorithm>
+#include <bit>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <ranges>
 #include "common/algorithm.h"
+#include "common/alignment.h"
 #include "common/assert.h"
 #include "common/logging.h"
-#include <ranges>
 #include "common/settings.h"
+#include "common/switches.h"
 #include "core/core.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/maxwell_dma.h"
+#include "video_core/engines/maxwell_dma_copy.h"
+#include "video_core/gpu_split.h"
 #include "video_core/guest_memory.h"
 #include "video_core/memory_manager.h"
 #include "video_core/renderer_base.h"
@@ -37,6 +44,71 @@ MaxwellDMA::~MaxwellDMA() = default;
 
 void MaxwellDMA::BindRasterizer(VideoCore::RasterizerInterface* rasterizer_) {
     rasterizer = rasterizer_;
+}
+
+MaxwellDMA::LaunchWrites MaxwellDMA::WritesOfLaunch(std::span<const u32, RegisterCount> registers) {
+    const auto word = [registers](size_t offset) { return registers[offset / sizeof(u32)]; };
+    const auto address = [&word](size_t offset) {
+        return static_cast<GPUVAddr>(PackedGPUVAddr{word(offset), word(offset + sizeof(u32))});
+    };
+    const auto bpp_shift = [](auto... values) {
+        return Common::FoldRight(
+            4U, [](u32 x, u32 y) { return (std::min)(x, static_cast<u32>(std::countr_zero(y))); },
+            static_cast<u32>(values)...);
+    };
+    LaunchWrites writes{};
+    const auto launch = std::bit_cast<LaunchDMA>(word(offsetof(Regs, launch_dma)));
+    if (launch.semaphore_type == LaunchDMA::SemaphoreType::RELEASE_ONE_WORD_SEMAPHORE) {
+        writes.semaphore = {address(offsetof(Regs, semaphore)), sizeof(u32)};
+    } else if (launch.semaphore_type == LaunchDMA::SemaphoreType::RELEASE_FOUR_WORD_SEMAPHORE) {
+        writes.semaphore = {address(offsetof(Regs, semaphore)), 4 * sizeof(u32)};
+    }
+    const GPUVAddr in = address(offsetof(Regs, offset_in));
+    const GPUVAddr out = address(offsetof(Regs, offset_out));
+    const s32 pitch_out = static_cast<s32>(word(offsetof(Regs, pitch_out)));
+    const u32 length = word(offsetof(Regs, line_length_in));
+    const u32 lines = word(offsetof(Regs, line_count));
+    RemapConst remap;
+    std::memcpy(&remap, &registers[offsetof(Regs, remap_const) / sizeof(u32)], sizeof(remap));
+    DMA::Parameters dst;
+    std::memcpy(&dst, &registers[offsetof(Regs, dst_params) / sizeof(u32)], sizeof(dst));
+    DMA::Parameters src;
+    std::memcpy(&src, &registers[offsetof(Regs, src_params) / sizeof(u32)], sizeof(src));
+    const bool remapping = launch.remap_enable != 0;
+    const u32 base_bpp = !remapping ? 1U
+                                    : (remap.num_dst_components_minus_one + 1) *
+                                          (remap.component_size_minus_one + 1);
+    if (launch.multi_line_enable) {
+        const bool src_pitch = launch.src_memory_layout == LaunchDMA::MemoryLayout::PITCH;
+        const bool dst_pitch = launch.dst_memory_layout == LaunchDMA::MemoryLayout::PITCH;
+        if (!dst_pitch) {
+            u32 shift = 0;
+            if (!remapping) {
+                shift = src_pitch ? bpp_shift(dst.width, length, dst.origin.x.Value(), out)
+                                  : bpp_shift(src.width, dst.width, length, src.origin.x.Value(),
+                                              dst.origin.x.Value(), in, out);
+            }
+            writes.destination = {out, CalculateSize(true, base_bpp << shift, dst.width >> shift,
+                                                     dst.height, dst.depth, dst.block_size.height,
+                                                     dst.block_size.depth)};
+        } else if (!src_pitch) {
+            const u64 pitch = static_cast<u64>(std::abs(s64{pitch_out}));
+            writes.destination = {out, (std::max)(pitch, u64{length}) * lines};
+        } else if (lines != 0 && length != 0) {
+            const s64 last = s64{lines - 1} * pitch_out;
+            const u64 span = static_cast<u64>(last < 0 ? -last : last);
+            writes.destination = {last < 0 ? out - span : out, span + length};
+        }
+    } else if (length != 0) {
+        if (remapping && remap.dst_x == RemapConst::Swizzle::CONST_A) {
+            writes.destination = {out, u64{length} * sizeof(u32)};
+        } else {
+            const GPUVAddr begin = out & ~GPUVAddr{0x1ff};
+            const GPUVAddr end = Common::AlignUp(out + length, size_t{0x200});
+            writes.destination = {begin, end - begin};
+        }
+    }
+    return writes;
 }
 
 void MaxwellDMA::ConsumeSinkImpl(Core::System& system) {
@@ -66,9 +138,9 @@ void MaxwellDMA::CallMultiMethod(Core::System& system, u32 method, const u32* ba
 }
 
 void MaxwellDMA::Launch() {
-    LOG_TRACE(Render_OpenGL, "DMA copy {:#x} -> {:#x}", static_cast<GPUVAddr>(regs.offset_in), GPUVAddr(regs.offset_out));
+    LOG_TRACE(HW_GPU, "DMA copy {:#x} -> {:#x}", static_cast<GPUVAddr>(regs.offset_in), GPUVAddr(regs.offset_out));
     static const u64 trace_destination = [] {
-        const char* value = std::getenv("EDEN_NX2_TRACE_DST");
+        const char* value = Common::Switch::Get("EDEN_NX2_TRACE_DST");
         return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ULL;
     }();
     if (trace_destination != 0 && GPUVAddr(regs.offset_out) >= trace_destination &&
@@ -84,7 +156,7 @@ void MaxwellDMA::Launch() {
                      regs.launch_dma.dst_memory_layout.Value() == LaunchDMA::MemoryLayout::PITCH ? "pitch" : "block");
         }
     }
-    if (static const bool trace = std::getenv("EDEN_NX2_RT_TRACE") != nullptr; trace) {
+    if (static const bool trace = Common::Switch::Get("EDEN_NX2_RT_TRACE") != nullptr; trace) {
         static u32 traced{};
         if (traced++ < 64) {
             LOG_INFO(HW_GPU, "nx2 DMA {:#x} -> {:#x} lines={} length={} launch={:#x}",
@@ -95,6 +167,10 @@ void MaxwellDMA::Launch() {
 
     const LaunchDMA& launch = regs.launch_dma;
     ASSERT(launch.interrupt_type == LaunchDMA::InterruptType::NONE);
+
+    if (rasterizer != nullptr) {
+        VideoCommon::GpuSplit::Get().LandAcquiredReleases(*rasterizer);
+    }
 
     if (launch.multi_line_enable) {
         const bool is_src_pitch = launch.src_memory_layout == LaunchDMA::MemoryLayout::PITCH;
@@ -144,39 +220,19 @@ void MaxwellDMA::Launch() {
             memory_manager.WriteBlockUnsafe(regs.offset_out, reinterpret_cast<u8*>(read_buffer.data()), static_cast<size_t>(regs.line_length_in) * component_size);
         } else {
             memory_manager.FlushCaching();
-            const auto convert_linear_2_blocklinear_addr = [](u64 address) {
-                return (address & ~0x1f0ULL) | ((address & 0x40) >> 2) | ((address & 0x10) << 1) |
-                       ((address & 0x180) >> 1) | ((address & 0x20) << 3);
-            };
             const auto src_kind = memory_manager.GetPageKind(regs.offset_in);
             const auto dst_kind = memory_manager.GetPageKind(regs.offset_out);
             const bool is_src_pitch = IsPitchKind(src_kind);
             const bool is_dst_pitch = IsPitchKind(dst_kind);
-            if (!is_src_pitch && is_dst_pitch) {
-                UNIMPLEMENTED_IF(regs.line_length_in % 16 != 0);
-                UNIMPLEMENTED_IF(regs.offset_in % 16 != 0);
-                UNIMPLEMENTED_IF(regs.offset_out % 16 != 0);
-                read_buffer.resize_destructive(16);
-                for (u32 offset = 0; offset < regs.line_length_in; offset += 16) {
+            if (is_src_pitch != is_dst_pitch) {
+                DMA::CopyLinearTiledRange(regs.offset_in, regs.offset_out, regs.line_length_in,
+                                         is_src_pitch,
+                                         [&](GPUVAddr source, GPUVAddr destination, u32 count) {
                     Tegra::Memory::GpuGuestMemoryScoped<
                         u8, Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
-                        tmp_write_buffer(memory_manager,
-                                         convert_linear_2_blocklinear_addr(regs.offset_in + offset),
-                                         16, &read_buffer);
-                    tmp_write_buffer.SetAddressAndSize(regs.offset_out + offset, 16);
-                }
-            } else if (is_src_pitch && !is_dst_pitch) {
-                UNIMPLEMENTED_IF(regs.line_length_in % 16 != 0);
-                UNIMPLEMENTED_IF(regs.offset_in % 16 != 0);
-                UNIMPLEMENTED_IF(regs.offset_out % 16 != 0);
-                read_buffer.resize_destructive(16);
-                for (u32 offset = 0; offset < regs.line_length_in; offset += 16) {
-                    Tegra::Memory::GpuGuestMemoryScoped<
-                        u8, Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
-                        tmp_write_buffer(memory_manager, regs.offset_in + offset, 16, &read_buffer);
-                    tmp_write_buffer.SetAddressAndSize(
-                        convert_linear_2_blocklinear_addr(regs.offset_out + offset), 16);
-                }
+                        tmp_write_buffer(memory_manager, source, count, &read_buffer);
+                    tmp_write_buffer.SetAddressAndSize(destination, count);
+                });
             } else {
                 if (!accelerate.BufferCopy(regs.offset_in, regs.offset_out, regs.line_length_in)) {
                     Tegra::Memory::GpuGuestMemoryScoped<
@@ -331,7 +387,7 @@ void MaxwellDMA::CopyPitchToBlockLinear() {
     const GPUVAddr src_addr = reverse_rows ? src_operand.address - row_distance
                                           : src_operand.address;
     GPUVAddr dst_addr = regs.offset_out;
-    static const bool trace_fallback = std::getenv("EDEN_NX2_DMA_FALLBACK_TRACE") != nullptr;
+    static const bool trace_fallback = Common::Switch::Get("EDEN_NX2_DMA_FALLBACK_TRACE") != nullptr;
     const auto read_start = trace_fallback ? std::chrono::steady_clock::now()
                                            : std::chrono::steady_clock::time_point{};
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead> tmp_read_buffer(

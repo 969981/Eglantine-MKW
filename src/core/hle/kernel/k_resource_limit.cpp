@@ -7,7 +7,6 @@
 #include "common/assert.h"
 #include "common/overflow.h"
 #include "core/core.h"
-#include "core/core_timing.h"
 #include "core/hle/kernel/k_hardware_timer.h"
 #include "core/hle/kernel/k_resource_limit.h"
 #include "core/hle/kernel/svc_results.h"

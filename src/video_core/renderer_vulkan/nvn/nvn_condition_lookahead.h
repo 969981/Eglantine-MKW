@@ -86,6 +86,24 @@ private:
                    : nullptr;
     }
 
+    [[nodiscard]] static bool Tracked(u32 op) {
+        namespace VC = VideoCommon::Nvn;
+        switch (static_cast<VC::Op>(op)) {
+        case VC::Op::End:
+        case VC::Op::WaitSync:
+        case VC::Op::WaitEvent:
+        case VC::Op::ReportCounter:
+        case VC::Op::ReportValue:
+        case VC::Op::UpdateUniformBuffer:
+        case VC::Op::ClearBuffer:
+        case VC::Op::CopyBufferToBuffer:
+        case VC::Op::SetRenderCondition:
+            return true;
+        default:
+            return false;
+        }
+    }
+
     [[nodiscard]] bool ParseStep(size_t limit) {
         namespace VC = VideoCommon::Nvn;
         while (!stopped && next < list.size() && records < limit) {
@@ -95,9 +113,16 @@ private:
                 stopped = true;
                 return false;
             }
-            Step step{.begin = next, .end = next + header->size / 8, .record = records};
+            const size_t end = next + header->size / 8;
+            if (!Tracked(header->op)) {
+                next = end;
+                ++records;
+                ++parsed_total;
+                continue;
+            }
+            Step step{.begin = next, .end = end, .record = records};
             const bool found = Classify(header, step);
-            next = step.end;
+            next = end;
             ++records;
             ++parsed_total;
             if (found) {

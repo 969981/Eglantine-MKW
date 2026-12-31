@@ -31,6 +31,7 @@
 #undef Always
 #undef False
 #undef None
+#undef Status
 #undef Success
 #undef True
 

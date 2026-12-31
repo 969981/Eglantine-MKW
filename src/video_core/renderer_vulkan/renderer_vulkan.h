@@ -15,6 +15,7 @@
 #include <variant>
 
 #include "common/dynamic_library.h"
+#include "video_core/framebuffer_config.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/renderer_base.h"
 #ifdef HAS_LSFG

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <optional>
 #include <span>
 
@@ -109,6 +110,33 @@ struct Rect {
     return Backend::Fsr;
 }
 
+struct NvnUpscaleInputs {
+    bool temporal{};
+    bool native_size{};
+    bool dlss_available{};
+    bool fsr1_only{};
+};
+
+struct NvnUpscalePlan {
+    Backend backend;
+    bool allow_fsr3;
+};
+
+[[nodiscard]] constexpr NvnUpscalePlan SelectNvnUpscale(Settings::Upscaler setting,
+                                                        NvnUpscaleInputs inputs) noexcept {
+    if (setting == Settings::Upscaler::Bilinear) {
+        return {Backend::Bilinear, false};
+    }
+    if (!inputs.temporal || inputs.fsr1_only) {
+        return {Backend::Fsr, false};
+    }
+    if (!inputs.dlss_available || setting == Settings::Upscaler::Fsr) {
+        return {Backend::Fsr, true};
+    }
+    const bool dlaa = inputs.native_size || setting == Settings::Upscaler::Dlaa;
+    return {dlaa ? Backend::Dlaa : Backend::Dlss, true};
+}
+
 [[nodiscard]] constexpr Settings::Upscaler ResolveRequested(Settings::Upscaler setting,
                                                             bool dlss_runtime_ready) noexcept {
     if ((setting == Settings::Upscaler::Dlss || setting == Settings::Upscaler::Dlaa) &&
@@ -140,6 +168,11 @@ struct ClippedUpscaleRects {
     Rect input;
     Rect output;
     bool clipped{};
+
+    [[nodiscard]] constexpr std::array<std::int64_t, 2> InputOffset(
+        const GameRect& original) const noexcept {
+        return {input.x - original.x, input.y - original.y};
+    }
 };
 
 namespace Detail {
@@ -298,6 +331,40 @@ struct HlePassPrecedence {
     return view_of != 0 ? view_of : serial;
 }
 
+struct MovieInputCandidate {
+    std::uint32_t width{};
+    std::uint32_t height{};
+    bool usable{};
+    bool written{};
+};
+
+[[nodiscard]] constexpr std::optional<std::size_t> ChooseMovieInput(
+    std::span<const MovieInputCandidate> candidates) noexcept {
+    constexpr std::uint32_t MinSide = 128;
+    constexpr std::uint64_t LargeArea = 640 * 360;
+    std::optional<std::size_t> large;
+    std::optional<std::size_t> small;
+    for (std::size_t index = 0; index < candidates.size(); ++index) {
+        const MovieInputCandidate& candidate = candidates[index];
+        if (!candidate.usable || candidate.width < MinSide || candidate.height < MinSide) {
+            continue;
+        }
+        if (std::uint64_t{candidate.width} * candidate.height >= LargeArea) {
+            if (candidate.written) {
+                return index;
+            }
+            if (!large) {
+                large = index;
+            }
+        } else if (candidate.written && !small) {
+            small = index;
+        }
+    }
+    return large ? large : small;
+}
+
+inline constexpr std::uint32_t MovieNetworkOtherDispatches = 8;
+
 inline constexpr std::uint32_t REPLACEMENT_DLSS_COLOUR = 1;
 
 struct DlssColour {
@@ -317,9 +384,10 @@ struct ComputeChainEntry {
     std::array<std::uint64_t, 8> sampled{};
 };
 
-template <typename Accepts>
+template <typename Accepts, typename BaseOf = std::identity>
 [[nodiscard]] std::uint64_t FindNetworkColour(std::span<const ComputeChainEntry> chain,
-                                              std::uint64_t network_input, Accepts&& is_colour) {
+                                              std::uint64_t network_input, Accepts&& is_colour,
+                                              BaseOf base_of = {}) {
     const auto written_by = [](const ComputeChainEntry& entry, std::uint64_t serial) {
         for (const std::uint64_t written : entry.written) {
             if (written == serial) {
@@ -331,9 +399,10 @@ template <typename Accepts>
     if (network_input == 0) {
         return 0;
     }
+    const std::uint64_t input_base = base_of(network_input);
     const ComputeChainEntry* producer = nullptr;
     for (const ComputeChainEntry& entry : chain) {
-        if (written_by(entry, network_input)) {
+        if (written_by(entry, input_base)) {
             producer = &entry;
             break;
         }
@@ -342,12 +411,16 @@ template <typename Accepts>
         return network_input;
     }
     for (const std::uint64_t sampled : producer->sampled) {
-        if (sampled == 0 || sampled == network_input || !is_colour(sampled)) {
+        if (sampled == 0) {
+            continue;
+        }
+        const std::uint64_t base = base_of(sampled);
+        if (base == input_base || !is_colour(sampled)) {
             continue;
         }
         bool prepass_output = false;
         for (const ComputeChainEntry& entry : chain) {
-            prepass_output |= written_by(entry, sampled);
+            prepass_output |= written_by(entry, base);
         }
         if (!prepass_output) {
             return sampled;

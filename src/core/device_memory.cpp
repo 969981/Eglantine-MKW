@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "core/device_memory.h"
-#include "hle/kernel/board/nintendo/nx/k_system_control.h"
+#include "core/hle/kernel/board.h"
 
 namespace Core {
 
@@ -12,9 +12,15 @@ constexpr size_t VirtualReserveSize = 1ULL << 38;
 constexpr size_t VirtualReserveSize = 1ULL << 39;
 #endif
 
+#if defined(__linux__) && defined(ARCHITECTURE_x86_64)
+constexpr u32 VirtualGuardBits = 46;
+#else
+constexpr u32 VirtualGuardBits = 0;
+#endif
+
 DeviceMemory::DeviceMemory()
     : buffer{Kernel::Board::Nintendo::Nx::KSystemControl::Init::GetIntendedMemorySize(),
-             VirtualReserveSize} {}
+             VirtualReserveSize, VirtualGuardBits} {}
 
 DeviceMemory::~DeviceMemory() = default;
 

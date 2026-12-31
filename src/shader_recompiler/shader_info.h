@@ -10,6 +10,8 @@
 #pragma once
 
 #include <array>
+#include <bit>
+#include <cstddef>
 #include <optional>
 #include <span>
 #include <vector>
@@ -321,6 +323,7 @@ struct Info {
     bool uses_subgroup_invocation_id{};
     bool uses_subgroup_shuffles{};
     bool uses_quad_shuffles{};
+    bool uses_ray_traversal{};
     std::array<bool, 30> uses_patches{};
 
     std::array<Interpolation, 32> interpolation{};
@@ -396,10 +399,10 @@ struct Info {
     u32 raw_global_table_index{};
     bool raw_coverage{};
     u64 raw_coverage_program{};
+    bool raw_miss_sampling{};
     bool raw_global_last_hit{};
     bool raw_global_store_alias{};
     bool uses_atomic_image_u32{};
-    bool uses_shadow_lod{};
     bool uses_rescaling_uniform{};
     bool uses_cbuf_indirect{};
     bool uses_render_area{};
@@ -420,7 +423,6 @@ struct Info {
     bool requires_layer_emulation{};
     IR::Attribute emulated_layer{};
 
-    u32 used_clip_distances{};
 
     boost::container::static_vector<ConstantBufferDescriptor, MAX_CBUFS>
         constant_buffer_descriptors;
@@ -479,6 +481,8 @@ enum class HandleOp : u32 {
     Tee,
     Load,
     Index,
+    Global,
+    FindUMsb,
 };
 
 template <typename ReadConstant>
@@ -489,6 +493,7 @@ void FoldHandleProgram(std::span<const u32> code, std::vector<u32>& folded, Read
         size_t words = 1;
         switch (op) {
         case HandleOp::Cbuf:
+        case HandleOp::Global:
             words = 3;
             break;
         case HandleOp::Immediate:
@@ -517,9 +522,10 @@ void FoldHandleProgram(std::span<const u32> code, std::vector<u32>& folded, Read
     }
 }
 
-template <typename ReadCbuf, typename ReadStorage>
+template <typename ReadCbuf, typename ReadStorage, typename ReadGlobal = std::nullptr_t>
 std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& read_cbuf,
-                                         ReadStorage&& read_storage, u32 element = 0) {
+                                         ReadStorage&& read_storage, u32 element = 0,
+                                         ReadGlobal&& read_global = nullptr) {
     std::array<u32, 64> stack{};
     std::array<u32, 256> slots{};
     size_t size = 0;
@@ -544,6 +550,24 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
             push(read_cbuf(index, pop()));
             continue;
         }
+        if (op == HandleOp::Global) {
+            if constexpr (requires { read_global(u64{}); }) {
+                if (size < 2 || code.size() - pc < 2) {
+                    return std::nullopt;
+                }
+                const u64 high = pop();
+                const u64 address = (high << 32) | pop();
+                const u64 offset_low = operand();
+                const u64 offset = (u64{operand()} << 32) | offset_low;
+                const auto word = read_global(address + offset);
+                if (!word) {
+                    return std::nullopt;
+                }
+                push(*word);
+                continue;
+            }
+            return std::nullopt;
+        }
         if (op == HandleOp::Storage) {
             const u32 binding = operand();
             push(read_storage(binding, pop()));
@@ -552,6 +576,10 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
         if (op == HandleOp::Neg || op == HandleOp::Not || op == HandleOp::LNot) {
             const u32 a = pop();
             push(op == HandleOp::Neg ? 0U - a : op == HandleOp::Not ? ~a : (a == 0 ? 1U : 0U));
+            continue;
+        }
+        if (op == HandleOp::FindUMsb) {
+            push(static_cast<u32>(std::bit_width(pop()) - 1));
             continue;
         }
         if (op == HandleOp::Tee) {

@@ -28,12 +28,15 @@
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/shader_handle_program.h"
 #include "video_core/shader_notify.h"
+#include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/gpu_logging/gpu_logging.h"
+#include "common/crash_diagnostics.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/switches.h"
 
 namespace Vulkan {
 
@@ -151,11 +154,14 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
             DriverBuildReport::Record(DriverBuildReport::Kind::Compute,
                                       std::chrono::steady_clock::now() - build_begin);
         } catch (const vk::Exception& exception) {
+            Common::CrashDiagnostics::RecordGpuPipeline("Compute", shader_hash,
+                                                        string_VkResult(exception.GetResult()));
             LOG_ERROR(Render_Vulkan, "Compute pipeline {:016x} build failed: {}", shader_hash,
                       exception.what());
             return;
         }
         if (!pipeline) {
+            Common::CrashDiagnostics::RecordGpuPipeline("Compute", shader_hash, "no_pipeline");
             LOG_WARNING(Render_Vulkan, "Compute pipeline {:016x} has no host pipeline",
                         shader_hash);
             return;
@@ -175,6 +181,7 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
             }
         }
         spv_module.reset();
+        Common::CrashDiagnostics::RecordGpuPipeline("Compute", shader_hash, "ok");
         ReportPipelineBuild("Compute", shader_hash, queued_at, started_at);
     }};
     build_task = std::move(func);
@@ -207,7 +214,7 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
         return false;
     }
     static const bool writer_deps = [] {
-        const char* value = std::getenv("EDEN_NX2_WRITER_DEPS");
+        const char* value = Common::Switch::Get("EDEN_NX2_WRITER_DEPS");
         return value != nullptr && value[0] == '1';
     }();
     if (RecordingSampledTextures() || writer_deps) {
@@ -226,6 +233,29 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
     }
 
     RescalingPushConstant rescaling;
+    const auto bind_compute_buffers = [&] {
+        boost::container::small_vector<VideoCommon::DeferredStreamUniform, 16> deferred_uniforms;
+        const bool capture_deferred = buffer_cache.runtime.HasRenderUniformPool() &&
+                                      buffer_cache.runtime.RenderInlineBase() != nullptr;
+        if (capture_deferred) {
+            buffer_cache.SetDeferredUniformsOut(&deferred_uniforms, true);
+        }
+        buffer_cache.UpdateComputeBuffers();
+        buffer_cache.BindHostComputeBuffers();
+        if (capture_deferred) {
+            buffer_cache.SetDeferredUniformsOut(nullptr, false);
+            if (!deferred_uniforms.empty()) {
+                const u64 ring_end = buffer_cache.runtime.InlineRingWritePos();
+                buffer_cache.runtime.ResolveDeferredUniforms(
+                    buffer_cache.ChannelId() | (size_t{1} << 62), deferred_uniforms,
+                    std::span<DescriptorUpdateEntry>{guest_descriptor_queue.UpdateDataMutable(),
+                                                     num_descriptor_entries},
+                    uses_descriptor_buffer, buffer_cache.DeviceMemory(),
+                    buffer_cache.runtime.RenderInlineSpan());
+                buffer_cache.runtime.ReleaseRenderInline(ring_end);
+            }
+        }
+    };
     if (has_image_resources) {
         texture_cache.SynchronizeDescriptors(true);
 
@@ -378,8 +408,7 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
             std::ranges::for_each(info.image_buffer_descriptors, add_buffer);
         }
 
-        buffer_cache.UpdateComputeBuffers();
-        buffer_cache.BindHostComputeBuffers();
+        bind_compute_buffers();
         if (buffer_cache.any_buffer_uploaded) {
             buffer_cache.runtime.PostCopyBarrier();
             buffer_cache.any_buffer_uploaded = false;
@@ -394,8 +423,7 @@ bool ComputePipeline::Configure(Tegra::Engines::KeplerCompute& kepler_compute,
             written_images.clear();
         }
         buffer_cache.UnbindComputeTextureBuffers();
-        buffer_cache.UpdateComputeBuffers();
-        buffer_cache.BindHostComputeBuffers();
+        bind_compute_buffers();
         if (buffer_cache.any_buffer_uploaded) {
             buffer_cache.runtime.PostCopyBarrier();
             buffer_cache.any_buffer_uploaded = false;

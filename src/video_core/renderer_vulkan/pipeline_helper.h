@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -29,6 +30,8 @@
 #include "common/cityhash.h"
 #include "common/common_types.h"
 #include "common/logging.h"
+#include "common/settings.h"
+#include "common/switches.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/shader_info.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
@@ -250,7 +253,7 @@ inline void WriteDescriptorBuffer(const Device& device, const DescriptorBufferLa
 
 [[nodiscard]] inline bool UsesSeparateTextureArrays(const Device& device) {
     static const bool disabled = [] {
-        const char* const value = std::getenv("EDEN_NX2_NO_SEPARATE_ARRAYS");
+        const char* const value = Common::Switch::Get("EDEN_NX2_NO_SEPARATE_ARRAYS");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
     (void)device;
@@ -866,7 +869,9 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
                                  const Shader::Info& info, RescalingPushConstant& rescaling,
                                  const VideoCommon::SamplerId*& samplers,
                                  const VideoCommon::ImageViewInOut*& views,
-                                 SeparateArrayRefs* separate = nullptr) {
+                                 SeparateArrayRefs* separate = nullptr,
+                                 const VideoCommon::SampledBindingMemo* sampled_memo = nullptr,
+                                 size_t* sampled_memo_slot = nullptr) {
     if constexpr (HasTextureBuffers) {
         views += Shader::NumDescriptors(info.texture_buffer_descriptors);
     }
@@ -1011,6 +1016,9 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
             }
             views += desc.count;
             samplers += desc.count;
+            if (sampled_memo_slot != nullptr) {
+                *sampled_memo_slot += desc.count;
+            }
             rescaling.PushTexture(kept.rescaled, kept.rectangle);
             continue;
         }
@@ -1022,6 +1030,29 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
         for (u32 index = 0; index < desc.count; ++index) {
             const VideoCommon::ImageViewId image_view_id{(views++)->id};
             const VideoCommon::SamplerId sampler_id{*(samplers++)};
+            const size_t memo_slot =
+                sampled_memo_slot != nullptr ? (*sampled_memo_slot)++ : 0;
+            if (sampled_memo != nullptr && sampled_memo_slot != nullptr &&
+                memo_slot < sampled_memo->entries.size()) {
+                const auto& cached = sampled_memo->entries[memo_slot];
+                if (cached.cached_handles_valid) {
+                    const SampledEntry entry{
+                        reinterpret_cast<VkImageView>(
+                            static_cast<std::uintptr_t>(cached.cached_view)),
+                        reinterpret_cast<VkSampler>(
+                            static_cast<std::uintptr_t>(cached.cached_sampler)),
+                        cached.cached_rescaled, cached.cached_rectangle};
+                    guest_descriptor_queue.AddSampledImage(entry.view, entry.sampler);
+                    is_rescaled |= entry.rescaled;
+                    is_rectangle &= entry.rectangle;
+                    previous_view_id = image_view_id;
+                    previous_sampler_id = sampler_id;
+                    previous_vk_view = entry.view;
+                    previous_vk_sampler = entry.sampler;
+                    has_previous = true;
+                    continue;
+                }
+            }
             if (has_previous && image_view_id == previous_view_id &&
                 sampler_id == previous_sampler_id) {
                 guest_descriptor_queue.AddSampledImage(previous_vk_view, previous_vk_sampler);
